@@ -38,4 +38,4 @@ env:
     value: "8"
   # DQX runtime installed into App-created onboarding and pipeline environments.
   - name: SDP_META_QUALITY_ENGINE_DEPENDENCY
-    value: "databricks-labs-dqx>=0.14,<0.17"
+    value: "databricks-labs-sdp-meta[dqx]==0.2.0"

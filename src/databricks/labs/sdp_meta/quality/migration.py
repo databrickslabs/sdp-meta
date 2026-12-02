@@ -273,6 +273,20 @@ def run_managed_quality_update(
         getattr(pipeline_spec, "catalog", None)
         or getattr(pipeline_spec, "schema", None)
     ) and not getattr(pipeline_spec, "target", None)
+    continuous = getattr(pipeline_spec, "continuous", None) is True
+    if continuous and pending:
+        # A continuous update never reaches COMPLETED, so neither the
+        # selective quarantine refresh nor the follow-up full-graph update
+        # can be awaited. Refuse before touching migration metadata.
+        flows = ", ".join(sorted({m.dataflow_id for m in pending}))
+        raise RuntimeError(
+            f"Pipeline {pipeline_id} is continuous, but quality migrations "
+            f"are pending for dataflow(s) {flows}. Managed quality "
+            "migrations require triggered mode: set the pipeline to "
+            "triggered (continuous: false), deploy to apply the migration, "
+            "then switch it back to continuous. Quality migration remains "
+            "pending."
+        )
 
     def run_update(**selection):
         if time.monotonic() >= deadline:
@@ -332,6 +346,11 @@ def run_managed_quality_update(
                 exc_info=True,
             )
             raise
+
+    if continuous:
+        # No migration to apply; a continuous update runs indefinitely, so
+        # start it and return instead of waiting for a terminal state.
+        return ws.pipelines.start_update(pipeline_id=pipeline_id)
 
     try:
         return run_update()

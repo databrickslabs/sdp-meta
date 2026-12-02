@@ -515,7 +515,7 @@ class QualityConfigurationPreflightTests(unittest.TestCase):
             mock.patch(
                 "services.onboarding.quality_preflight."
                 "deployable_quality_engines",
-                return_value=("lakeflow", "dqx"),
+                return_value=("lakeflow",),
             ) as deployable,
         ):
             with self.assertRaisesRegex(Exception, "must be one of"):

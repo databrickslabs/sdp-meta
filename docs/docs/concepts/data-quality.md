@@ -88,6 +88,12 @@ The first release supports standard Bronze and Silver flows. Append flows,
 AUTO CDC, snapshots, and multi-source CDC are rejected during onboarding and
 again at pipeline startup.
 
+Onboarding analyzes rules against the declared source schema when it matches
+the columns the flow reads. Kafka and Event Hubs Bronze flows expose the
+payload under a nested `parsed_records` struct rather than as top-level
+columns, so their rule analysis is deferred to pipeline startup, where rules
+are checked against the actual input view.
+
 The DAB template exposes a `quality_engine` prompt. Select `lakeflow` to
 scaffold the engine fields, an explicit quarantine target, and a starter rules
 file; the default `none` retains the legacy example.
@@ -112,6 +118,26 @@ produce supplemental information, such as anomaly checks.
 The DAB template installs DQX and scaffolds DQX-native rules when
 `quality_engine=dqx`.
 
+The Databricks App accepts `dqx` only when `SDP_META_QUALITY_ENGINE_DEPENDENCY`
+installs a supported DQX version. That dependency is what the App-launched
+onboarding job and pipeline install. Accepted values are:
+
+- a `databricks-labs-dqx` requirement bounded inside the supported range,
+  such as `databricks-labs-dqx>=0.14,<0.17` or an exact pin like
+  `databricks-labs-dqx==0.16.0`;
+- a `databricks_labs_dqx-<version>-*.whl` path or URL (query strings such as
+  signed-URL tokens are allowed) whose version is in the supported range;
+- the `databricks-labs-sdp-meta[dqx]` extra pinned to the App's own SDP-META
+  version, such as the `app.yaml` default
+  `databricks-labs-sdp-meta[dqx]==0.2.0` or
+  `databricks-labs-sdp-meta[dqx] @ file:///Volumes/.../databricks_labs_sdp_meta-0.2.0-py3-none-any.whl`.
+
+Unpinned, open-ended, or contradictory DQX requirements (such as
+`==0.16,!=0.16`), versions outside the range, requirements with environment
+markers, direct references whose wheel belongs to a different package, bare
+wheel paths with an `[extras]` suffix, and any other value leave `dqx`
+unavailable in the App.
+
 ## External quality-engine plugins
 
 The quality-engine SPI is experimental. A plugin package registers a
@@ -123,9 +149,15 @@ by the plugin. Plugin authors can validate their implementation with
 `databricks.labs.sdp_meta.quality.testing.assert_quality_engine_contract`.
 
 Core onboarding and pipeline runtime discover installed plugins. The generated
-DAB template and Databricks App preflight currently support only the built-in
-`lakeflow` and `dqx` engines, so custom plugins require a custom deployment
-that installs the plugin in both environments and invokes core onboarding.
+DAB template supports only the built-in `lakeflow` and `dqx` engines. The
+Databricks App accepts a plugin only when it is installed in the App and
+`SDP_META_QUALITY_ENGINE_DEPENDENCY` names the distribution that provides the
+plugin's entry point (as a requirement, wheel path, or wheel URL, without
+environment markers). A direct wheel reference must point at that package's
+own wheel. Non-wheel references such as `git+https://` are allowed because pip
+validates the declared package name when it builds the dependency. Other
+deployments must install the plugin in both environments and invoke core
+onboarding.
 
 ## Changing quality engines
 
@@ -143,7 +175,13 @@ launchers, plus DAB bundles scaffolded with
 quarantine table. After that succeeds, they clear the pending flag with
 compare-and-swap protection, retain the completed migration fingerprint, and
 start a normal full-graph update. Direct unmanaged pipeline starts do not
-execute this workflow.
+execute this workflow; the pipeline refuses to start the affected flow while
+a migration is pending.
+
+Managed migrations require a triggered pipeline. A continuous pipeline never
+reaches a completed update, so the managed workflow refuses to run while a
+migration is pending and leaves it pending. Switch the pipeline to triggered
+mode, deploy to apply the migration, then switch it back to continuous.
 
 ## Legacy expectations
 
