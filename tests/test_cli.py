@@ -11,6 +11,9 @@ from databricks.labs.sdp_meta.cli import (
     OnboardCommand,
     SDPMeta,
     _clear_completed_quality_migration_state,
+    _complete_quality_migrations,
+    _persist_quality_engine_dependency,
+    _persist_quality_migration_layers,
     _quality_migration_groups,
     _quality_migration_layers,
     main,
@@ -122,6 +125,171 @@ class CliTests(unittest.TestCase):
         self.assertEqual(updated["quality_migration_layers"], [])
         self.assertNotIn(
             "bronze", updated["quality_migration_scope"]
+        )
+
+    def test_quality_engine_dependency_is_persisted(self):
+        file_handle = mock_open(read_data="{}")
+        with (
+            patch(
+                "databricks.labs.sdp_meta.cli.os.path.isfile",
+                return_value=True,
+            ),
+            patch("builtins.open", file_handle),
+            patch(
+                "databricks.labs.sdp_meta.cli.json.dump"
+            ) as dump,
+        ):
+            _persist_quality_engine_dependency("quality-plugin==1.0")
+
+        self.assertEqual(
+            dump.call_args.args[0],
+            {"quality_engine_dependency": "quality-plugin==1.0"},
+        )
+
+    def test_quality_engine_dependency_persistence_is_best_effort(self):
+        with patch(
+            "databricks.labs.sdp_meta.cli.os.path.isfile",
+            return_value=False,
+        ):
+            _persist_quality_engine_dependency("quality-plugin==1.0")
+
+        with (
+            patch(
+                "databricks.labs.sdp_meta.cli.os.path.isfile",
+                return_value=True,
+            ),
+            patch("builtins.open", mock_open(read_data="[]")),
+        ):
+            _persist_quality_engine_dependency("quality-plugin==1.0")
+
+        with (
+            patch(
+                "databricks.labs.sdp_meta.cli.os.path.isfile",
+                return_value=True,
+            ),
+            patch("builtins.open", side_effect=OSError("read failed")),
+            self.assertLogs(
+                "databricks.labs.sdp_meta", level="WARNING"
+            ),
+        ):
+            _persist_quality_engine_dependency("quality-plugin==1.0")
+
+    def test_quality_migration_scope_is_persisted_and_pruned(self):
+        onboarding_cmd = replace(
+            self.onboard_cmd_with_uc,
+            uc_catalog_name="main",
+            sdp_meta_schema="meta",
+            bronze_dataflowspec_table="bronze_specs",
+            bronze_dataflowspec_path=None,
+            quality_migration_groups={"bronze": ["A1"]},
+        )
+        file_handle = mock_open(read_data="{}")
+        with (
+            patch(
+                "databricks.labs.sdp_meta.cli.os.path.isfile",
+                return_value=True,
+            ),
+            patch("builtins.open", file_handle),
+            patch(
+                "databricks.labs.sdp_meta.cli.json.dump"
+            ) as dump,
+        ):
+            _persist_quality_migration_layers(
+                ["bronze"], onboarding_cmd
+            )
+
+        persisted = dump.call_args.args[0]
+        self.assertEqual(
+            persisted["quality_migration_scope"]["bronze"],
+            {
+                "uc_enabled": True,
+                "uc_catalog_name": "main",
+                "sdp_meta_schema": "meta",
+                "dataflowspec_table": "bronze_specs",
+                "dataflowspec_path": None,
+                "groups": ["A1"],
+            },
+        )
+
+        file_handle = mock_open(read_data=json.dumps({
+            "quality_migration_scope": {
+                "bronze": persisted["quality_migration_scope"]["bronze"],
+                "silver": {"groups": ["S1"]},
+            },
+        }))
+        with (
+            patch(
+                "databricks.labs.sdp_meta.cli.os.path.isfile",
+                return_value=True,
+            ),
+            patch("builtins.open", file_handle),
+            patch(
+                "databricks.labs.sdp_meta.cli.json.dump"
+            ) as dump,
+        ):
+            _persist_quality_migration_layers(["bronze"])
+
+        self.assertEqual(
+            set(dump.call_args.args[0]["quality_migration_scope"]),
+            {"bronze"},
+        )
+
+    def test_completed_migration_state_handles_legacy_and_other_scopes(self):
+        deploy_cmd = MagicMock(onboard_bronze_group="A1")
+        legacy = _clear_completed_quality_migration_state(
+            {"quality_migration_layers": ["bronze", "silver"]},
+            deploy_cmd,
+            ["bronze"],
+        )
+        self.assertEqual(
+            legacy["quality_migration_layers"], ["silver"]
+        )
+
+        state = {
+            "quality_migration_layers": ["bronze", "silver", "gold"],
+            "quality_migration_scope": {
+                "bronze": "invalid",
+                "silver": {"groups": []},
+                "gold": {"groups": ["G1"]},
+            },
+        }
+        deploy_cmd.onboard_silver_group = "S1"
+        deploy_cmd.onboard_gold_group = "other"
+        updated = _clear_completed_quality_migration_state(
+            state, deploy_cmd, ["bronze", "silver", "gold"]
+        )
+        self.assertEqual(updated["quality_migration_layers"], ["gold"])
+        self.assertEqual(
+            updated["quality_migration_scope"]["gold"],
+            {"groups": ["G1"]},
+        )
+
+    def test_completed_quality_migrations_are_written(self):
+        state = {
+            "quality_migration_layers": ["bronze"],
+            "quality_migration_scope": {
+                "bronze": {"groups": ["A1"]},
+            },
+        }
+        deploy_cmd = MagicMock(onboard_bronze_group="A1")
+        file_handle = mock_open(read_data=json.dumps(state))
+        with (
+            patch(
+                "databricks.labs.sdp_meta.cli.os.path.isfile",
+                return_value=True,
+            ),
+            patch("builtins.open", file_handle),
+            patch(
+                "databricks.labs.sdp_meta.cli.json.dump"
+            ) as dump,
+        ):
+            _complete_quality_migrations(deploy_cmd, ["bronze"])
+
+        self.assertEqual(
+            dump.call_args.args[0]["quality_migration_layers"], []
+        )
+        self.assertEqual(
+            dump.call_args.args[0]["quality_migration_scope"], {}
         )
 
     deploy_cmd = DeployCommand(
