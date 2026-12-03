@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
 import json
 import os
 import re
@@ -109,6 +110,9 @@ from databricks.labs.sdp_meta.bundle import (  # noqa: E402
 )
 from databricks.labs.sdp_meta.identifiers import validate_uc_identifier  # noqa: E402
 
+_GOLD_AT_SCALE = "gold_at_scale"
+_GOLD_AT_SCALE_BUNDLE = "dab_demo_gold_at_scale"
+_GOLD_AT_SCALE_TABLES = ("customers", "transactions", "products", "stores")
 
 # ---------------------------------------------------------------------------
 # Scenario registry
@@ -124,7 +128,7 @@ class Scenario:
     # would produce duplicate onboarding rows + a `Cannot redefine
     # dataset ..._inputview` error at pipeline runtime.
     extra_flows_csv: Optional[Path]
-    recipe_name: str
+    recipe_name: Optional[str]
     recipe_args_template: List[str]
     # ``recipe_args_template`` supports the following placeholders, expanded
     # by ``_run_recipe`` at invocation time:
@@ -211,6 +215,22 @@ SCENARIOS = {
         default_bronze_target_schema="sdp_meta_bronze_dab_demo_gold",
         default_silver_target_schema="sdp_meta_silver_dab_demo_gold",
         default_gold_target_schema="sdp_meta_gold_dab_demo",
+        gold_models_dir=REPO_ROOT / "demo" / "gold" / "models",
+    ),
+    _GOLD_AT_SCALE: Scenario(
+        name=_GOLD_AT_SCALE,
+        answers_file=DEMO_DIR / "answers" / "cloudfiles_gold.json",
+        extra_flows_csv=DEMO_DIR / "flows" / "gold_at_scale.csv",
+        recipe_name=None,
+        recipe_args_template=[],
+        description=(
+            "Distributed retail fixtures, a single combined Bronze/Silver SDP-META task, "
+            "a dependent native SQL Gold task, and output verification."
+        ),
+        default_sdp_meta_schema="sdp_meta_dab_demo_at_scale",
+        default_bronze_target_schema="sdp_meta_dab_demo_at_scale_bronze",
+        default_silver_target_schema="sdp_meta_dab_demo_at_scale_silver",
+        default_gold_target_schema="sdp_meta_dab_demo_at_scale_gold",
         gold_models_dir=REPO_ROOT / "demo" / "gold" / "models",
     ),
     "multi_pipeline_cloudfiles": Scenario(
@@ -328,7 +348,8 @@ def _banner(stage: str, message: str) -> None:
     print(f"\n{bar}\n{stage}: {message}\n{bar}", flush=True)
 
 
-def _resolve_demo_schemas(scenario: Scenario, uc_schema: Optional[str]) -> Dict[str, str]:
+def _resolve_demo_schemas(scenario: Scenario, uc_schema: Optional[str], *,
+                          bundle_name: Optional[str] = None) -> Dict[str, str]:
     """Resolve the demo target schemas for a scenario.
 
     When ``--uc-schema`` is passed on the CLI, all target schemas are derived from
@@ -340,12 +361,23 @@ def _resolve_demo_schemas(scenario: Scenario, uc_schema: Optional[str]) -> Dict[
     AND the dataflowspec / Bronze / Silver / Gold target schemas (used by the
     rendered bundle).
 
+    A non-default at-scale bundle uses a deployment-specific base schema.
+    Its dataflowspec tables and volume (fixtures, staged config, and any newly
+    built wheel) all share that base; its output schemas are derived from it.
+
     Note: when ``--scenario all`` is used together with ``--uc-schema``,
     every scenario will share the same target schemas and bundle deploys
     will collide on dataflowspec / Bronze / Silver / Gold tables. Either pick a
     single scenario, or omit ``--uc-schema`` to fall back to the
     per-scenario defaults.
     """
+    if scenario.name == _GOLD_AT_SCALE and bundle_name and bundle_name != _GOLD_AT_SCALE_BUNDLE:
+        base = (uc_schema or scenario.default_sdp_meta_schema).lower()
+        # Use the full base and bundle name in the digest even if the visible
+        # base must be shortened. Leave room for the longest layer suffix.
+        digest = hashlib.sha256(f"{base}/{bundle_name}".encode()).hexdigest()[:16]
+        suffix = f"__scale_{digest}"
+        uc_schema = base[:255 - len("_bronze") - len(suffix)] + suffix
     if uc_schema:
         return {
             "sdp_meta_schema": uc_schema,
@@ -365,7 +397,8 @@ def _resolve_demo_schemas(scenario: Scenario, uc_schema: Optional[str]) -> Dict[
 
 
 def _render_answers_dict(scenario: Scenario, uc_catalog_name: str,
-                         uc_schema: Optional[str]) -> Dict:
+                         uc_schema: Optional[str], *,
+                         bundle_name: Optional[str] = None) -> Dict:
     """Read the scenario's answers JSON and substitute all CLI placeholders.
 
     Returns the parsed dict (with ``_comment`` left in place). This is the
@@ -378,7 +411,7 @@ def _render_answers_dict(scenario: Scenario, uc_catalog_name: str,
     """
     if not scenario.answers_file.is_file():
         raise SystemExit(f"Answer file not found: {scenario.answers_file}")
-    schemas = _resolve_demo_schemas(scenario, uc_schema)
+    schemas = _resolve_demo_schemas(scenario, uc_schema, bundle_name=bundle_name)
     rendered_text = (
         scenario.answers_file.read_text()
         .replace("{uc_catalog_name}", uc_catalog_name)
@@ -387,7 +420,14 @@ def _render_answers_dict(scenario: Scenario, uc_catalog_name: str,
         .replace("{silver_target_schema}", schemas["silver_target_schema"])
         .replace("{gold_target_schema}", schemas["gold_target_schema"])
     )
-    return json.loads(rendered_text)
+    answers = json.loads(rendered_text)
+    if scenario.name == _GOLD_AT_SCALE:
+        answers.update(
+            bundle_name=_GOLD_AT_SCALE_BUNDLE,
+            pipeline_mode="combined",
+            dataflow_group="dab_demo_gold_at_scale_group",
+        )
+    return answers
 
 
 _BUNDLE_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -403,7 +443,7 @@ def _resolve_bundle_name(default_name: str, *, suffix: Optional[str] = None,
     jobs/pipelines). To force a NEW deployment, change ``bundle.name``:
 
       - ``suffix``: appended as ``<default>_<suffix>`` (eg. ``v2`` -> ``..._v2``).
-      - ``unique``: append a UTC timestamp ``_YYYYMMDD_HHMMSS`` to guarantee
+      - ``unique``: append a UTC timestamp with microseconds to generate
         a fresh name on every run.
 
     Both can be combined: ``<default>_<suffix>_<timestamp>``.
@@ -417,9 +457,9 @@ def _resolve_bundle_name(default_name: str, *, suffix: Optional[str] = None,
     if suffix:
         name = f"{name}_{suffix}"
     if unique:
-        ts = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
+        ts = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
         name = f"{name}_{ts}"
-    if not _BUNDLE_NAME_PATTERN.match(name):
+    if not _BUNDLE_NAME_PATTERN.fullmatch(name):
         raise SystemExit(
             f"Resolved bundle name {name!r} is not a valid DAB bundle name. "
             "It must match ^[a-z][a-z0-9_]*$ (lowercase letter, then "
@@ -442,7 +482,9 @@ def _materialize_answers_file(scenario: Scenario, uc_catalog_name: str, dest_dir
     — otherwise a `--unique-bundle-name` timestamp would drift between
     the two callsites.
     """
-    rendered = _render_answers_dict(scenario, uc_catalog_name, uc_schema)
+    rendered = _render_answers_dict(
+        scenario, uc_catalog_name, uc_schema, bundle_name=bundle_name_override,
+    )
     rendered.pop("_comment", None)
     if bundle_name_override:
         rendered["bundle_name"] = bundle_name_override
@@ -798,6 +840,54 @@ def _install_gold_demo_models(scenario: Scenario, bundle_dir: Path) -> None:
     )
 
 
+def _wire_gold_at_scale_job(bundle_dir: Path, schemas: Dict[str, str], catalog: str, *,
+                            data_path: str, rows: int, partitions: int) -> None:
+    """Keep the rendered pipeline tasks and add real Jobs tasks around them."""
+    resources = bundle_dir / "resources" / "sdp_meta_pipelines.yml"
+    doc = yaml.safe_load(resources.read_text())
+    job = doc["resources"]["jobs"]["pipelines"]
+    tasks = job["tasks"]
+    if [task["task_key"] for task in tasks] != ["bronze_silver", "gold"]:
+        raise SystemExit("Expected one combined Bronze/Silver pipeline task and one Gold pipeline task.")
+    bronze_silver, gold = tasks
+    expected_gold_dependency = [{"task_key": "bronze_silver"}]
+    if gold.get("depends_on") != expected_gold_dependency:
+        raise SystemExit("The Gold pipeline task must depend directly on the Bronze/Silver task.")
+
+    notebook_name = "gold_at_scale"
+    shutil.copyfile(DEMO_DIR / f"{notebook_name}.py", bundle_dir / "notebooks" / f"{notebook_name}.py")
+
+    def notebook_task(key, action, params, depends_on=None):
+        task = {
+            "task_key": key,
+            "notebook_task": {
+                "notebook_path": f"${{workspace.file_path}}/notebooks/{notebook_name}",
+                "base_parameters": {"action": action, "transaction_rows": str(rows), **params},
+            },
+        }
+        if depends_on:
+            task["depends_on"] = [{"task_key": depends_on}]
+        return task
+
+    generate_task = notebook_task("generate_inputs", "generate", {
+        "data_path": data_path, "output_partitions": str(partitions),
+    })
+    verify_task = notebook_task("verify_outputs", "verify", {
+        layer: f"{catalog}.{schemas[f'{layer}_target_schema']}"
+        for layer in ("bronze", "silver", "gold")
+    }, depends_on="gold")
+    bronze_silver["depends_on"] = [{"task_key": "generate_inputs"}]
+    # Input directories are overwritten on every run. Reset Auto Loader's
+    # checkpoints and rebuild both layers on every run, including scale changes.
+    for task in (bronze_silver, gold):
+        task["pipeline_task"]["full_refresh"] = True
+    job["tasks"] = [generate_task, bronze_silver, gold, verify_task]
+    job["max_concurrent_runs"] = 1
+    job["description"] = "Generate and verify deterministic retail data through separate SDP-META and Gold updates."
+    resources.write_text(yaml.safe_dump(doc, sort_keys=False))
+    print(f"[STAGE 4] Wired at-scale workflow: {rows:,} transactions, {partitions} output partitions")
+
+
 def _run_recipe(scenario: Scenario, bundle_dir: Path, *, apply: bool,
                 uc_catalog_name: str, profile: Optional[str],
                 uc_source_catalog: Optional[str] = None,
@@ -910,19 +1000,6 @@ def stage_bundle_init(scenario: Scenario, out_dir: Path, uc_catalog_name: str,
             "this demo: https://docs.databricks.com/dev-tools/cli/install.html"
         )
 
-    # Log which schema names the rendered bundle will use so the user can
-    # see at a glance whether --uc-schema is driving them or the
-    # per-scenario defaults are. Cheap and high-signal during multi-scenario runs.
-    schemas = _resolve_demo_schemas(scenario, uc_schema)
-    print(
-        f"[STAGE 1] Target schemas (catalog={uc_catalog_name}): "
-        f"sdp_meta={schemas['sdp_meta_schema']}, "
-        f"bronze={schemas['bronze_target_schema']}, "
-        f"silver={schemas['silver_target_schema']}, "
-        f"gold={schemas['gold_target_schema']}"
-        + ("  [from --uc-schema]" if uc_schema else "  [scenario defaults]")
-    )
-
     # Resolve bundle_name ONCE so the dir we compute below and the
     # answers JSON we materialize next agree on the value (relevant when
     # --unique-bundle-name is set, which would otherwise generate a
@@ -939,6 +1016,15 @@ def stage_bundle_init(scenario: Scenario, out_dir: Path, uc_catalog_name: str,
             f"[STAGE 1] Bundle name override: {json_default!r} -> {bundle_name_override!r}"
             f"  (suffix={bundle_name_suffix!r}, unique={unique_bundle_name})"
         )
+
+    schemas = _resolve_demo_schemas(scenario, uc_schema, bundle_name=bundle_name_override)
+    print(
+        f"[STAGE 1] Target schemas (catalog={uc_catalog_name}): "
+        f"sdp_meta={schemas['sdp_meta_schema']}, "
+        f"bronze={schemas['bronze_target_schema']}, "
+        f"silver={schemas['silver_target_schema']}, "
+        f"gold={schemas['gold_target_schema']}"
+    )
 
     # `databricks bundle init` refuses to overwrite an existing scaffold, so
     # the demo is non-idempotent by default. Re-running after a previous
@@ -993,7 +1079,7 @@ def stage_bundle_init(scenario: Scenario, out_dir: Path, uc_catalog_name: str,
     # for kafka/eventhub) is the only thing populating onboarding.yml.
     if (
         scenario.name in _DELTA_SCENARIO_NAMES
-        or scenario.name in {"kafka", "eventhub", "multi_pipeline_cloudfiles"}
+        or scenario.name in {"kafka", "eventhub", "multi_pipeline_cloudfiles", _GOLD_AT_SCALE}
     ):
         _strip_example_onboarding_entry(bundle_dir)
 
@@ -1313,6 +1399,8 @@ def stage_recipe(scenario: Scenario, bundle_dir: Path, *, apply_recipe: bool,
                  uc_source_schema: Optional[str] = None,
                  create_missing_uc: bool = True,
                  demo_data_volume_path: Optional[str] = None) -> None:
+    if scenario.recipe_name is None:
+        return
     _banner("STAGE 4", f"recipes/{scenario.recipe_name}  ({'apply' if apply_recipe else 'dry-run'})")
     if scenario.recipe_requires_workspace and not apply_recipe:
         print(
@@ -1345,12 +1433,37 @@ def stage_recipe(scenario: Scenario, bundle_dir: Path, *, apply_recipe: bool,
         raise SystemExit(f"recipe {scenario.recipe_name} failed with exit code {rc}")
 
 
-def stage_validate(bundle_dir: Path, profile: Optional[str]) -> None:
-    _banner("STAGE 5", "bundle-validate  (sdp-meta sanity checks + databricks validate)")
-    rc = bundle_validate(BundleValidateCommand(
-        bundle_dir=str(bundle_dir),
-        profile=profile,
-    ))
+def _validate_demo_bundle(
+    bundle_dir: Path, profile: Optional[str], *, apply_databricks_validate: bool
+) -> int:
+    if apply_databricks_validate:
+        return bundle_validate(BundleValidateCommand(
+            bundle_dir=str(bundle_dir),
+            profile=profile,
+        ))
+    if not (bundle_dir / "databricks.yml").is_file():
+        print(f"ERROR: {bundle_dir} does not look like a bundle (no databricks.yml)")
+        return 2
+    warnings: List[str] = []
+    errors = _sdp_meta_sanity_checks(bundle_dir, warnings=warnings)
+    for warning in warnings:
+        print(f"  WARNING: {warning}")
+    for error in errors:
+        print(f"  ERROR: {error}")
+    print(f"sdp-meta sanity checks: {'FAILED' if errors else 'OK'}")
+    return int(bool(errors))
+
+
+def stage_validate(
+    bundle_dir: Path, profile: Optional[str], *, apply_databricks_validate: bool = False
+) -> None:
+    checks = "sdp-meta sanity checks"
+    if apply_databricks_validate:
+        checks += " + databricks validate"
+    _banner("STAGE 5", f"bundle-validate  ({checks})")
+    rc = _validate_demo_bundle(
+        bundle_dir, profile, apply_databricks_validate=apply_databricks_validate
+    )
     if rc != 0:
         raise SystemExit(f"bundle-validate exited with code {rc}")
     _print_onboarding_summary(bundle_dir)
@@ -1367,6 +1480,8 @@ def _validate_with_target_environment(
     bundle_dir: Path,
     profile: Optional[str],
     environment: Dict[str, str],
+    *,
+    apply_databricks_validate: bool,
 ) -> int:
     """Run bundle validation with isolated Databricks target environment."""
     saved = {
@@ -1377,10 +1492,9 @@ def _validate_with_target_environment(
         for key in _BUNDLE_TARGET_ENV_KEYS:
             os.environ.pop(key, None)
         os.environ.update(environment)
-        return bundle_validate(BundleValidateCommand(
-            bundle_dir=str(bundle_dir),
-            profile=profile,
-        ))
+        return _validate_demo_bundle(
+            bundle_dir, profile, apply_databricks_validate=apply_databricks_validate
+        )
     finally:
         for key in _BUNDLE_TARGET_ENV_KEYS:
             os.environ.pop(key, None)
@@ -1473,13 +1587,15 @@ def stage_assert_customized_bundle_validation(
     scenario: Scenario,
     bundle_dir: Path,
     profile: Optional[str],
+    *,
+    apply_databricks_validate: bool = False,
 ) -> None:
     """Exercise customized target and task wiring against a rendered bundle."""
     if scenario.name != "multi_pipeline_cloudfiles":
         return
 
     _banner(
-        "STAGE 4B",
+        "STAGE 5",
         "custom target + transitive dependency validation",
     )
     _wire_transitive_pipeline_dependencies(bundle_dir)
@@ -1510,7 +1626,10 @@ def stage_assert_customized_bundle_validation(
             dev_group=primary_group,
             prod_group="wrong_prod_group",
         )
-        if _validate_with_target_environment(target_bundle, profile, {}) != 0:
+        if _validate_with_target_environment(
+            target_bundle, profile, {},
+            apply_databricks_validate=apply_databricks_validate,
+        ) != 0:
             raise SystemExit(
                 "Customized default-target validation failed"
             )
@@ -1526,6 +1645,7 @@ def stage_assert_customized_bundle_validation(
                 target_bundle,
                 profile,
                 {environment_key: "prod"},
+                apply_databricks_validate=apply_databricks_validate,
             )
             if rc != 0:
                 raise SystemExit(
@@ -1585,7 +1705,7 @@ def stage_assert_customized_bundle_validation(
             )
 
     print(
-        "[STAGE 4B] Verified default and environment-selected targets, "
+        "[STAGE 5] Verified default and environment-selected targets, "
         "transitive pipeline ordering, malformed targets, and cycle errors."
     )
 
@@ -1734,7 +1854,8 @@ def _uc_volume_path_exists(ws, path: str) -> bool:
 
 
 def _stage_conf_to_uc_volume(bundle_dir: Path, uc_catalog: str, uc_schema: str,
-                             uc_volume: str, profile: Optional[str]) -> str:
+                             uc_volume: str, profile: Optional[str], *,
+                             generated_data_path: Optional[str] = None) -> str:
     """Upload bundle's conf/* tree to a UC volume and rewrite workspace refs.
 
     Why: the seeded onboarding job's `python_wheel_task` passes
@@ -1768,6 +1889,11 @@ def _stage_conf_to_uc_volume(bundle_dir: Path, uc_catalog: str, uc_schema: str,
     volume_conf_base = f"/Volumes/{uc_catalog}/{uc_schema}/{uc_volume}/conf"
     volume_data_base = f"/Volumes/{uc_catalog}/{uc_schema}/{uc_volume}/demo_data"
     workspace_conf_token = "${workspace.file_path}/conf"
+    # These four paths are created by the job's first task, after onboarding
+    # specs have been written. Every other volume source must exist now.
+    generated_sources = {
+        f"{generated_data_path}/{table}" for table in _GOLD_AT_SCALE_TABLES
+    } if generated_data_path else set()
 
     ws = WorkspaceClient(profile=profile) if profile else WorkspaceClient()
     print(f"[STAGE 6] Staging conf/ -> {volume_conf_base}/  (Spark-readable on serverless)")
@@ -1817,6 +1943,7 @@ def _stage_conf_to_uc_volume(bundle_dir: Path, uc_catalog: str, uc_schema: str,
                     # template placeholder the user never created).
                     src_path_now = flow.get("source_details", {}).get("source_path_dev")
                     if (isinstance(src_path_now, str) and src_path_now.startswith("/Volumes/")
+                            and src_path_now.rstrip("/") not in generated_sources
                             and not _uc_volume_path_exists(ws, src_path_now.rstrip("/"))):
                         dropped += 1
                         print(
@@ -2021,6 +2148,8 @@ def _prune_dangling_conf_paths(bundle_dir: Path) -> None:
 def _set_onboarding_file_path(
     onboarding_job_path: Path,
     onboarding_path: str,
+    *,
+    already_staged: bool = False,
 ) -> None:
     """Update the onboarding task or fail clearly on hand-edited YAML."""
     onboarding_job = yaml.safe_load(onboarding_job_path.read_text()) or {}
@@ -2057,6 +2186,14 @@ def _set_onboarding_file_path(
             "`python_wheel_task.named_parameters`"
         )
     named_parameters["onboarding_file_path"] = onboarding_path
+    if already_staged:
+        # The launcher's upload already rewrote all conf paths. Do not copy
+        # it again or require a stage_conf entry point in a pre-staged wheel.
+        tasks[:] = [task for task in tasks if task.get("task_key") != "stage_conf"]
+        if "depends_on" in onboarding_task:
+            onboarding_task["depends_on"] = [
+                dep for dep in onboarding_task["depends_on"] if dep.get("task_key") != "stage_conf"
+            ]
     onboarding_job_path.write_text(
         yaml.safe_dump(onboarding_job, sort_keys=False)
     )
@@ -2065,7 +2202,8 @@ def _set_onboarding_file_path(
 def stage_deploy_and_run(bundle_dir: Path, profile: Optional[str], *,
                          uc_catalog: Optional[str] = None,
                          uc_schema: Optional[str] = None,
-                         uc_volume: Optional[str] = None) -> None:
+                         uc_volume: Optional[str] = None,
+                         generated_data_path: Optional[str] = None) -> None:
     """Run `databricks bundle deploy` + `bundle run` for onboarding & pipelines.
 
     When uc_catalog/schema/volume are provided, ALSO stages the bundle's
@@ -2095,6 +2233,7 @@ def stage_deploy_and_run(bundle_dir: Path, profile: Optional[str], *,
     if uc_catalog and uc_schema and uc_volume:
         volume_conf_base = _stage_conf_to_uc_volume(
             bundle_dir, uc_catalog, uc_schema, uc_volume, profile,
+            generated_data_path=generated_data_path,
         )
         onboarding_file_name = _resolve_onboarding_file_name(bundle_dir)
         onboarding_path = f"{volume_conf_base}/{onboarding_file_name}"
@@ -2105,6 +2244,7 @@ def stage_deploy_and_run(bundle_dir: Path, profile: Optional[str], *,
             _set_onboarding_file_path(
                 onboarding_job_path,
                 onboarding_path,
+                already_staged=bool(generated_data_path),
             )
         except (OSError, ValueError, yaml.YAMLError) as exc:
             raise SystemExit(
@@ -2260,6 +2400,34 @@ def _dump_pipeline_failure_diagnostics(bundle_dir: Path,
 # Entry point
 # ---------------------------------------------------------------------------
 
+def _ensure_at_scale_volume(catalog: str, schema: str, volume: str, profile: Optional[str], *,
+                            create_if_missing: bool) -> None:
+    from databricks.sdk import WorkspaceClient
+    from databricks.sdk.errors import AlreadyExists, NotFound
+    from databricks.sdk.service.catalog import VolumeType
+
+    ws = WorkspaceClient(profile=profile) if profile else WorkspaceClient()
+    full_schema = f"{catalog}.{schema}"
+    full_volume = f"{full_schema}.{volume}"
+    try:
+        ws.volumes.read(name=full_volume)
+        return
+    except NotFound as exc:
+        if not create_if_missing:
+            raise SystemExit(f"Create volume {full_volume} or omit --no-create-missing-uc.") from exc
+    try:
+        ws.schemas.get(full_name=full_schema)
+    except NotFound:
+        try:
+            ws.schemas.create(name=schema, catalog_name=catalog)
+        except AlreadyExists:
+            pass
+    try:
+        ws.volumes.create(catalog_name=catalog, schema_name=schema, name=volume, volume_type=VolumeType.MANAGED)
+    except AlreadyExists:
+        pass
+
+
 def _selected_scenarios(name: str) -> List[Scenario]:
     if name == "all":
         return list(SCENARIOS.values())
@@ -2271,14 +2439,13 @@ def _selected_scenarios(name: str) -> List[Scenario]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", maxsplit=1)[0])
     parser.add_argument("--scenario", default="all",
-                        choices=["cloudfiles", "cloudfiles_combined", "gold",
-                                 "multi_pipeline_cloudfiles", "kafka",
-                                 "eventhub", "delta", "all"],
+                        choices=[*SCENARIOS, "all"],
                         help="Which source scenario to run (default: all). "
                              "`cloudfiles` renders pipeline_mode=split; "
                              "`cloudfiles_combined` renders pipeline_mode=combined "
                              "(bronze+silver in ONE SDP Pipeline, same demo data); "
-                             "`gold` adds the native SQL Gold pipeline.")
+                             "`gold` adds the native SQL Gold pipeline; `gold_at_scale` "
+                             "generates and verifies a configurable workload in the job.")
     parser.add_argument("--uc-catalog-name", required=True,
                         help="Unity Catalog catalog the demo writes into. "
                              "Substituted into the answers files and CSVs.")
@@ -2293,16 +2460,24 @@ def main() -> int:
                              "bronze_target_schema=<uc-schema>_bronze, "
                              "silver_target_schema=<uc-schema>_silver, "
                              "gold_target_schema=<uc-schema>_gold. "
+                             "For gold_at_scale with a non-default bundle name, "
+                             "these schemas are derived from a deployment-specific base. "
                              "When omitted, per-scenario defaults are used "
                              "(e.g. sdp_meta_dab_demo_cf for the cloudfiles scenarios). "
                              "WARNING: with --scenario all + --uc-schema, every scenario "
                              "shares the same target schemas and bundle deploys will "
                              "collide on dataflowspec / Bronze / Silver / Gold tables.")
     parser.add_argument("--uc-volume", default=None,
-                        help="UC volume for prepare-wheel (only with --apply-prepare-wheel)")
+                        help="UC volume for prepare-wheel and at-scale data (at-scale default: demo_files)")
     parser.add_argument("--apply-prepare-wheel", action="store_true",
                         help="Actually build + upload the sdp-meta wheel. "
                              "Without this flag, the demo pins a placeholder.")
+    parser.add_argument("--staged-wheel", default=None, metavar="/Volumes/.../*.whl",
+                        help="Reuse an existing SDP-META wheel instead of building one (gold_at_scale only).")
+    parser.add_argument("--transaction-rows", default=1_000_000, type=int,
+                        help="Number of deterministic retail transactions in gold_at_scale (default: 1000000).")
+    parser.add_argument("--fixture-partitions", default=32, type=int,
+                        help="Number of output partitions for at-scale transaction Parquet (default: 32).")
     parser.add_argument("--pip-index-url", default=os.environ.get("PIP_INDEX_URL"),
                         help="Forwarded to `pip wheel` as --index-url. Use this "
                              "when pypi.org is not reachable from your network "
@@ -2334,8 +2509,8 @@ def main() -> int:
                              "side-by-side with an existing dev deployment instead "
                              "of overwriting it. Must contain only [a-z0-9_].")
     parser.add_argument("--unique-bundle-name", action="store_true",
-                        help="Append a UTC timestamp _YYYYMMDD_HHMMSS to the "
-                             "bundle name so EVERY run produces a fresh deployment "
+                        help="Append a UTC timestamp with microseconds to the "
+                             "bundle name for a fresh deployment "
                              "(combine with --bundle-name-suffix if you also want a "
                              "human-readable tag). Without this flag, DAB dev mode "
                              "intentionally OVERWRITES the previous deployment with "
@@ -2360,6 +2535,20 @@ def main() -> int:
                              "recipe references {uc_source_schema}.")
     args = parser.parse_args()
 
+    if args.transaction_rows < 1 or args.fixture_partitions < 1:
+        parser.error("--transaction-rows and --fixture-partitions must be positive")
+    if args.staged_wheel:
+        if args.scenario != _GOLD_AT_SCALE:
+            parser.error("--staged-wheel requires --scenario gold_at_scale")
+        if args.apply_prepare_wheel:
+            parser.error("--staged-wheel and --apply-prepare-wheel are mutually exclusive")
+        if not re.fullmatch(r"/Volumes/(?:[^/]+/){3}(?:[^/]+/)*[^/]+\.whl", args.staged_wheel):
+            parser.error("--staged-wheel must be a /Volumes/<catalog>/<schema>/<volume>/.../*.whl path")
+    if args.scenario == _GOLD_AT_SCALE and args.apply_deploy and not (
+        args.staged_wheel or args.apply_prepare_wheel
+    ):
+        parser.error("gold_at_scale deployment requires --staged-wheel or --apply-prepare-wheel")
+
     # Validate UC identifiers up-front so the demo fails fast with a clear
     # error message rather than producing a bundle that breaks at deploy
     # time on a hyphenated catalog (issue #261). Strict regular SQL
@@ -2380,6 +2569,9 @@ def main() -> int:
 
     failures: List[str] = []
     for scenario in _selected_scenarios(args.scenario):
+        if scenario.name == _GOLD_AT_SCALE and args.scenario == "all" and args.apply_deploy:
+            print("Skipping gold_at_scale deployment under --scenario all; select it explicitly to run.")
+            continue
         print(f"\n\n{'#' * 78}\n# SCENARIO: {scenario.name}\n# {scenario.description}\n{'#' * 78}")
         try:
             bundle_dir = stage_bundle_init(
@@ -2392,16 +2584,43 @@ def main() -> int:
             extras = args.pip_extra_index_url
             if not extras and os.environ.get("PIP_EXTRA_INDEX_URL"):
                 extras = [u for u in os.environ["PIP_EXTRA_INDEX_URL"].split() if u]
-            demo_data_volume_path = stage_prepare_wheel(
-                scenario, bundle_dir,
-                apply=args.apply_prepare_wheel,
-                uc_catalog_name=args.uc_catalog_name,
-                uc_schema=args.uc_schema, uc_volume=args.uc_volume,
-                profile=args.profile,
-                pip_index_url=args.pip_index_url,
-                pip_extra_index_urls=extras,
-                create_if_missing=args.create_missing_uc,
-            )
+            target_schema, target_volume = args.uc_schema, args.uc_volume
+            generated_data_path = None
+            if scenario.name == _GOLD_AT_SCALE:
+                schemas = _resolve_demo_schemas(
+                    scenario, args.uc_schema, bundle_name=bundle_dir.name,
+                )
+                target_schema = schemas["sdp_meta_schema"]
+                target_volume = args.uc_volume or "demo_files"
+                generated_data_path = (
+                    f"/Volumes/{args.uc_catalog_name}/{target_schema}/{target_volume}/gold_at_scale_data"
+                )
+                _wire_gold_at_scale_job(
+                    bundle_dir, schemas, args.uc_catalog_name, data_path=generated_data_path,
+                    rows=args.transaction_rows, partitions=args.fixture_partitions,
+                )
+            if args.staged_wheel:
+                _banner("STAGE 2", "Reuse pre-staged SDP-META wheel")
+                _set_dependency_default(bundle_dir, args.staged_wheel)
+                demo_data_volume_path = None
+                if args.apply_deploy:
+                    _ensure_at_scale_volume(
+                        args.uc_catalog_name, target_schema, target_volume, args.profile,
+                        create_if_missing=args.create_missing_uc,
+                    )
+            else:
+                demo_data_volume_path = stage_prepare_wheel(
+                    scenario, bundle_dir,
+                    apply=args.apply_prepare_wheel,
+                    uc_catalog_name=args.uc_catalog_name,
+                    uc_schema=target_schema, uc_volume=target_volume,
+                    profile=args.profile,
+                    pip_index_url=args.pip_index_url,
+                    pip_extra_index_urls=extras,
+                    create_if_missing=args.create_missing_uc,
+                )
+            if generated_data_path:
+                demo_data_volume_path = generated_data_path
             stage_add_flow(
                 scenario, bundle_dir, args.uc_catalog_name,
                 demo_data_volume_path=demo_data_volume_path,
@@ -2429,18 +2648,26 @@ def main() -> int:
                 create_missing_uc=args.create_missing_uc,
                 demo_data_volume_path=demo_data_volume_path,
             )
+            apply_databricks_validate = (
+                args.apply_databricks_validate or args.apply_deploy
+            )
             stage_assert_customized_bundle_validation(
                 scenario,
                 bundle_dir,
                 args.profile,
+                apply_databricks_validate=apply_databricks_validate,
             )
-            stage_validate(bundle_dir, args.profile)
+            stage_validate(
+                bundle_dir, args.profile,
+                apply_databricks_validate=apply_databricks_validate,
+            )
             if args.apply_deploy:
                 stage_deploy_and_run(
                     bundle_dir, args.profile,
                     uc_catalog=args.uc_catalog_name,
-                    uc_schema=args.uc_schema,
-                    uc_volume=args.uc_volume,
+                    uc_schema=target_schema,
+                    uc_volume=target_volume,
+                    generated_data_path=generated_data_path,
                 )
         except SystemExit as exc:
             print(f"\n[SCENARIO {scenario.name}] FAILED: {exc}")

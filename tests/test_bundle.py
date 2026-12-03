@@ -3068,15 +3068,34 @@ class EndToEndRenderTests(unittest.TestCase):
             errors = _sdp_meta_sanity_checks(rendered)
             self.assertEqual(len(errors), 1)
             self.assertIn(
-                "add at least one Silver-compatible native SDP SQL model",
+                "contains no .sql files",
                 errors[0],
             )
             gold_models = rendered / "gold" / "models"
             gold_models.mkdir(parents=True, exist_ok=True)
-            (gold_models / "business_summary.sql").write_text(
-                "CREATE OR REFRESH MATERIALIZED VIEW business_summary AS SELECT 1;\n"
-            )
+            demo = REPO_ROOT / "demo" / "gold"
+            for model in (
+                demo / "models" / "customer_360.sql",
+                demo / "agent_authored/gold/models/customer_profitability.sql",
+            ):
+                shutil.copyfile(model, gold_models / model.name)
+            gold_specs = rendered / "gold" / "specs"
+            gold_specs.mkdir()
+            spec = demo / "agent_authored/gold/specs/customer_profitability.yml"
+            shutil.copyfile(spec, gold_specs / spec.name)
             self.assertEqual(_sdp_meta_sanity_checks(rendered), [])
+            bundle_config = rendered / "databricks.yml"
+            config = yaml.safe_load(bundle_config.read_text())
+            config["targets"]["prod"]["resources"] = {
+                "jobs": {"pipelines": {"tasks": [{
+                    "task_key": "gold",
+                    "pipeline_task": {"pipeline_id": "${resources.pipelines.bronze.id}"},
+                }]}},
+            }
+            bundle_config.write_text(yaml.safe_dump(config))
+            self.assertEqual(_sdp_meta_sanity_checks(rendered, target="dev"), [])
+            self.assertTrue(any("Target 'prod': Gold task must be a pipeline task" in error
+                                for error in _sdp_meta_sanity_checks(rendered)))
 
     def test_gold_dependency_tracks_silver_producer_and_quality_wrapper(self):
         cases = (
@@ -3111,6 +3130,159 @@ class EndToEndRenderTests(unittest.TestCase):
                 self.assertEqual(
                     gold_task["depends_on"], [{"task_key": expected}]
                 )
+                self._strip_placeholders(rendered / "conf" / "onboarding.yml", "yml")
+                models_dir = rendered / "gold/models"
+                models_dir.mkdir(parents=True, exist_ok=True)
+                (models_dir / "gold_result.sql").write_text(
+                    "CREATE OR REFRESH MATERIALIZED VIEW gold_result AS SELECT 1 AS id\n"
+                )
+                self.assertEqual(_sdp_meta_sanity_checks(rendered), [])
+
+    def test_gold_requires_success_gated_paths_through_intermediate_tasks(self):
+        with _tempdir() as tmp:
+            root = self._render(self._common_answers(gold_enabled=True), tmp)
+            self._strip_placeholders(root / "conf/onboarding.yml", "yml")
+            model = root / "gold/models/gold_result.sql"
+            model.parent.mkdir(parents=True, exist_ok=True)
+            model.write_text("CREATE OR REFRESH MATERIALIZED VIEW gold_result AS SELECT 1 AS id\n")
+            resource = root / "resources/sdp_meta_pipelines.yml"
+            doc = yaml.safe_load(resource.read_text())
+            tasks = doc["resources"]["jobs"]["pipelines"]["tasks"]
+            gold = next(task for task in tasks if task["task_key"] == "gold")
+            producer = gold["depends_on"][0]
+            gold["depends_on"] = [{"task_key": "bridge"}]
+            bridge = {"task_key": "bridge", "depends_on": [producer], "notebook_task": {"notebook_path": "test"}}
+            alternate = {"task_key": "alternate", "notebook_task": {"notebook_path": "test"}}
+            tasks.extend([bridge, alternate])
+            for mode, deps, accepted in (
+                (None, [producer], True),
+                ("ALL_SUCCESS", [producer], True),
+                ("NONE_FAILED", [producer, {"task_key": "alternate"}], True),
+                ("AT_LEAST_ONE_SUCCESS", [producer], True),
+                ("AT_LEAST_ONE_SUCCESS", [producer, {"task_key": "alternate"}], False),
+                ("ALL_DONE", [producer], False),
+                ("AT_LEAST_ONE_FAILED", [producer], False),
+                ("ALL_FAILED", [producer], False),
+            ):
+                with self.subTest(mode=mode, deps=deps):
+                    bridge.update(run_if=mode, depends_on=deps)
+                    resource.write_text(yaml.safe_dump(doc))
+                    errors = _sdp_meta_sanity_checks(root)
+                    if accepted:
+                        self.assertEqual(errors, [])
+                    else:
+                        self.assertTrue(any("success-gated dependency path" in error for error in errors), errors)
+            # An unrelated fail-tolerant branch does not undo a valid path.
+            bridge["run_if"] = "ALL_DONE"
+            gold["depends_on"].append(producer)
+            resource.write_text(yaml.safe_dump(doc))
+            self.assertEqual(_sdp_meta_sanity_checks(root), [])
+            (root / "resources/target-job.yml").write_text(yaml.safe_dump({"targets": {"prod": {
+                "resources": {"jobs": {"pipelines": {"tasks": [
+                    {"task_key": producer["task_key"], "depends_on": [{"task_key": "alternate"}]},
+                ]}}},
+            }}}))
+            self.assertEqual(_sdp_meta_sanity_checks(root, target="prod"), [])
+
+    def test_gold_rejects_a_producer_or_bridge_skipped_in_one_target(self):
+        with _tempdir() as tmp:
+            root = self._render(self._common_answers(gold_enabled=True), tmp)
+            self._strip_placeholders(root / "conf/onboarding.yml", "yml")
+            model = root / "gold/models/gold_result.sql"
+            model.parent.mkdir(parents=True, exist_ok=True)
+            model.write_text("CREATE MATERIALIZED VIEW gold_result AS SELECT 1 AS id\n")
+            path = root / "resources/sdp_meta_pipelines.yml"
+            doc = yaml.safe_load(path.read_text())
+            tasks = doc["resources"]["jobs"]["pipelines"]["tasks"]
+            gold = next(task for task in tasks if task["task_key"] == "gold")
+            producer = gold["depends_on"][0]["task_key"]
+            tasks += [
+                {"task_key": "condition", "condition_task": {"op": "EQUAL_TO", "left": "1", "right": "2"}},
+                {"task_key": "bridge", "depends_on": [{"task_key": producer}],
+                 "notebook_task": {"notebook_path": "bridge"}},
+                {"task_key": "monitor", "notebook_task": {"notebook_path": "monitor"}},
+            ]
+            gold["depends_on"] = [{"task_key": "bridge"}, {"task_key": "monitor"}]
+            path.write_text(yaml.safe_dump(doc))
+            for task_key in (producer, "bridge"):
+                with self.subTest(task=task_key):
+                    overlay = {"task_key": task_key, "depends_on": [{"task_key": "condition", "outcome": "true"}]}
+                    (root / "resources/target-job.yml").write_text(yaml.safe_dump({"targets": {"prod": {
+                        "resources": {"jobs": {"pipelines": {"tasks": [overlay]}}},
+                    }}}))
+                    self.assertEqual(_sdp_meta_sanity_checks(root, target="dev"), [])
+                    errors = _sdp_meta_sanity_checks(root, target="prod")
+                    self.assertTrue(any("success-gated dependency path" in error for error in errors), errors)
+                    output = StringIO()
+                    result = bundle_add_gold(BundleAddGoldCommand(str(root)), output=output)
+                    if task_key == "bridge":
+                        self.assertEqual(result, 0, output.getvalue())
+                        # A direct edge fixes the bypass without touching the bridge or other targets.
+                        self.assertEqual(_sdp_meta_sanity_checks(root), [])
+                    else:
+                        self.assertEqual(result, 2, output.getvalue())
+
+    def test_add_gold_wires_target_only_silver_tasks_without_touching_custom_tasks(self):
+        with _tempdir() as tmp:
+            root = self._render(self._common_answers(gold_enabled=False), tmp)
+            self._strip_placeholders(root / "conf/onboarding.yml", "yml")
+            model = root / "gold/models/gold_result.sql"
+            model.parent.mkdir(parents=True, exist_ok=True)
+            model.write_text("CREATE MATERIALIZED VIEW gold_result AS SELECT 1 AS id\n")
+            resource = root / "resources/sdp_meta_pipelines.yml"
+            doc = yaml.safe_load(resource.read_text())
+            tasks = doc["resources"]["jobs"]["pipelines"]["tasks"]
+            silver = tasks.pop(next(i for i, t in enumerate(tasks) if t["task_key"] == "silver"))
+            resource.write_text(yaml.safe_dump(doc))
+            custom = root / "resources/target-tasks.yml"
+            custom.write_text(yaml.safe_dump({"targets": {
+                target: {"resources": {"jobs": {"pipelines": {"tasks": [
+                    {**silver, "task_key": f"{target}_silver"},
+                    {"task_key": "monitor", "notebook_task": {"notebook_path": "monitor"}},
+                ]}}}} for target in ("dev", "prod")
+            }}))
+            before = custom.read_bytes()
+            output = StringIO()
+            self.assertEqual(bundle_add_gold(BundleAddGoldCommand(str(root)), output=output), 0, output.getvalue())
+            self.assertEqual(custom.read_bytes(), before)
+            updated = yaml.safe_load(resource.read_text())
+            self.assertNotIn("depends_on", updated["resources"]["jobs"]["pipelines"]["tasks"][-1])
+            for target in ("dev", "prod"):
+                self.assertEqual(
+                    updated["targets"][target]["resources"]["jobs"]["pipelines"]["tasks"],
+                    [{"task_key": "gold", "depends_on": [{"task_key": f"{target}_silver"}]}],
+                )
+                self.assertEqual(_sdp_meta_sanity_checks(root, target=target), [])
+            original = resource.read_bytes()
+            self.assertEqual(bundle_add_gold(BundleAddGoldCommand(str(root)), output=StringIO()), 0)
+            self.assertEqual(resource.read_bytes(), original)
+
+    def test_add_gold_and_validation_find_marker_in_sibling_include(self):
+        with _tempdir() as tmp:
+            root = self._render(self._common_answers(gold_enabled=True), tmp)
+            self._strip_placeholders(root / "conf/onboarding.yml", "yml")
+            model = root / "gold/models/gold_result.sql"
+            model.parent.mkdir(parents=True, exist_ok=True)
+            model.write_text("CREATE OR REFRESH MATERIALIZED VIEW gold_result AS SELECT 1 AS id\n")
+            path = root / "resources/variables.yml"
+            doc = yaml.safe_load(path.read_text())
+            marker = doc["variables"].pop("gold_enabled")
+            path.write_text(yaml.safe_dump(doc))
+            (root / "resources/gold-marker.yml").write_text(yaml.safe_dump({"variables": {"gold_enabled": marker}}))
+            output = StringIO()
+            self.assertEqual(bundle_add_gold(BundleAddGoldCommand(str(root)), output=output), 0)
+            self.assertIn("already enabled", output.getvalue())
+            self.assertEqual(_sdp_meta_sanity_checks(root), [])
+
+    def test_gold_bronze_only_render_reports_incompatible_configuration(self):
+        with _tempdir() as tmp:
+            config = tmp / "answers.json"
+            config.write_text(json.dumps(self._common_answers(gold_enabled=True, layer="bronze")))
+            output = StringIO()
+            result = bundle_init(BundleInitCommand(str(tmp), config_file=str(config)), output=output)
+            self.assertNotEqual(result, 0)
+            self.assertIn("Use bundle-init-gold", output.getvalue())
+            self.assertFalse(any(tmp.glob("*/databricks.yml")))
 
 
 # ---------------------------------------------------------------------------
@@ -3417,9 +3589,145 @@ class PipelineOwnershipHelperTests(unittest.TestCase):
 
 
 class BundleAddGoldTests(unittest.TestCase):
+    def test_public_cli_enables_gold_without_workspace_client(self):
+        from databricks.labs.sdp_meta.cli import main
+
+        with _tempdir() as tmp:
+            bundle = self._make_bundle(tmp)
+            path = bundle / "resources/sdp_meta_pipelines.yml"
+            doc = yaml.safe_load(path.read_text())
+            doc["resources"]["jobs"]["pipelines"]["tasks"].append({
+                "task_key": "run_silver",
+                "pipeline_task": {"pipeline_id": "${resources.pipelines.silver.id}"},
+            })
+            path.write_text(yaml.safe_dump(doc))
+            with patch("databricks.labs.sdp_meta.cli.WorkspaceClient") as workspace:
+                main(json.dumps({"command": "bundle-add-gold", "flags": {"bundle-dir": str(bundle)}}))
+            workspace.assert_not_called()
+            doc = yaml.safe_load(path.read_text())
+            gold = doc["resources"]["jobs"]["pipelines"]["tasks"][-1]
+            self.assertEqual(gold["depends_on"], [{"task_key": "run_silver"}])
+
+    def test_standalone_public_cli_authoring_and_static_delivery(self):
+        from databricks.labs.sdp_meta.cli import main
+
+        with _tempdir() as tmp:
+            root = tmp / "sales_gold"
+            with patch("databricks.labs.sdp_meta.cli.WorkspaceClient") as workspace:
+                main(json.dumps({"command": "bundle-init-gold", "flags": {
+                    "output-dir": str(tmp), "name": root.name, "catalog": "analytics", "schema": "gold_dev",
+                }}))
+                main(json.dumps({"command": "gold-init", "flags": {
+                    "bundle-dir": str(root), "name": "customer_sales", "mode": "bring_your_own",
+                    "uc-inputs": "curated.sales.transactions", "grain": "customer_id",
+                }}))
+            workspace.assert_not_called()
+            self.assertFalse((root / "conf").exists())
+            self.assertFalse((root / "resources/sdp_meta_onboarding_job.yml").exists())
+            self.assertTrue(any("contains no .sql files" in error for error in _sdp_meta_sanity_checks(root)))
+            model = root / "gold/models/customer_sales.sql"
+            model.write_text("CREATE OR REFRESH MATERIALIZED VIEW customer_sales AS "
+                             "SELECT DISTINCT customer_id FROM curated.sales.transactions\n")
+            self.assertEqual(_sdp_meta_sanity_checks(root), [])
+            for decoy in (
+                "SELECT 'CREATE MATERIALIZED VIEW customer_sales' AS text\n",
+                "CREATE TEMPORARY VIEW `CREATE MATERIALIZED VIEW customer_sales` AS SELECT 1\n",
+                "/* outer /* nested */ CREATE MATERIALIZED VIEW customer_sales */ SELECT 1\n",
+            ):
+                model.write_text(decoy)
+                self.assertTrue(any("expected exactly one materialized-view" in error
+                                    for error in _sdp_meta_sanity_checks(root)))
+            model.write_text("CREATE OR REFRESH /* comment */ MATERIALIZED VIEW `customer_sales` AS "
+                             "SELECT DISTINCT customer_id FROM curated.sales.transactions\n")
+            self.assertEqual(_sdp_meta_sanity_checks(root), [])
+            for name in (
+                "analytics.gold_dev.customer_sales",
+                "`customer_sales`.`wrong_schema`.`wrong_table`",
+                "`customer_sales` /* comment */ . wrong_schema . `wrong_table`",
+            ):
+                model.write_text(f"CREATE MATERIALIZED VIEW {name} AS SELECT 1 AS customer_id\n")
+                errors = _sdp_meta_sanity_checks(root)
+                self.assertTrue(any("unqualified dataset name" in error for error in errors), errors)
+                self.assertTrue(any("missing native dataset declaration" in error for error in errors), errors)
+            model.write_text("CREATE OR REFRESH MATERIALIZED VIEW wrong_name AS "
+                             "SELECT DISTINCT customer_id FROM curated.sales.transactions\n")
+            self.assertTrue(any("missing native dataset declaration" in error
+                                for error in _sdp_meta_sanity_checks(root)))
+
+    def test_gold_delivery_uses_included_configuration_and_sync_rules(self):
+        from databricks.labs.sdp_meta.gold_bundle import init_gold_bundle
+        from databricks.labs.sdp_meta.gold_model_spec import init_gold_model_spec
+
+        with _tempdir() as tmp:
+            self.assertEqual(init_gold_bundle(tmp, name="sales", catalog="analytics", schema="gold_dev"), 0)
+            root = tmp / "sales"
+            init_gold_model_spec(
+                root, name="sales", grain=["id"], uc_inputs=["curated.sales.orders"], mode="bring_your_own",
+            )
+            model = root / "gold/models/sales.sql"
+            sql = "CREATE OR REFRESH {}MATERIALIZED VIEW sales AS SELECT id FROM curated.sales.orders\n"
+            model.write_text(sql.format("PRIVATE "))
+            errors = _sdp_meta_sanity_checks(root, target="dev")
+            self.assertTrue(any("at least one published dataset" in error for error in errors), errors)
+            self.assertTrue(any("missing native dataset declaration" in error for error in errors), errors)
+            model.write_text(sql.format(""))
+            helper = model.with_name("helper.sql")
+            helper.write_text("CREATE PRIVATE STREAMING TABLE helper AS SELECT 1 AS id\n")
+            self.assertEqual(_sdp_meta_sanity_checks(root, target="dev"), [])
+            consumer_spec = init_gold_model_spec(
+                root, name="consumer", grain=["id"], gold_inputs=["helper"], mode="bring_your_own",
+            )
+            consumer = model.with_name("consumer.sql")
+            consumer.write_text("CREATE MATERIALIZED VIEW consumer AS SELECT id FROM helper\n")
+            self.assertTrue(any("references missing Gold dataset 'helper'" in error
+                                for error in _sdp_meta_sanity_checks(root, target="dev")))
+            consumer.unlink()
+            consumer_spec.unlink()
+            helper.unlink()
+            override = root / "resources/override.yml"
+
+            def set_target(values):
+                override.write_text(yaml.safe_dump({"targets": {"prod": values}}))
+
+            set_target({"sync": {"exclude": ["../gold/**/sales.sql"]}})
+            self.assertEqual(_sdp_meta_sanity_checks(root, target="dev"), [])
+            self.assertTrue(any("excluded from bundle sync" in error
+                                for error in _sdp_meta_sanity_checks(root, target="prod")))
+            set_target({"sync": {"paths": None, "exclude": ["../gold/models/${bundle.target}.sql"]}})
+            self.assertEqual(_sdp_meta_sanity_checks(root, target="prod"), [])
+            override.write_text("sync:\n  paths: null\n  exclude: ['../gold/models/${bundle.target}.sql']\n"
+                                "targets: {sales: {}}\n")
+            self.assertEqual(_sdp_meta_sanity_checks(root, target="prod"), [])
+            errors = _sdp_meta_sanity_checks(root, target="sales")
+            self.assertTrue(any("excluded from bundle sync" in error for error in errors), errors)
+            self.assertFalse(any("unresolved substitution" in error for error in errors), errors)
+            set_target({"sync": {"exclude": ["../${var.gold_models_path}/**"]}})
+            self.assertEqual(_sdp_meta_sanity_checks(root, target="dev"), [])
+            self.assertTrue(any("excluded from bundle sync" in error
+                                for error in _sdp_meta_sanity_checks(root, target="prod")))
+            set_target({"sync": {"exclude": ["${var.unknown}/**"]}})
+            self.assertTrue(any("unresolved substitution ${var.unknown}" in error
+                                for error in _sdp_meta_sanity_checks(root, target="prod")))
+            for change, message in (
+                ({"pipeline_task": {"pipeline_id": "wrong"}}, "Gold task must be a pipeline task"),
+                ({"depends_on": 7}, "malformed `depends_on`"),
+            ):
+                set_target({"resources": {"jobs": {"pipelines": {"tasks": [{"task_key": "gold", **change}]}}}})
+                self.assertTrue(any(message in error for error in _sdp_meta_sanity_checks(root, target="prod")))
+            override.unlink()
+            ignore = root / ".gitignore"
+            ignore.write_text("gold/models/\n")
+            self.assertTrue(any("excluded from bundle sync" in error
+                                for error in _sdp_meta_sanity_checks(root, target="dev")))
+            override.write_text("sync:\n  include:\n    - ../gold/models/*.sql\n")
+            self.assertEqual(_sdp_meta_sanity_checks(root, target="dev"), [])
+            override.write_text("sync:\n  include:\n    - ../gold/models/*.sql\n  exclude:\n    - '../**/sales.sql'\n")
+            self.assertTrue(any("excluded from bundle sync" in error
+                                for error in _sdp_meta_sanity_checks(root, target="dev")))
+
     def _make_bundle(self, tmp: Path) -> Path:
         (tmp / "resources").mkdir()
-        (tmp / "databricks.yml").write_text("bundle: {name: test}\n")
+        (tmp / "databricks.yml").write_text("bundle: {name: test}\ninclude: [resources/*.yml]\n")
         (tmp / "resources" / "variables.yml").write_text(
             yaml.safe_dump({
                 "variables": {
@@ -3466,9 +3774,172 @@ class BundleAddGoldTests(unittest.TestCase):
             )
 
             self.assertEqual(result, 2)
-            self.assertIn("no upstream `silver` task", output.getvalue())
+            self.assertIn("no upstream Silver-producing task", output.getvalue())
             self.assertEqual(variables_path.read_text(), variables_before)
             self.assertEqual(pipelines_path.read_text(), pipelines_before)
+
+    def test_gold_paths_follow_the_file_declaring_each_field(self):
+        from databricks.labs.sdp_meta.gold_bundle import init_gold_bundle
+        from databricks.labs.sdp_meta.gold_model_spec import init_gold_model_spec
+
+        with _tempdir() as tmp:
+            init_gold_bundle(tmp, name="sales", catalog="analytics", schema="gold_dev")
+            root = tmp / "sales"
+            init_gold_model_spec(
+                root, name="sales", grain=["id"], uc_inputs=["curated.sales.orders"], mode="bring_your_own",
+            )
+            (root / "gold/models/sales.sql").write_text(
+                "CREATE MATERIALIZED VIEW sales AS SELECT id FROM curated.sales.orders\n"
+            )
+            resource = root / "resources/sdp_meta_pipelines.yml"
+            nested = root / "resources/nested/pipelines.yml"
+            nested.parent.mkdir()
+            doc = yaml.safe_load(resource.read_text())
+            gold = doc["resources"]["pipelines"]["gold"]
+            original_library = gold.pop("libraries")
+            gold["root_path"] = "../.."
+            nested.write_text(yaml.safe_dump(doc))
+            resource.write_text(yaml.safe_dump({"resources": {"pipelines": {"gold": {
+                "libraries": original_library,
+            }}}}))
+            bundle_config = root / "databricks.yml"
+            config = yaml.safe_load(bundle_config.read_text())
+            config["include"].append("resources/nested/*.yml")
+            bundle_config.write_text(yaml.safe_dump(config))
+            self.assertEqual(_sdp_meta_sanity_checks(root, target="dev"), [])
+            gold["root_path"] = ".."
+            nested.write_text(yaml.safe_dump(doc))
+            self.assertTrue(any("root_path" in error for error in _sdp_meta_sanity_checks(root, target="dev")))
+            gold["root_path"] = "../.."
+            gold["libraries"] = original_library
+            nested.write_text(yaml.safe_dump(doc))
+            resource.unlink()
+            self.assertTrue(any("library glob" in error for error in _sdp_meta_sanity_checks(root, target="dev")))
+            gold["libraries"] = [{"glob": {"include": "../../${var.gold_models_path}/**"}}]
+            nested.write_text(yaml.safe_dump(doc))
+            self.assertEqual(_sdp_meta_sanity_checks(root, target="dev"), [])
+
+    def test_gold_delivery_uses_local_variable_and_sync_path_overrides(self):
+        from databricks.labs.sdp_meta.gold_bundle import init_gold_bundle
+        from databricks.labs.sdp_meta.gold_model_spec import init_gold_model_spec
+
+        with _tempdir() as tmp:
+            init_gold_bundle(tmp, name="sales", catalog="analytics", schema="gold_dev")
+            root = tmp / "sales"
+            init_gold_model_spec(
+                root, name="sales", grain=["id"], uc_inputs=["curated.sales.orders"], mode="bring_your_own",
+            )
+            model = root / "gold/models/sales.sql"
+            model.write_text("CREATE MATERIALIZED VIEW sales AS SELECT id FROM curated.sales.orders\n")
+            override_path = root / ".databricks/bundle/dev/variable-overrides.json"
+            override_path.parent.mkdir(parents=True)
+            override_path.write_text(json.dumps({"gold_models_path": "not-there", "model_sync_dir": "gold/models"}))
+            resources = root / "resources/sync.yml"
+            resources.write_text(
+                "variables: {model_sync_dir: {default: not-there}}\n"
+                "targets: {dev: {variables: {gold_models_path: gold/models, model_sync_dir: not-there}, "
+                "sync: {paths: ['../${var.model_sync_dir}']}}}\n"
+            )
+            self.assertTrue(any("'not-there' contains no .sql" in error
+                                for error in _sdp_meta_sanity_checks(root, target="dev")))
+            self.assertEqual(_sdp_meta_sanity_checks(root, target="prod"), [])
+            with patch.dict(os.environ, {"BUNDLE_VAR_gold_models_path": "gold/models"}):
+                self.assertEqual(_sdp_meta_sanity_checks(root, target="dev"), [])
+                with patch.dict(os.environ, {"BUNDLE_VAR_model_sync_dir": "conf"}):
+                    self.assertTrue(any("excluded from bundle sync" in error
+                                        for error in _sdp_meta_sanity_checks(root, target="dev")))
+            override_path.write_text("[]")
+            self.assertTrue(any("variable-overrides.json: expected a JSON object" in error
+                                for error in _sdp_meta_sanity_checks(root, target="dev")))
+
+    def test_add_gold_patches_text_and_wires_silver_from_other_includes(self):
+        from databricks.labs.sdp_meta.gold_bundle_config import parse_bundle_yaml
+
+        with _tempdir() as tmp:
+            bundle = self._make_bundle(tmp)
+            path = bundle / "resources/sdp_meta_pipelines.yml"
+            path.write_text(
+                "# Keep this comment\nresources:\n  pipelines:\n    bronze:\n"
+                "      name: on # Keep the original spelling\n"
+                "  jobs:\n    pipelines:\n      name: 'nightly job'\n      tasks:\n"
+                "      - {task_key: bronze, pipeline_task: {pipeline_id: '${resources.pipelines.bronze.id}'}}\n"
+            )
+            extra = bundle / "resources/silver.yml"
+            extra.write_text(
+                "resources:\n  pipelines: {silver: {}}\n  jobs:\n    pipelines:\n      tasks:\n"
+                "      - {task_key: run_silver, pipeline_task: {pipeline_id: '${resources.pipelines.silver.id}'}}\n"
+                "targets: {prod: {resources: {pipelines: {gold: {name: 'prod gold'}}, "
+                "jobs: {pipelines: {tasks: "
+                "[{task_key: gold, depends_on: [{task_key: bronze}]}]}}}}}\n"
+            )
+            other_original = extra.read_bytes()
+            variables = bundle / "resources/variables.yml"
+            variables.write_bytes(b"variables: {layer: {default: bronze_silver}, gold_enabled: {default: false}}"
+                                  b" # keep me\r\n")
+            self.assertEqual(bundle_add_gold(BundleAddGoldCommand(str(bundle))), 0)
+            doc = parse_bundle_yaml(path.read_text())
+            self.assertEqual(doc["resources"]["pipelines"]["bronze"]["name"], "on")
+            self.assertEqual(doc["resources"]["jobs"]["pipelines"]["tasks"][-1]["depends_on"],
+                             [{"task_key": "run_silver"}])
+            self.assertIn("name: on # Keep the original spelling", path.read_text())
+            self.assertIn("name: 'nightly job'", path.read_text())
+            self.assertIn(b" # keep me\r\n", variables.read_bytes())
+            self.assertEqual(extra.read_bytes(), other_original)
+            before = path.read_bytes(), variables.read_bytes()
+            self.assertEqual(bundle_add_gold(BundleAddGoldCommand(str(bundle))), 0)
+            self.assertEqual((path.read_bytes(), variables.read_bytes()), before)
+
+    def test_add_gold_rejects_excluded_files_or_invalid_staged_merge(self):
+        with _tempdir() as tmp:
+            bundle = self._make_bundle(tmp)
+            path = bundle / "resources/sdp_meta_pipelines.yml"
+            variables = bundle / "resources/variables.yml"
+            config = bundle / "databricks.yml"
+            doc = yaml.safe_load(path.read_text())
+            doc["resources"]["jobs"]["pipelines"]["tasks"].append({
+                "task_key": "run_silver",
+                "pipeline_task": {"pipeline_id": "${resources.pipelines.silver.id}"},
+            })
+            path.write_text(yaml.safe_dump(doc))
+            before = path.read_bytes(), variables.read_bytes()
+            extra = bundle / "resources/z_override.yml"
+            for includes, override, message in (
+                ("[resources/variables.yml]", "", "sdp_meta_pipelines.yml is not included"),
+                ("[resources/sdp_meta_pipelines.yml]", "", "variables.yml is not included"),
+                ("[resources/*.yml]", "resources: {pipelines: {gold: {root_path: wrong}}}\n", "root_path"),
+                ("[resources/*.yml]", "variables: {gold_enabled: {default: false}}\n",
+                 "merged bundle does not enable Gold"),
+            ):
+                config.write_text(f"bundle: {{name: test}}\ninclude: {includes}\n")
+                extra.write_text(override)
+                output = StringIO()
+                self.assertEqual(bundle_add_gold(BundleAddGoldCommand(str(bundle)), output=output), 2)
+                self.assertIn(message, output.getvalue())
+                self.assertEqual((path.read_bytes(), variables.read_bytes()), before)
+
+    def test_add_gold_restores_files_if_second_replacement_fails(self):
+        with _tempdir() as tmp:
+            bundle = self._make_bundle(tmp)
+            path = bundle / "resources/sdp_meta_pipelines.yml"
+            variables = bundle / "resources/variables.yml"
+            doc = yaml.safe_load(path.read_text())
+            doc["resources"]["jobs"]["pipelines"]["tasks"].append({
+                "task_key": "run_silver",
+                "pipeline_task": {"pipeline_id": "${resources.pipelines.silver.id}"},
+            })
+            path.write_text(yaml.safe_dump(doc))
+            before = path.read_bytes(), variables.read_bytes()
+            real_replace = os.replace
+
+            def replace(source, target):
+                if target == path.resolve():
+                    raise OSError("replacement blocked")
+                real_replace(source, target)
+
+            with patch("databricks.labs.sdp_meta.bundle.os.replace", side_effect=replace):
+                self.assertEqual(bundle_add_gold(BundleAddGoldCommand(str(bundle))), 2)
+            self.assertEqual((path.read_bytes(), variables.read_bytes()), before)
+            self.assertEqual(list(path.parent.glob("*.tmp")), [])
 
 
 class BundleAddPipelineTests(unittest.TestCase):
@@ -3566,6 +4037,190 @@ class BundleAddPipelineTests(unittest.TestCase):
                 }
             }, sort_keys=False)
         )
+
+    def test_gold_after_added_pipeline_and_before_next_producer(self):
+        with _tempdir() as tmp:
+            self._make_bundle(tmp)
+            (tmp / "databricks.yml").write_text("bundle: {name: test}\ninclude: [resources/*.yml]\n")
+            onboarding = tmp / "conf/onboarding.yml"
+            rows = yaml.safe_load(onboarding.read_text())
+            rows.append({**rows[-1], "data_flow_id": "3", "data_flow_group": "returns", "bronze_table": "returns"})
+            onboarding.write_text(yaml.safe_dump(rows))
+            for name in ("orders", "returns"):
+                self.assertEqual(bundle_add_pipeline(BundleAddPipelineCommand(
+                    bundle_dir=str(tmp),
+                    pipeline=PipelineSpec(
+                        name=name, layer="silver", dataflow_group=name,
+                        silver_target_schema=f"{name}_silver",
+                    ),
+                )), 0)
+                if name == "orders":
+                    self.assertEqual(bundle_add_gold(BundleAddGoldCommand(str(tmp))), 0)
+            resource = tmp / "resources/sdp_meta_pipelines.yml"
+            original = resource.read_text()
+            doc = yaml.safe_load(original)
+            task = next(
+                task for task in doc["resources"]["jobs"]["pipelines"]["tasks"]
+                if task["task_key"] == "gold"
+            )
+            self.assertEqual(
+                task["depends_on"], [{"task_key": "orders_silver"}, {"task_key": "returns_silver"}],
+            )
+            self.assertEqual(bundle_add_gold(BundleAddGoldCommand(str(tmp))), 0)
+            self.assertEqual(resource.read_text(), original)
+
+    def test_gold_pipeline_addition_refuses_shared_onboarding_link(self):
+        with _tempdir() as tmp:
+            root = tmp / "bundle"
+            root.mkdir()
+            self._make_bundle(root)
+            (root / "databricks.yml").write_text("bundle: {name: test}\ninclude: [resources/*.yml]\n")
+            silver = PipelineSpec(
+                name="orders", layer="silver", dataflow_group="orders", silver_target_schema="orders_silver",
+            )
+            self.assertEqual(bundle_add_pipeline(BundleAddPipelineCommand(bundle_dir=str(root), pipeline=silver)), 0)
+            self.assertEqual(bundle_add_gold(BundleAddGoldCommand(str(root))), 0)
+            onboarding = root / "conf/onboarding.yml"
+            shared = tmp / "shared-onboarding.yml"
+            onboarding.rename(shared)
+            onboarding.symlink_to(shared)
+            before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+            bronze = PipelineSpec(
+                name="other", layer="bronze", dataflow_group="orders", bronze_target_schema="other_bronze",
+            )
+            output = StringIO()
+            command = BundleAddPipelineCommand(bundle_dir=str(root), pipeline=bronze)
+            self.assertEqual(bundle_add_pipeline(command, output=output), 2)
+            self.assertIn("onboarding path must be a non-symlinked file inside the bundle", output.getvalue())
+            self.assertTrue(onboarding.is_symlink())
+            self.assertEqual({path: path.read_bytes() for path in root.rglob("*") if path.is_file()}, before)
+
+    def test_add_pipeline_ignores_complex_tasks_in_an_unrelated_job(self):
+        with _tempdir() as root:
+            self._make_bundle(root)
+            (root / "databricks.yml").write_text("bundle: {name: test}\ninclude: [resources/*.yml]\n")
+            unrelated = root / "resources/extra.yml"
+            original = (
+                'variables:\n'
+                '  my_tasks: {type: complex, default: [{task_key: check}]}\n'
+                'resources:\n'
+                '  jobs:\n'
+                '    extra: {name: Extra, tasks: "${var.my_tasks}"}\n'
+            )
+            unrelated.write_text(original)
+            silver = PipelineSpec(
+                name="orders", layer="silver", dataflow_group="orders", silver_target_schema="orders_silver",
+            )
+            output = StringIO()
+            self.assertEqual(bundle_add_pipeline(BundleAddPipelineCommand(
+                bundle_dir=str(root), pipeline=silver,
+            ), output=output), 0, output.getvalue())
+            self.assertEqual(bundle_add_gold(BundleAddGoldCommand(str(root)), output=output), 0, output.getvalue())
+            self.assertEqual(unrelated.read_text(), original)
+
+    def test_add_pipeline_wires_new_producer_when_gold_tasks_are_target_only(self):
+        with _tempdir() as root:
+            self._make_bundle(root)
+            (root / "databricks.yml").write_text(
+                "bundle: {name: test}\ninclude: [resources/*.yml]\ntargets: {dev: {}, prod: {}}\n"
+            )
+            onboarding = root / "conf/onboarding.yml"
+            rows = yaml.safe_load(onboarding.read_text())
+            rows.append({**rows[-1], "data_flow_id": "3", "data_flow_group": "returns", "bronze_table": "returns"})
+            onboarding.write_text(yaml.safe_dump(rows))
+
+            def add(name):
+                return bundle_add_pipeline(BundleAddPipelineCommand(
+                    bundle_dir=str(root), pipeline=PipelineSpec(
+                        name=name, layer="silver", dataflow_group=name, silver_target_schema=f"{name}_silver",
+                    ),
+                ))
+
+            self.assertEqual(add("orders"), 0)
+            self.assertEqual(bundle_add_gold(BundleAddGoldCommand(str(root))), 0)
+            pipeline_path = root / "resources/sdp_meta_pipelines.yml"
+            doc = yaml.safe_load(pipeline_path.read_text())
+            tasks = doc["resources"]["jobs"]["pipelines"]["tasks"]
+            gold = tasks.pop(next(i for i, t in enumerate(tasks) if t["task_key"] == "gold"))
+            pipeline_path.write_text(yaml.safe_dump(doc))
+            sibling = root / "resources/target-job.yml"
+            sibling.write_text(yaml.safe_dump({"targets": {
+                target: {"resources": {"jobs": {"pipelines": {"tasks": [dict(gold)]}}}}
+                for target in ("dev", "prod")
+            }}))
+            before = sibling.read_bytes()
+            self.assertEqual(add("returns"), 0)
+            self.assertEqual(sibling.read_bytes(), before)
+            updated = yaml.safe_load(pipeline_path.read_text())
+            self.assertNotIn("gold", {task["task_key"] for task in updated["resources"]["jobs"]["pipelines"]["tasks"]})
+            for target in ("dev", "prod"):
+                self.assertEqual(
+                    updated["targets"][target]["resources"]["jobs"]["pipelines"]["tasks"],
+                    [{"task_key": "gold", "depends_on": [{"task_key": "returns_silver"}]}],
+                )
+            after = pipeline_path.read_bytes()
+            self.assertEqual(bundle_add_gold(BundleAddGoldCommand(str(root))), 0)
+            self.assertEqual(pipeline_path.read_bytes(), after)
+
+    def test_add_pipeline_wires_gold_task_owned_by_sibling_include(self):
+        for invalid_target in (False, True):
+            with self.subTest(invalid_target=invalid_target), _tempdir() as tmp:
+                self._make_bundle(tmp)
+                (tmp / "databricks.yml").write_text("bundle: {name: test}\ninclude: [resources/*.yml]\n")
+                onboarding = tmp / "conf/onboarding.yml"
+                rows = yaml.safe_load(onboarding.read_text())
+                rows.append({**rows[-1], "data_flow_id": "3", "data_flow_group": "returns", "bronze_table": "returns"})
+                onboarding.write_text(yaml.safe_dump(rows))
+
+                def add_producer(name, *, output=None, dry_run=False):
+                    return bundle_add_pipeline(BundleAddPipelineCommand(
+                        bundle_dir=str(tmp), dry_run=dry_run,
+                        pipeline=PipelineSpec(
+                            name=name, layer="silver", dataflow_group=name, silver_target_schema=f"{name}_silver",
+                        ),
+                    ), output=output)
+
+                self.assertEqual(add_producer("orders"), 0)
+                self.assertEqual(bundle_add_gold(BundleAddGoldCommand(str(tmp))), 0)
+                model = tmp / "gold/models/gold_result.sql"
+                model.parent.mkdir(parents=True)
+                model.write_text("CREATE OR REFRESH MATERIALIZED VIEW gold_result AS SELECT 1 AS id\n")
+                pipeline_path = tmp / "resources/sdp_meta_pipelines.yml"
+                doc = yaml.safe_load(pipeline_path.read_text())
+                resources = doc["resources"]
+                gold_pipeline = resources["pipelines"].pop("gold")
+                tasks = resources["jobs"]["pipelines"]["tasks"]
+                gold_task = tasks.pop(next(i for i, task in enumerate(tasks) if task["task_key"] == "gold"))
+                pipeline_path.write_text(yaml.safe_dump(doc))
+                gold_path = tmp / "resources/gold.yml"
+                gold_path.write_text(yaml.safe_dump({"resources": {
+                    "pipelines": {"gold": gold_pipeline}, "jobs": {"pipelines": {"tasks": [gold_task]}},
+                }}))
+                if invalid_target:
+                    (tmp / "resources/target.yml").write_text(
+                        "targets:\n  prod:\n    resources:\n      jobs:\n        pipelines:\n"
+                        "          tasks: [{task_key: gold, run_if: ALL_DONE}]\n"
+                    )
+
+                def snapshot():
+                    return {path: path.read_bytes() for path in tmp.rglob("*") if path.is_file()}
+
+                before = snapshot()
+                output = StringIO()
+                if invalid_target:
+                    self.assertEqual(add_producer("returns", output=output), 2)
+                    self.assertIn("Target 'prod': Gold task must run only when its upstream tasks succeed",
+                                  output.getvalue())
+                    self.assertEqual(snapshot(), before)
+                    continue
+                self.assertEqual(add_producer("returns", output=output, dry_run=True), 0, output.getvalue())
+                self.assertEqual(snapshot(), before)
+                self.assertEqual(add_producer("returns", output=output), 0, output.getvalue())
+                self.assertEqual(gold_path.read_bytes(), before[gold_path])
+                merged_task_fragments = yaml.safe_load(pipeline_path.read_text())["resources"]["jobs"]["pipelines"]["tasks"]
+                fragment = next(task for task in merged_task_fragments if task["task_key"] == "gold")
+                self.assertEqual(fragment, {"task_key": "gold", "depends_on": [{"task_key": "returns_silver"}]})
+                self.assertEqual(_sdp_meta_sanity_checks(tmp), [])
 
     def test_adds_split_topology_and_job_dependency(self):
         with _tempdir() as tmp:

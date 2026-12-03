@@ -1,4 +1,7 @@
 {{- /* This preamble prunes optional files, then self-skips so it is not rendered. */ -}}
+{{- if and .gold_enabled (eq .layer "bronze") }}
+{{ fail "Gold requires a Silver-producing topology. Use bundle-init-gold for external Unity Catalog inputs." }}
+{{- end }}
 {{- if eq .gold_enabled false}}
 {{ skip (printf `%s/%s` .bundle_name `gold`) }}
 {{- end}}

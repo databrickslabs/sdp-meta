@@ -534,9 +534,14 @@ _PIPELINE_REF_RE = re.compile(
 def _pipeline_reference(task: Dict[str, Any]) -> Optional[str]:
     """Return the resource key referenced by a pipeline job task."""
     pipeline_task = task.get("pipeline_task")
-    if not isinstance(pipeline_task, dict):
+    wheel = task.get("python_wheel_task")
+    if isinstance(pipeline_task, dict):
+        pipeline_id = pipeline_task.get("pipeline_id")
+    elif isinstance(wheel, dict) and wheel.get("entry_point") == "quality_migrate":
+        parameters = wheel.get("named_parameters")
+        pipeline_id = parameters.get("pipeline_id") if isinstance(parameters, dict) else None
+    else:
         return None
-    pipeline_id = pipeline_task.get("pipeline_id")
     match = (
         _PIPELINE_REF_RE.fullmatch(pipeline_id)
         if isinstance(pipeline_id, str)
@@ -637,22 +642,86 @@ def _legacy_topology_errors(
     return errors
 
 
+def _task_dependency_keys(task: Dict[str, Any]) -> List[str]:
+    dependencies = task.get("depends_on")
+    if not isinstance(dependencies, list):
+        return []
+    return [
+        dep["task_key"] for dep in dependencies
+        if isinstance(dep, dict) and isinstance(dep.get("task_key"), str) and dep["task_key"]
+    ]
+
+
+def _task_dependency_errors(tasks_by_key: Dict[str, Any]) -> List[str]:
+    errors = []
+    for key, task in tasks_by_key.items():
+        dependencies = task.get("depends_on")
+        if dependencies is not None and (
+            not isinstance(dependencies, list)
+            or len(_task_dependency_keys(task)) != len(dependencies)
+        ):
+            errors.append(f"Job task `{key}` has malformed `depends_on`; expected a list of task references")
+    return errors
+
+
+def _tasks_that_cannot_be_excluded(tasks_by_key: Dict[str, Dict[str, Any]]) -> Set[str]:
+    """Prove which tasks cannot be skipped by outcomes or exclusion propagation."""
+    roots = []
+    dependents: Dict[str, List[str]] = {}
+    for key, task in tasks_by_key.items():
+        if task.get("disabled") or task.get("run_if") in ("AT_LEAST_ONE_FAILED", "ALL_FAILED"):
+            continue
+        dependencies = task.get("depends_on") or []
+        if not isinstance(dependencies, list) or any(
+            not isinstance(dep, dict) or dep.get("outcome") is not None for dep in dependencies
+        ):
+            continue
+        keys = _task_dependency_keys(task)
+        if not dependencies:
+            roots.append(key)
+        for dependency in keys:
+            dependents.setdefault(dependency, []).append(key)
+
+    # Lakeflow excludes a task when all its dependencies are excluded. One
+    # guaranteed non-excluded dependency is enough to prevent that cascade.
+    guaranteed: Set[str] = set()
+    while roots:
+        key = roots.pop()
+        if key not in guaranteed:
+            guaranteed.add(key)
+            roots.extend(dependents.get(key, ()))
+    return guaranteed
+
+
 def _transitive_dependencies(
     task_key: str,
     task_by_key: Dict[str, Dict[str, Any]],
+    *,
+    success_gated: bool = False,
 ) -> Tuple[set[str], List[List[str]]]:
     """Return reachable dependencies and dependency cycles for a job task."""
     visited: set[str] = set()
     cycles: List[List[str]] = []
+    non_excludable = _tasks_that_cannot_be_excluded(task_by_key) if success_gated else set()
 
     def _dependency_keys(current: str) -> List[str]:
         task = task_by_key.get(current) or {}
+        keys = _task_dependency_keys(task)
+        if not success_gated or not keys:
+            return keys
+        # A failed prerequisite blocks these modes. AT_LEAST_ONE_SUCCESS
+        # only requires a particular prerequisite when there is no alternative.
+        mode = task.get("run_if")
+        if mode not in (None, "ALL_SUCCESS", "NONE_FAILED") and not (
+            mode == "AT_LEAST_ONE_SUCCESS" and len(set(keys)) == 1
+        ):
+            return []
+        # Lakeflow treats Excluded as successful for run_if. A path through
+        # an excludable task cannot prove that its prerequisite actually ran.
         return [
-            dependency_key
-            for dependency in (task.get("depends_on") or [])
-            if isinstance(dependency, dict)
-            for dependency_key in [dependency.get("task_key")]
-            if dependency_key
+            dep["task_key"] for dep in (task.get("depends_on") or [])
+            if isinstance(dep, dict) and isinstance(dep.get("task_key"), str)
+            and dep["task_key"] in non_excludable and dep.get("outcome") is None
         ]
 
     path = [task_key]
@@ -810,6 +879,8 @@ def _pipeline_ownership_errors_across_targets(
     variables: Dict[str, Any],
     databricks_doc: Dict[str, Any],
     target: Optional[str] = None,
+    *,
+    include_base: bool = True,
 ) -> List[str]:
     """Validate ownership for one target, or defaults plus every target."""
     raw_targets = databricks_doc.get("targets") or {}
@@ -818,7 +889,7 @@ def _pipeline_ownership_errors_across_targets(
     targets = (
         [target]
         if target is not None
-        else [None] + list(raw_targets.keys())
+        else ([None] if include_base or not raw_targets else []) + list(raw_targets.keys())
     )
     contexts: Dict[str, List[Optional[str]]] = {}
     for target_name in targets:
@@ -909,18 +980,20 @@ def _split_dependency_errors(
     variables: Dict[str, Any],
     databricks_doc: Dict[str, Any],
     target: Optional[str],
+    *,
+    gold_merge: bool = False,
 ) -> List[str]:
     """Validate bronze-before-silver ordering for one effective target."""
-    effective_pipelines = _effective_pipeline_resources(
-        pipelines,
-        databricks_doc,
-        target,
-    )
-    effective_tasks = _effective_pipeline_tasks(
-        tasks,
-        databricks_doc,
-        target,
-    )
+    if gold_merge:
+        from databricks.labs.sdp_meta.gold_bundle_config import effective_gold_workflow
+
+        try:
+            effective_pipelines, effective_tasks = effective_gold_workflow(pipelines, tasks, databricks_doc, target)
+        except ValueError as exc:
+            return [str(exc)]
+    else:
+        effective_pipelines = _effective_pipeline_resources(pipelines, databricks_doc, target)
+        effective_tasks = _effective_pipeline_tasks(tasks, databricks_doc, target)
     layers: Dict[str, str] = {}
     groups: Dict[str, Any] = {}
     for key, spec in effective_pipelines.items():
@@ -987,6 +1060,8 @@ def _split_dependency_errors_across_targets(
     variables: Dict[str, Any],
     databricks_doc: Dict[str, Any],
     target: Optional[str],
+    *,
+    gold_merge: bool = False,
 ) -> List[str]:
     """Validate split dependencies for one target or every target."""
     raw_targets = databricks_doc.get("targets") or {}
@@ -995,7 +1070,7 @@ def _split_dependency_errors_across_targets(
     targets = (
         [target]
         if target is not None
-        else [None] + list(raw_targets.keys())
+        else ([None] if not gold_merge or not raw_targets else []) + list(raw_targets.keys())
     )
     contexts: Dict[str, List[Optional[str]]] = {}
     for target_name in targets:
@@ -1005,6 +1080,7 @@ def _split_dependency_errors_across_targets(
             variables,
             databricks_doc,
             target_name,
+            gold_merge=gold_merge,
         ):
             contexts.setdefault(error, []).append(target_name)
 
@@ -1019,23 +1095,54 @@ def _split_dependency_errors_across_targets(
 
 
 _GOLD_DATASET_DECLARATION_RE = re.compile(
-    r"\bCREATE\s+(?:OR\s+REFRESH\s+)?(?:PRIVATE\s+)?"
+    r"\bCREATE\s+(?:OR\s+REFRESH\s+)?(?P<private>PRIVATE\s+)?"
     r"(?P<kind>MATERIALIZED\s+VIEW|STREAMING\s+TABLE)\s+"
-    r"(?P<name>`[^`]+`|[A-Za-z_][A-Za-z0-9_.]*)",
+    r"(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?P<name>\x00+|[A-Za-z_][A-Za-z0-9_]*)(?P<qualified>\s*\.)?",
     flags=re.IGNORECASE,
 )
 _GOLD_LIVE_TABLE_RE = re.compile(
     r"\bCREATE\s+(?:OR\s+REFRESH\s+)?(?:STREAMING\s+)?LIVE\s+TABLE\b",
     flags=re.IGNORECASE,
 )
-_GOLD_LIBRARY_GLOB = "../${var.gold_models_path}/**"
+_GOLD_LIBRARY_GLOB = "${var.gold_models_path}/**"
 _GOLD_PIPELINE_RESOURCE_ID = "${resources.pipelines.gold.id}"
+_SQL_NON_CODE_RE = re.compile(
+    r"(?P<identifier>`(?:``|[^`])*`)|(?P<comment>/\*|--[^\n]*)|"
+    r"'(?:''|\\.|[^'\\])*'|\"(?:\"\"|\\.|[^\"\\])*\"",
+    flags=re.DOTALL,
+)
+_SQL_BLOCK_COMMENT_BOUNDARY = re.compile(r"/\*|\*/")
 
 
-def _sql_without_comments(sql: str) -> str:
-    """Remove SQL comments for declaration checks, retaining template markers."""
-    without_blocks = re.sub(r"/\*.*?\*/", "", sql, flags=re.DOTALL)
-    return re.sub(r"--[^\n]*", "", without_blocks)
+def _gold_sql_code(sql: str) -> Tuple[str, List[str]]:
+    """Mask quoted tokens and comments without shifting source offsets."""
+    parts = []
+    quoted_identifiers = []
+    cursor = 0
+    while (match := _SQL_NON_CODE_RE.search(sql, cursor)) is not None:
+        start, end = match.span()
+        parts.append(sql[cursor:start])
+        if match["identifier"] is not None:
+            char = "\x00"  # Matchable only in the declaration's name slot.
+            quoted_identifiers.append(match[0])
+        elif match["comment"] is not None:
+            char = " "
+            if match[0] == "/*":
+                depth = 1
+                for boundary in _SQL_BLOCK_COMMENT_BOUNDARY.finditer(sql, end):
+                    depth += 1 if boundary[0] == "/*" else -1
+                    if depth == 0:
+                        end = boundary.end()
+                        break
+                if depth:
+                    end = len(sql)
+        else:
+            char = "\x01"  # A literal cannot stand in for whitespace or a name.
+        parts.append(char * (end - start))
+        cursor = end
+    parts.append(sql[cursor:])
+    return "".join(parts), quoted_identifiers
 
 
 def _path_is_within(path: Path, parent: Path) -> bool:
@@ -1046,25 +1153,33 @@ def _path_is_within(path: Path, parent: Path) -> bool:
     return True
 
 
-def _gold_pipeline_contract_errors(pipeline: Any) -> List[str]:
+def _gold_pipeline_contract_errors(pipeline: Any, *, standalone: bool = False) -> List[str]:
+    from databricks.labs.sdp_meta.gold_bundle_config import bundle_relative_path
+
     if not isinstance(pipeline, dict):
         return ["pipeline `gold` is missing or is not a mapping"]
+
+    def local_path(value):
+        if isinstance(value, str) and not Path(value).is_absolute():
+            return bundle_relative_path(value, default_directory="resources")
+        return None
+
     libraries = pipeline.get("libraries")
     has_glob = isinstance(libraries, list) and any(
         isinstance(item, dict)
         and isinstance(item.get("glob"), dict)
-        and item["glob"].get("include") == _GOLD_LIBRARY_GLOB
+        and local_path(item["glob"].get("include")) == _GOLD_LIBRARY_GLOB
         for item in libraries
     )
     configuration = pipeline.get("configuration")
     errors: List[str] = []
-    if "root_path" not in pipeline:
-        errors.append("pipeline `gold` must set `root_path`")
+    if local_path(pipeline.get("root_path")) != ".":
+        errors.append("pipeline `gold` must set `root_path` to the bundle root relative to its defining YAML")
     if not has_glob:
         errors.append(
-            f"pipeline `gold` must include library glob {_GOLD_LIBRARY_GLOB!r}"
+            f"pipeline `gold` must include library glob {_GOLD_LIBRARY_GLOB!r} relative to the bundle root"
         )
-    if (
+    if not standalone and (
         not isinstance(configuration, dict)
         or configuration.get("silver_catalog") != "${var.uc_catalog_name}"
         or configuration.get("silver_schema") != "${var.silver_target_schema}"
@@ -1080,7 +1195,9 @@ def _gold_pipeline_contract_errors(pipeline: Any) -> List[str]:
     return errors
 
 
-def _gold_task_contract_errors(task: Any, expected_upstream: str) -> List[str]:
+def _gold_task_contract_errors(
+    task: Any, producer_tasks: Set[str], tasks_by_key: Dict[str, Any]
+) -> List[str]:
     if not isinstance(task, dict):
         return ["Gold task is not a mapping"]
     errors: List[str] = []
@@ -1093,18 +1210,330 @@ def _gold_task_contract_errors(task: Any, expected_upstream: str) -> List[str]:
             "Gold task must be a pipeline task targeting "
             f"`{_GOLD_PIPELINE_RESOURCE_ID}`"
         )
-    dependencies = task.get("depends_on") or []
-    dependency_keys = {
-        dependency.get("task_key")
-        for dependency in dependencies
-        if isinstance(dependency, dict) and dependency.get("task_key")
-    }
-    if dependency_keys != {expected_upstream}:
+    if producer_tasks and task.get("run_if") not in (None, "ALL_SUCCESS"):
+        errors.append("Gold task must run only when its upstream tasks succeed")
+    reached, cycles = _transitive_dependencies("gold", tasks_by_key)
+    if cycles:
+        errors.append("Gold task is part of a cyclic job dependency graph")
+    if producer_tasks - reached:
         errors.append(
-            f"Gold task must depend only on `{expected_upstream}`, got "
-            f"{sorted(dependency_keys)}"
+            "Gold task must depend on all Silver-producing tasks; missing "
+            f"{sorted(producer_tasks - reached)}"
         )
+    gated, _ = _transitive_dependencies("gold", tasks_by_key, success_gated=True)
+    ungated_producers = (reached & producer_tasks) - gated
+    if ungated_producers:
+        errors.append(
+            "Gold task must have a success-gated dependency path to all Silver-producing tasks; missing "
+            f"{sorted(ungated_producers)}"
+        )
+    if reached - tasks_by_key.keys():
+        errors.append(f"Gold workflow depends on unknown tasks: {sorted(reached - tasks_by_key.keys())}")
     return errors
+
+
+def _silver_pipeline_keys(pipelines: Dict[str, Any]) -> Set[str]:
+    return {
+        key for key, spec in pipelines.items()
+        if _pipeline_configuration(spec).get("layer") in ("silver", "bronze_silver")
+        or (not _pipeline_configuration(spec) and key in ("silver", "bronze_silver"))
+    }
+
+
+def _gold_producer_tasks(pipelines, tasks) -> Set[str]:
+    keys = _silver_pipeline_keys(pipelines)
+    return {
+        task["task_key"] for task in tasks
+        if isinstance(task, dict) and isinstance(task.get("task_key"), str)
+        and _pipeline_reference(task) in keys
+    }
+
+
+def _wire_gold_target_dependencies(local_doc, effective_doc):
+    """Write keyed task fragments without editing the files that own custom tasks."""
+    from databricks.labs.sdp_meta.gold_bundle_config import effective_gold_workflow
+
+    def add_dependencies(section, missing):
+        if not missing:
+            return
+        job = section.setdefault("resources", {}).setdefault("jobs", {}).setdefault("pipelines", {})
+        tasks = job.setdefault("tasks", [])
+        gold = next((task for task in tasks if task["task_key"] == "gold"), None)
+        if gold is None:
+            gold = {"task_key": "gold"}
+            tasks.append(gold)
+        dependencies = gold.get("depends_on") or []
+        gold["depends_on"] = dependencies + [{"task_key": key} for key in sorted(missing)]
+
+    base_pipes, base_tasks = _gold_base_workflow(effective_doc, {}, [])
+    targets = list(effective_doc.get("targets") or {})
+    missing_by_target = {}
+    for target in targets or [None]:
+        pipes, tasks = effective_gold_workflow(base_pipes, base_tasks, effective_doc, target)
+        by_key = {task["task_key"]: task for task in tasks}
+        gold = by_key.get("gold")
+        if gold is None:
+            continue  # The staged workflow check reports missing Gold tasks.
+        if _task_dependency_errors({"gold": gold}):
+            raise ValueError("Gold task depends_on must be a list of task references")
+        gated, _ = _transitive_dependencies("gold", by_key, success_gated=True)
+        missing_by_target[target] = _gold_producer_tasks(pipes, tasks) - set(_task_dependency_keys(gold)) - gated
+
+    if not targets:
+        add_dependencies(local_doc, missing_by_target.get(None, set()))
+        return
+    # Keep common edges in the base only if both endpoints are defined there.
+    # Adding a target-specific edge to the base would affect every other target.
+    shared = set()
+    if len(missing_by_target) == len(targets) and any(t["task_key"] == "gold" for t in base_tasks):
+        shared = _gold_producer_tasks(base_pipes, base_tasks).intersection(*missing_by_target.values())
+        add_dependencies(local_doc, shared)
+    for target, missing in missing_by_target.items():
+        if missing - shared:
+            add_dependencies(local_doc.setdefault("targets", {}).setdefault(target, {}), missing - shared)
+
+
+def _gold_workflow_errors(pipes, tasks, *, standalone=False) -> List[str]:
+    if not isinstance(pipes, dict) or not isinstance(tasks, list):
+        return ["Gold pipelines must be a mapping and job tasks must be a list"]
+    errors = _gold_pipeline_contract_errors(pipes.get("gold"), standalone=standalone)
+    by_key = {
+        task["task_key"]: task for task in tasks
+        if isinstance(task, dict) and isinstance(task.get("task_key"), str)
+    }
+    errors.extend(_task_dependency_errors(by_key))
+    gold_tasks = [
+        task for task in tasks if isinstance(task, dict) and task.get("task_key") == "gold"
+    ]
+    if len(gold_tasks) != 1:
+        return errors + ["the `pipelines` job must contain exactly one `gold` task"]
+    if standalone:
+        if gold_tasks[0].get("depends_on"):
+            errors.append("Standalone Gold task must not depend on other tasks")
+        producers = set()
+    else:
+        keys = _silver_pipeline_keys(pipes)
+        if not keys:
+            errors.append("Gold requires a Silver-producing pipeline; use bundle-init-gold for external inputs")
+        producers = _gold_producer_tasks(pipes, tasks)
+        missing = keys - {_pipeline_reference(by_key[key]) for key in producers}
+        if missing:
+            errors.append(f"Silver-producing pipelines have no job task: {sorted(missing)}")
+    return errors + _gold_task_contract_errors(gold_tasks[0], producers, by_key)
+
+
+def _gold_model_errors(
+    bundle_dir, models_path, target_schema, target_catalog, *, standalone=False, excluded_from_sync=None,
+):
+    from databricks.labs.sdp_meta.gold_model_spec import gold_delivery_errors
+
+    errors = []
+    for label, value in (("gold_target_schema", target_schema), ("uc_catalog_name", target_catalog)):
+        try:
+            validate_uc_identifier(value, kind=label)
+        except (TypeError, ValueError) as exc:
+            errors.append(str(exc))
+    if not isinstance(models_path, str) or not models_path.strip():
+        return errors + ["`gold_models_path` must be a non-empty relative path"]
+    configured = Path(models_path)
+    bundle_root = bundle_dir.resolve()
+    try:
+        gold_dir = (bundle_root / configured).resolve()
+    except (OSError, RuntimeError) as exc:
+        return errors + [f"Invalid `gold_models_path`: {exc}"]
+    if (configured.is_absolute() or ".." in configured.parts
+            or gold_dir == bundle_root or not _path_is_within(gold_dir, bundle_root)
+            or gold_dir != bundle_root / configured):
+        return errors + ["`gold_models_path` must be a relative path inside the bundle without symlinks"]
+
+    datasets = {}
+    declarations_by_name = {}
+    models = sorted(path for path in gold_dir.rglob("*") if path.is_file())
+    sql_files = [path for path in models if path.suffix.lower() == ".sql"]
+    for path in models:
+        if path.suffix.lower() != ".sql":
+            errors.append(f"{path.relative_to(bundle_root)}: only `.sql` source files are allowed")
+    if not sql_files:
+        errors.append(f"Gold model directory {models_path!r} contains no .sql files")
+    for path in sql_files:
+        rel = path.relative_to(bundle_root)
+        try:
+            if excluded_from_sync is not None and excluded_from_sync(path):
+                errors.append(f"{rel}: Gold model is excluded from bundle sync")
+                continue
+        except (OSError, UnicodeError) as exc:
+            errors.append(f"{rel}: cannot check bundle sync rules ({exc})")
+            continue
+        if path.resolve() != path:
+            errors.append(f"{rel}: Gold model files must not be symlinks")
+            continue
+        try:
+            raw_sql = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            errors.append(f"{rel}: cannot read Gold SQL ({exc})")
+            continue
+        if "\x00" in raw_sql:
+            errors.append(f"{rel}: Gold SQL must not contain NUL characters")
+            continue
+        if any(marker in raw_sql for marker in ("{{", "{%", "{#")):
+            errors.append(f"{rel}: unsupported external template marker; use SDP SQL `${{...}}`")
+        sql, quoted_identifiers = _gold_sql_code(raw_sql)
+        if standalone and any(
+            placeholder in sql or any(placeholder in name for name in quoted_identifiers)
+            for placeholder in ("${silver_catalog}", "${silver_schema}")
+        ):
+            errors.append(f"{rel}: standalone Gold must use fully qualified Unity Catalog sources")
+        if _GOLD_LIVE_TABLE_RE.search(sql):
+            errors.append(f"{rel}: deprecated `LIVE TABLE` syntax is not supported")
+        declarations = list(_GOLD_DATASET_DECLARATION_RE.finditer(sql))
+        if len(declarations) != 1:
+            errors.append(
+                f"{rel}: expected exactly one materialized-view or streaming-table declaration, "
+                f"found {len(declarations)}"
+            )
+            continue
+        declaration = declarations[0]
+        if declaration.group("qualified"):
+            errors.append(f"{rel}: Gold output declarations must use an unqualified dataset name")
+            continue
+        start, end = declaration.span("name")
+        name = raw_sql[start:end]
+        if name.startswith("`"):
+            name = name[1:-1].replace("``", "`")
+        name = name.lower()
+        kind = "_".join(declaration.group("kind").lower().split())
+        if name in declarations_by_name:
+            errors.append(f"{rel}: Gold dataset {name!r} is also declared in "
+                          f"{declarations_by_name[name].relative_to(bundle_root)}")
+        else:
+            declarations_by_name[name] = path
+            if not declaration.group("private"):
+                datasets[name] = (path, kind)
+    if sql_files and not datasets:
+        errors.append("Gold model directory must declare at least one published dataset; private helpers do not count")
+    return errors + gold_delivery_errors(bundle_root, models_path, datasets, standalone=standalone)
+
+
+def _gold_variable_resolver(bundle_dir, variables, doc, target):
+    """Resolve locally available DAB inputs without contacting the workspace."""
+    from databricks.labs.sdp_meta.gold_bundle_config import target_variable_definition
+
+    local = {}
+    if target is not None:
+        if not isinstance(target, str) or Path(target).name != target or target in ("", ".", ".."):
+            raise ValueError(f"Invalid bundle target {target!r}")
+        relative = Path(".databricks", "bundle", target, "variable-overrides.json")
+        try:
+            local = json.loads((bundle_dir / relative).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            pass
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise ValueError(f"{relative}: invalid bundle variable overrides ({exc})") from exc
+        if not isinstance(local, dict):
+            raise ValueError(f"{relative}: expected a JSON object of bundle variable overrides")
+    target_vars = (((doc.get("targets") or {}).get(target) or {}).get("variables") or {})
+
+    def resolve(name):
+        if name not in variables:
+            return None
+        definition = variables[name] or {}
+        if not isinstance(definition, dict):
+            return None
+        if definition.get("value") is not None:
+            return definition["value"]
+        env_key = f"BUNDLE_VAR_{name}"
+        if env_key in os.environ:
+            if definition.get("type") == "complex":
+                raise ValueError(f"{env_key} cannot set complex bundle variable {name!r}")
+            return os.environ[env_key]
+        override = target_variable_definition(target_vars[name]) if name in target_vars else {}
+        lookup = (
+            override.get("lookup") if "lookup" in override or "default" in override
+            else definition.get("lookup")
+        )
+        if lookup is not None:
+            return None  # Resource lookups require a workspace.
+        if local.get(name) is not None:
+            value = local[name]
+            if isinstance(value, (dict, list)) != (definition.get("type") == "complex"):
+                raise ValueError(f"{relative}: invalid type for bundle variable {name!r}")
+            return value
+        return override.get("default", definition.get("default"))
+
+    return resolve
+
+
+def _gold_target_names(doc, selected=None):
+    # DAB synthesizes `default` when no targets are configured.
+    return [selected] if selected is not None else list(doc.get("targets") or {"default": {}})
+
+
+def _gold_errors_across_targets(bundle_dir, pipes, tasks, variables, doc, target, *, standalone=False):
+    from databricks.labs.sdp_meta.gold_bundle_config import effective_gold_workflow
+    from databricks.labs.sdp_meta.gold_sync import expand_gold_variables, gold_sync_filter, gold_sync_rules
+
+    raw_targets = doc.get("targets") or {}
+    if not isinstance(pipes, dict) or not isinstance(tasks, list):
+        return ["Gold pipelines must be a mapping and job tasks must be a list"]
+    errors = []
+    checked_models = []
+    for name in _gold_target_names(doc, target):
+        label = f"Target {name!r}: "
+        try:
+            effective, effective_tasks = effective_gold_workflow(pipes, tasks, doc, name)
+        except ValueError as exc:
+            errors.append(f"{label}{exc}")
+            continue
+        errors.extend(label + error for error in _gold_workflow_errors(
+            effective, effective_tasks, standalone=standalone
+        ))
+        target_doc = raw_targets.get(name) or {}
+        try:
+            resolve = _gold_variable_resolver(bundle_dir, variables, doc, name)
+
+            def setting(key):
+                value = resolve(key)
+                return expand_gold_variables(value, resolve, (key,), bundle_target=name) if isinstance(value, str) else value
+
+            settings = tuple(setting(key) for key in ("gold_models_path", "gold_target_schema", "uc_catalog_name"))
+            rules = gold_sync_rules(bundle_dir.resolve(), doc, target_doc, resolve_variable=resolve, bundle_target=name)
+        except ValueError as exc:
+            errors.append(f"{label}{exc}")
+            continue
+        model_context = (settings, rules)
+        if model_context not in checked_models:
+            checked_models.append(model_context)
+            excluded = gold_sync_filter(bundle_dir.resolve(), doc, target_doc, rules=rules)
+            errors.extend(label + error for error in _gold_model_errors(
+                bundle_dir, *settings, standalone=standalone, excluded_from_sync=excluded,
+            ))
+    return list(dict.fromkeys(errors))
+
+
+def _gold_base_workflow(doc, fallback_pipes, fallback_tasks):
+    """Prefer the actual DAB resources when the bundle declares includes."""
+    resources = doc.get("resources")
+    if resources is None and "include" not in doc:  # Older minimal SDP-META bundles/tests.
+        return fallback_pipes, fallback_tasks
+    resources = resources or {}
+    if not isinstance(resources, dict):
+        return None, None
+    jobs = resources.get("jobs") or {}
+    job = jobs.get("pipelines") if isinstance(jobs, dict) else None
+    tasks = (job.get("tasks") or []) if isinstance(job, dict) else []
+    return resources.get("pipelines") or {}, tasks
+
+
+def _gold_resources_declared(doc):
+    for section in (doc, *(doc.get("targets") or {}).values()):
+        pipelines, tasks = _gold_base_workflow(section, {}, [])
+        if "gold" in pipelines or any(task.get("task_key") == "gold" for task in tasks):
+            return True
+    return False
+
+
+def _gold_enabled_or_standalone(variables):
+    return _var_default(variables, "gold_enabled") is True or _var_default(variables, "layer") == "gold"
 
 
 def _sdp_meta_sanity_checks(
@@ -1118,6 +1547,12 @@ def _sdp_meta_sanity_checks(
     Returns a list of human-readable error strings (empty list = all good).
     These checks are all static: no workspace calls.
     """
+    from databricks.labs.sdp_meta.gold_bundle_config import (
+        effective_gold_workflow,
+        load_gold_bundle_config,
+        parse_bundle_yaml,
+    )
+
     errors: List[str] = []
     warning_messages = warnings if warnings is not None else []
     conf_dir = bundle_dir / "conf"
@@ -1132,7 +1567,7 @@ def _sdp_meta_sanity_checks(
     db_yml_doc: Dict[str, Any] = {}
     if databricks_yml.is_file():
         try:
-            db_yml_doc = yaml.safe_load(databricks_yml.read_text()) or {}
+            db_yml_doc = parse_bundle_yaml(databricks_yml.read_text(encoding="utf-8"))
         except yaml.YAMLError as exc:
             errors.append(f"databricks.yml: invalid YAML ({exc})")
             db_yml_doc = {}
@@ -1155,10 +1590,34 @@ def _sdp_meta_sanity_checks(
         return errors
 
     try:
-        variables_doc = yaml.safe_load(variables_yml.read_text()) or {}
+        variables_doc = parse_bundle_yaml(variables_yml.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
         errors.append(f"{variables_yml.relative_to(bundle_dir)}: invalid YAML ({exc})")
         return errors
+    if not isinstance(variables_doc, dict) or not isinstance(variables_doc.get("variables", {}), dict):
+        return errors + ["variables.yml: expected a variables mapping"]
+
+    variables = variables_doc.get("variables", {}) or {}
+    local_gold = _gold_enabled_or_standalone(variables)
+    root_variables = db_yml_doc.get("variables")
+    root_gold = isinstance(root_variables, dict) and _gold_enabled_or_standalone(root_variables)
+    merged_gold_resources = False
+    if local_gold or root_gold or "include" in db_yml_doc or "resources" in db_yml_doc:
+        try:
+            merged = load_gold_bundle_config(bundle_dir, db_yml_doc)
+            merged_variables = merged.get("variables") or {}
+            merged_gold_resources = _gold_resources_declared(merged)
+            if "include" in merged or "resources" in merged or root_gold:
+                merged_gold = _gold_enabled_or_standalone(merged_variables)
+                if (local_gold or root_gold) and _var_default(merged_variables, "gold_enabled") is not True:
+                    return errors + ["The merged bundle does not enable Gold; check included variable definitions"]
+                if merged_gold or local_gold or merged_gold_resources:
+                    db_yml_doc, variables = merged, merged_variables
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            if local_gold or root_gold:
+                return errors + [f"Cannot read included Gold bundle configuration: {exc}"]
+            # Keep the existing non-Gold checks and let the DAB CLI report
+            # include/configuration issues outside the Gold contract.
 
     raw_targets = db_yml_doc.get("targets") or {}
     if not isinstance(raw_targets, dict):
@@ -1198,8 +1657,6 @@ def _sdp_meta_sanity_checks(
         elif len(targets) == 1:
             target = next(iter(targets))
 
-    variables = variables_doc.get("variables", {}) or {}
-
     def _default(name: str):
         return _resolved_variable(variables, db_yml_doc, name, target)
 
@@ -1213,11 +1670,29 @@ def _sdp_meta_sanity_checks(
         target_variables = (
             target_doc.get("variables") if isinstance(target_doc, dict) else None
         )
-        if isinstance(target_variables, dict) and "gold_enabled" in target_variables:
-            errors.append(
-                f"databricks.yml: target `{target_name}` overrides immutable "
-                "`gold_enabled`; re-scaffold the bundle or run bundle-add-gold instead"
+        if isinstance(target_variables, dict):
+            immutable = {"gold_enabled"}
+            if _var_default(variables, "layer") == "gold":
+                immutable.add("layer")
+            for name in sorted(immutable & target_variables.keys()):
+                errors.append(f"databricks.yml: target `{target_name}` overrides immutable `{name}`")
+
+    if _var_default(variables, "layer") == "gold":
+        if gold_enabled is not True:
+            errors.append("Standalone Gold bundles require `gold_enabled=true`")
+        try:
+            fallback_pipes, fallback_tasks = {}, []
+            if "resources" not in db_yml_doc and "include" not in db_yml_doc:
+                document = parse_bundle_yaml((resources_dir / "sdp_meta_pipelines.yml").read_text(encoding="utf-8"))
+                resources = document["resources"]
+                fallback_pipes, fallback_tasks = resources["pipelines"], resources["jobs"]["pipelines"]["tasks"]
+            gold_pipes, gold_tasks = _gold_base_workflow(db_yml_doc, fallback_pipes, fallback_tasks)
+            return errors + _gold_errors_across_targets(
+                bundle_dir, gold_pipes, gold_tasks,
+                variables, db_yml_doc, requested_target, standalone=True,
             )
+        except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+            return errors + [f"Invalid standalone Gold resources: {exc}"]
 
     onboarding_file_name = _default("onboarding_file_name")
     groups_in_file = set()
@@ -1343,12 +1818,26 @@ def _sdp_meta_sanity_checks(
         errors.append(f"Missing {pipelines_yml.relative_to(bundle_dir)}")
     else:
         try:
-            pipelines_doc = yaml.safe_load(pipelines_yml.read_text()) or {}
+            pipelines_doc = parse_bundle_yaml(pipelines_yml.read_text(encoding="utf-8"))
         except yaml.YAMLError as exc:
             errors.append(f"{pipelines_yml.relative_to(bundle_dir)}: invalid YAML ({exc})")
             pipelines_doc = {}
 
-        pipes = (pipelines_doc.get("resources", {}) or {}).get("pipelines", {}) or {}
+        resources = pipelines_doc.get("resources") or {}
+        pipes = resources.get("pipelines") or {}
+        pipeline_job = (resources.get("jobs") or {}).get("pipelines") or {}
+        all_tasks = pipeline_job.get("tasks") or []
+        base_pipes, base_tasks = pipes, all_tasks
+        if gold_enabled is True:
+            base_pipes, base_tasks = _gold_base_workflow(db_yml_doc, pipes, all_tasks)
+            try:
+                # The base job need not be runnable on its own; its task
+                # fragments can be completed by the selected target.
+                pipes, all_tasks = effective_gold_workflow(
+                    base_pipes, base_tasks, db_yml_doc, target or next(iter(targets), None),
+                )
+            except ValueError as exc:
+                return errors + [str(exc)]
         sdp_pipes = {
             key: spec for key, spec in pipes.items() if key != "gold"
         }
@@ -1456,7 +1945,8 @@ def _sdp_meta_sanity_checks(
                     )
             errors.extend(
                 _pipeline_ownership_errors_across_targets(
-                    sdp_pipes, variables, db_yml_doc, requested_target
+                    {key: spec for key, spec in base_pipes.items() if key != "gold"},
+                    variables, db_yml_doc, requested_target, include_base=gold_enabled is not True,
                 )
             )
 
@@ -1523,9 +2013,7 @@ def _sdp_meta_sanity_checks(
                             "pipelines"
                         )
 
-            jobs = (pipelines_doc.get("resources", {}) or {}).get("jobs", {}) or {}
-            pipeline_job = jobs.get("pipelines") or {}
-            tasks = pipeline_job.get("tasks") or []
+            tasks = all_tasks
             if configured and not isinstance(tasks, list):
                 errors.append("Job `pipelines.tasks` must be a list")
                 tasks = []
@@ -1534,6 +2022,7 @@ def _sdp_meta_sanity_checks(
                 for task in tasks
                 if isinstance(task, dict) and task.get("task_key")
             }
+            errors.extend(_task_dependency_errors(task_by_key))
             refs: Dict[str, List[str]] = {}
             for task_key, task in task_by_key.items():
                 pipeline_task = task.get("pipeline_task")
@@ -1542,7 +2031,7 @@ def _sdp_meta_sanity_checks(
                         f"Job task `{task_key}` has malformed `pipeline_task`; "
                         "expected a mapping"
                     )
-                elif isinstance(pipeline_task, dict):
+                elif isinstance(pipeline_task, dict) or _pipeline_reference(task):
                     ref = _pipeline_reference(task)
                     if not ref:
                         errors.append(
@@ -1555,11 +2044,7 @@ def _sdp_meta_sanity_checks(
                             errors.append(
                                 f"Job task `{task_key}` references unknown pipeline `{ref}`"
                             )
-                dependencies = {
-                    dep.get("task_key")
-                    for dep in (task.get("depends_on") or [])
-                    if isinstance(dep, dict)
-                }
+                dependencies = set(_task_dependency_keys(task))
                 unknown_dependencies = dependencies - set(task_by_key)
                 if unknown_dependencies:
                     errors.append(
@@ -1595,17 +2080,15 @@ def _sdp_meta_sanity_checks(
 
             errors.extend(
                 _split_dependency_errors_across_targets(
-                    pipes,
-                    tasks,
+                    base_pipes,
+                    base_tasks if gold_enabled is True else tasks,
                     variables,
                     db_yml_doc,
                     requested_target,
+                    gold_merge=gold_enabled is True,
                 )
             )
 
-        jobs = (pipelines_doc.get("resources", {}) or {}).get("jobs", {}) or {}
-        pipeline_job = jobs.get("pipelines") or {}
-        all_tasks = pipeline_job.get("tasks") or []
         if not isinstance(all_tasks, list):
             all_tasks = []
         gold_tasks = [
@@ -1613,7 +2096,7 @@ def _sdp_meta_sanity_checks(
             for task in all_tasks
             if isinstance(task, dict) and task.get("task_key") == "gold"
         ]
-        has_gold_resources = "gold" in pipes or bool(gold_tasks)
+        has_gold_resources = merged_gold_resources or "gold" in pipes or bool(gold_tasks)
         if gold_enabled is None and has_gold_resources:
             errors.append(
                 "variables.yml: Gold resources require the immutable "
@@ -1627,131 +2110,9 @@ def _sdp_meta_sanity_checks(
             )
 
         if gold_enabled is True:
-            silver_pipeline_keys = {
-                key
-                for key, spec in sdp_pipes.items()
-                if (
-                    _pipeline_configuration(spec).get("layer")
-                    in ("silver", "bronze_silver")
-                    or (
-                        not _pipeline_configuration(spec)
-                        and key in ("silver", "bronze_silver")
-                    )
-                )
-            }
-            if layer == "bronze" or not silver_pipeline_keys:
-                errors.append(
-                    "variables.yml: `gold_enabled=true` requires a "
-                    "Silver-producing pipeline"
-                )
-
-            gold_target_schema = _default("gold_target_schema")
-            try:
-                validate_uc_identifier(
-                    gold_target_schema, kind="gold_target_schema"
-                )
-            except (TypeError, ValueError) as exc:
-                errors.append(f"variables.yml: {exc}")
-
-            gold_models_path = _default("gold_models_path")
-            gold_dir: Optional[Path] = None
-            if not isinstance(gold_models_path, str) or not gold_models_path.strip():
-                errors.append(
-                    "variables.yml: `gold_models_path` must be a non-empty relative path"
-                )
-            else:
-                configured_path = Path(gold_models_path)
-                bundle_root = bundle_dir.resolve()
-                gold_dir = (bundle_dir / configured_path).resolve()
-                if (
-                    configured_path.is_absolute()
-                    or ".." in configured_path.parts
-                    or not _path_is_within(gold_dir, bundle_root)
-                ):
-                    errors.append(
-                        "variables.yml: `gold_models_path` must be a relative path "
-                        "that cannot escape the bundle root"
-                    )
-                    gold_dir = None
-
-            dataset_sources: Dict[str, Path] = {}
-            if gold_dir is not None:
-                model_files = (
-                    sorted(path for path in gold_dir.rglob("*") if path.is_file())
-                    if gold_dir.is_dir()
-                    else []
-                )
-                unsupported_files = [
-                    path for path in model_files if path.suffix.lower() != ".sql"
-                ]
-                sql_files = [
-                    path for path in model_files if path.suffix.lower() == ".sql"
-                ]
-                for unsupported_file in unsupported_files:
-                    errors.append(
-                        f"{unsupported_file.relative_to(bundle_root)}: unsupported "
-                        "file in the native SQL Gold model directory; only `.sql` "
-                        "source files are allowed"
-                    )
-                if not sql_files:
-                    errors.append(
-                        f"Gold model directory {gold_models_path!r} contains no .sql "
-                        "files; add at least one Silver-compatible native SDP SQL "
-                        "model (see the Gold models section in README.md)"
-                    )
-                for sql_file in sql_files:
-                    rel_sql = sql_file.relative_to(bundle_root)
-                    raw_sql = sql_file.read_text()
-                    # Template syntax is invalid even inside a SQL comment: an
-                    # external renderer could still consume it before SDP does.
-                    if "{{" in raw_sql or "{%" in raw_sql or "{#" in raw_sql:
-                        errors.append(
-                            f"{rel_sql}: unsupported external template marker; "
-                            "Gold models use SDP SQL `${...}` substitution"
-                        )
-                    sql = _sql_without_comments(raw_sql)
-                    if _GOLD_LIVE_TABLE_RE.search(sql):
-                        errors.append(
-                            f"{rel_sql}: deprecated `LIVE TABLE` syntax is not "
-                            "supported; use a materialized view or streaming table"
-                        )
-                    declarations = list(
-                        _GOLD_DATASET_DECLARATION_RE.finditer(sql)
-                    )
-                    if len(declarations) != 1:
-                        errors.append(
-                            f"{rel_sql}: expected exactly one materialized-view "
-                            "or streaming-table declaration, "
-                            f"found {len(declarations)}"
-                        )
-                        continue
-                    dataset_name = declarations[0].group("name").strip("`").lower()
-                    previous = dataset_sources.get(dataset_name)
-                    if previous is not None:
-                        errors.append(
-                            f"{rel_sql}: Gold dataset {dataset_name!r} is also "
-                            f"declared in {previous.relative_to(bundle_root)}"
-                        )
-                    else:
-                        dataset_sources[dataset_name] = sql_file
-
-            for contract_error in _gold_pipeline_contract_errors(pipes.get("gold")):
-                errors.append(f"sdp_meta_pipelines.yml: {contract_error}")
-            if len(gold_tasks) != 1:
-                errors.append(
-                    "sdp_meta_pipelines.yml: Gold is enabled but the `pipelines` "
-                    f"job must contain exactly one `gold` task; found {len(gold_tasks)}"
-                )
-            else:
-                expected_upstream = (
-                    "bronze_silver"
-                    if layer == "bronze_silver" and pipeline_mode == "combined"
-                    else "silver"
-                )
-                for contract_error in _gold_task_contract_errors(
-                    gold_tasks[0], expected_upstream
-                ):
-                    errors.append(f"sdp_meta_pipelines.yml: {contract_error}")
+            errors.extend(_gold_errors_across_targets(
+                bundle_dir, base_pipes, base_tasks, variables, db_yml_doc, requested_target
+            ))
 
     return errors
 
@@ -2107,7 +2468,7 @@ def _onboarding_layer_updates(
         (variables_path, yaml.safe_dump(variables_doc, sort_keys=False)),
         (onboarding_job_path, yaml.safe_dump(job_doc, sort_keys=False)),
     ]
-    onboarding_path = _resolve_onboarding_path(bundle_dir, None, variables)
+    onboarding_path = _resolve_onboarding_path(bundle_dir, None, variables, require_local=True)
     onboarding_rows = _load_existing_flows(onboarding_path)
     catalog = _var_default(variables, "uc_catalog_name") or "main"
     bronze_schema = (
@@ -2245,10 +2606,41 @@ def _onboarding_layer_updates(
     return updates
 
 
+def _staged_gold_pipeline_errors(staged):
+    """Check the actual staged DAB topology, including sibling and target task fragments."""
+    from databricks.labs.sdp_meta.gold_bundle_config import effective_gold_workflow
+
+    variables = staged.get("variables") or {}
+    if _var_default(variables, "gold_enabled") is not True:
+        return ["the merged bundle does not enable Gold; check included variable definitions"]
+    if _var_default(variables, "layer") == "gold":
+        return ["cannot add an SDP-META producer to a standalone Gold bundle"]
+
+    pipes, tasks = _gold_base_workflow(staged, {}, [])
+    targets = staged.get("targets") or {}
+    errors = _pipeline_ownership_errors_across_targets(pipes, variables, staged, include_base=False)
+    errors.extend(_split_dependency_errors_across_targets(pipes, tasks, variables, staged, None, gold_merge=True))
+    for target in targets or [None]:
+        target_doc = targets.get(target) or {}
+        label = "Base" if target is None else f"Target {target!r}"
+        if "gold_enabled" in (target_doc.get("variables") or {}):
+            errors.append(f"{label} overrides immutable `gold_enabled`")
+        effective_pipes, effective_tasks = effective_gold_workflow(pipes, tasks, staged, target)
+        errors.extend(f"{label}: {error}" for error in _gold_workflow_errors(effective_pipes, effective_tasks))
+    return list(dict.fromkeys(errors))
+
+
 def bundle_add_pipeline(
     cmd: BundleAddPipelineCommand, *, output: Optional[TextIO] = None
 ) -> int:
     """Add one independently configured topology and its job task wiring."""
+    from databricks.labs.sdp_meta.gold_bundle_config import (
+        effective_gold_workflow,
+        load_gold_bundle_config,
+        parse_bundle_yaml,
+        patch_bundle_yaml,
+    )
+
     bundle_dir = Path(cmd.bundle_dir).resolve()
     if not (bundle_dir / "databricks.yml").is_file():
         print(
@@ -2269,7 +2661,11 @@ def bundle_add_pipeline(
         )
         return 2
     try:
-        doc = _load_yaml_mapping(pipelines_path)
+        pipelines_text = pipelines_path.read_bytes().decode("utf-8")
+        original_doc = parse_bundle_yaml(pipelines_text)
+        if not isinstance(original_doc, dict):
+            raise ValueError(f"{pipelines_path.name}: expected a top-level mapping")
+        doc = copy.deepcopy(original_doc)
         resources_doc = doc.setdefault("resources", {})
         if not isinstance(resources_doc, dict):
             raise ValueError(
@@ -2340,12 +2736,49 @@ def bundle_add_pipeline(
         databricks_doc = _load_yaml_mapping(
             bundle_dir / "databricks.yml"
         )
+        gold_config = None
+        locally_gold = (
+            _gold_enabled_or_standalone(variables) or "gold" in pipelines
+            or "gold" in existing_task_keys
+        )
+        if locally_gold or any(key in databricks_doc for key in ("include", "resources", "variables", "targets")):
+            root = parse_bundle_yaml((bundle_dir / "databricks.yml").read_text(encoding="utf-8"))
+            included_files = set()
+            candidate = load_gold_bundle_config(bundle_dir, root, included_files=included_files)
+            candidate_variables = candidate.get("variables") or {}
+            if (locally_gold or _gold_enabled_or_standalone(candidate_variables)
+                    or _gold_resources_declared(candidate)):
+                if _var_default(candidate_variables, "layer") == "gold":
+                    raise ValueError("cannot add an SDP-META producer to a standalone Gold bundle")
+                if pipelines_path not in included_files or pipelines_path.resolve() != pipelines_path:
+                    raise ValueError("Gold workflow requires resources/sdp_meta_pipelines.yml to be included "
+                                     "and not a symlink")
+                gold_config = candidate
+                variables, databricks_doc = candidate_variables, candidate
+                base_pipes, base_tasks = _gold_base_workflow(candidate, {}, [])
+                original_jobs = ((original_doc.get("resources") or {}).get("jobs") or {})
+                merged_jobs = ((candidate.get("resources") or {}).get("jobs") or {})
+                if "pipelines" not in original_jobs and "pipelines" in merged_jobs:
+                    pipeline_job.pop("name")
+                    pipeline_job.pop("description")
+                for target in [None, *(candidate.get("targets") or {})]:
+                    existing_pipes, existing_tasks = effective_gold_workflow(base_pipes, base_tasks, candidate, target)
+                    resource_conflicts = existing_pipes.keys() & new_resources.keys()
+                    task_conflicts = {task["task_key"] for task in existing_tasks} & {
+                        task["task_key"] for task in new_tasks
+                    }
+                    if resource_conflicts or task_conflicts:
+                        raise ValueError(f"pipeline topology already exists for target {target!r}; "
+                                         f"resource collisions={sorted(resource_conflicts)}, "
+                                         f"task collisions={sorted(task_conflicts)}")
+                merged_pipelines = {**base_pipes, **new_resources}
+
         # Fail closed on the entire merged topology, including every target
         # override. A pre-existing conflict must be repaired before another
         # pipeline can be added; otherwise this command would preserve an
         # already ambiguous ownership map.
         ownership_errors = _pipeline_ownership_errors_across_targets(
-            merged_pipelines, variables, databricks_doc
+            merged_pipelines, variables, databricks_doc, include_base=gold_config is None,
         )
         if ownership_errors:
             for error in ownership_errors:
@@ -2363,13 +2796,25 @@ def bundle_add_pipeline(
             variables,
             databricks_doc,
         )
-        dependency_errors = _split_dependency_errors_across_targets(
-            merged_pipelines,
-            pending_tasks,
-            variables,
-            databricks_doc,
-            None,
-        )
+        if gold_config is not None:
+            pipelines.update(new_resources)
+            tasks.extend(new_tasks)
+            pending = load_gold_bundle_config(bundle_dir, root, staged={
+                pipelines_path: patch_bundle_yaml(pipelines_text, original_doc, doc),
+            })
+            _wire_gold_target_dependencies(doc, pending)
+            pipeline_text = patch_bundle_yaml(pipelines_text, original_doc, doc)
+            onboarding_updates = _onboarding_layer_updates(bundle_dir, merged_pipelines, cmd.pipeline)
+            updates = [(pipelines_path, pipeline_text), *onboarding_updates]
+            for path, _ in updates:
+                if path.resolve() != path or not _path_is_within(path, bundle_dir):
+                    raise ValueError(f"cannot update symlinked or out-of-bundle path {path}")
+            staged = load_gold_bundle_config(bundle_dir, root, staged=dict(updates))
+            dependency_errors = _staged_gold_pipeline_errors(staged)
+        else:
+            dependency_errors = _split_dependency_errors_across_targets(
+                merged_pipelines, pending_tasks, variables, databricks_doc, None,
+            )
         if dependency_errors:
             for error in dependency_errors:
                 print(
@@ -2378,10 +2823,12 @@ def bundle_add_pipeline(
                     file=output,
                 )
             return 2
-        onboarding_updates = _onboarding_layer_updates(
-            bundle_dir, merged_pipelines, cmd.pipeline
-        )
-    except (OSError, ValueError, yaml.YAMLError) as exc:
+        if gold_config is None:
+            onboarding_updates = _onboarding_layer_updates(bundle_dir, merged_pipelines, cmd.pipeline)
+            pipelines.update(new_resources)
+            tasks.extend(new_tasks)
+            updates = [(pipelines_path, yaml.safe_dump(doc, sort_keys=False)), *onboarding_updates]
+    except (OSError, ValueError, yaml.YAMLError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=output)
         return 2
 
@@ -2393,11 +2840,16 @@ def bundle_add_pipeline(
         )
         return 0
 
-    pipelines.update(new_resources)
-    tasks.extend(new_tasks)
-    pipelines_path.write_text(yaml.safe_dump(doc, sort_keys=False))
-    for path, text in onboarding_updates:
-        path.write_text(text)
+    if gold_config is not None:
+        try:
+            _write_text_files_transactionally(updates)
+        except OSError as exc:
+            print(f"ERROR: failed to write pipeline changes; prior files were restored where possible ({exc})",
+                  file=output)
+            return 2
+    else:
+        for path, text in updates:
+            path.write_text(text)
     print(
         f"Added pipeline resource(s) {keys} and {len(new_tasks)} job task(s) "
         f"for dataflow_group={cmd.pipeline.dataflow_group!r}. "
@@ -2456,39 +2908,6 @@ class BundleAddGoldCommand:
     """Parameters for idempotently enabling Gold in an existing bundle."""
 
     bundle_dir: str = "."
-
-
-def _insert_gold_task_block(pipelines_text: str, task_block: str) -> str:
-    """Insert a task at the end of resources.jobs.pipelines.tasks."""
-    lines = pipelines_text.splitlines(keepends=True)
-
-    def _line_index(expected: str, start: int, stop_indent: Optional[int]) -> int:
-        for index in range(start, len(lines)):
-            stripped = lines[index].rstrip()
-            content = stripped.lstrip()
-            if not content or content.startswith("#"):
-                continue
-            indent = len(stripped) - len(content)
-            if stop_indent is not None and indent <= stop_indent:
-                break
-            if stripped == expected:
-                return index
-        raise ValueError(f"cannot find YAML block {expected.strip()!r}")
-
-    jobs_index = _line_index("  jobs:", 0, None)
-    pipeline_job_index = _line_index("    pipelines:", jobs_index + 1, 2)
-    tasks_index = _line_index("      tasks:", pipeline_job_index + 1, 4)
-    insert_index = len(lines)
-    for index in range(tasks_index + 1, len(lines)):
-        stripped = lines[index].rstrip("\r\n")
-        content = stripped.lstrip()
-        if not content or content.startswith("#"):
-            continue
-        if len(stripped) - len(content) <= 6:
-            insert_index = index
-            break
-    lines.insert(insert_index, task_block)
-    return "".join(lines)
 
 
 def _write_text_files_transactionally(updates: List[Tuple[Path, str]]) -> None:
@@ -2550,6 +2969,14 @@ def bundle_add_gold(
     cmd: BundleAddGoldCommand, *, output: Optional[TextIO] = None
 ) -> int:
     """Add the optional Gold pipeline, task, and variables."""
+    from databricks.labs.sdp_meta.gold_bundle_config import (
+        effective_gold_workflow,
+        load_gold_bundle_config,
+        parse_bundle_yaml,
+        patch_bundle_yaml,
+    )
+    from databricks.labs.sdp_meta.gold_sync import expand_gold_variables
+
     bundle_dir = Path(cmd.bundle_dir).resolve()
     variables_path = bundle_dir / "resources" / "variables.yml"
     pipelines_path = bundle_dir / "resources" / "sdp_meta_pipelines.yml"
@@ -2567,164 +2994,143 @@ def bundle_add_gold(
         )
         return 2
     try:
-        variables_doc = yaml.safe_load(variables_path.read_text()) or {}
-        pipelines_doc = yaml.safe_load(pipelines_path.read_text()) or {}
-    except yaml.YAMLError as exc:
-        print(
-            f"ERROR: cannot enable Gold because bundle YAML is invalid ({exc})",
-            file=output,
-        )
-        return 2
+        root = parse_bundle_yaml((bundle_dir / "databricks.yml").read_text(encoding="utf-8"))
+        included_files = set()
+        merged = load_gold_bundle_config(bundle_dir, root, included_files=included_files)
+        for path in (variables_path, pipelines_path):
+            if path not in included_files:
+                raise ValueError(f"{path.relative_to(bundle_dir)} is not included by databricks.yml")
+            if path.resolve() != path:
+                raise ValueError(f"{path.relative_to(bundle_dir)} must not be a symlink")
+        variables_text = variables_path.read_bytes().decode("utf-8")
+        pipelines_text = pipelines_path.read_bytes().decode("utf-8")
+        original_variables = parse_bundle_yaml(variables_text)
+        original_pipelines = parse_bundle_yaml(pipelines_text)
+        variables_doc = copy.deepcopy(original_variables)
+        pipelines_doc = copy.deepcopy(original_pipelines)
+        variables = variables_doc.get("variables", {})
+        resources = pipelines_doc.get("resources", {})
+        pipelines = resources.get("pipelines", {})
+        jobs = resources.get("jobs", {})
+        job = jobs.get("pipelines", {})
+        tasks = job.get("tasks", [])
+        if not isinstance(variables, dict) or not isinstance(pipelines, dict) or not isinstance(tasks, list):
+            raise ValueError("expected variables and pipelines mappings and resources.jobs.pipelines.tasks list")
+        merged_variables = merged.get("variables") or {}
+        standalone = _var_default(merged_variables, "layer") == "gold"
+        merged_pipelines, merged_tasks = _gold_base_workflow(merged, {}, [])
+        merged_tasks = merged_tasks or []
+        producers = _gold_producer_tasks(merged_pipelines, merged_tasks)
+        if not standalone and not producers and not any(
+            _gold_producer_tasks(*effective_gold_workflow(merged_pipelines, merged_tasks, merged, target))
+            for target in _gold_target_names(merged)
+        ):
+            raise ValueError("no upstream Silver-producing task; use bundle-init-gold if the inputs "
+                             "are managed outside this bundle")
 
-    variables = variables_doc.get("variables") or {}
-    layer = _var_default(variables, "layer")
-    pipeline_mode = _var_default(variables, "pipeline_mode") or "split"
-    if layer not in ("silver", "bronze_silver"):
-        print(
-            "ERROR: Gold requires a Silver-producing bundle; "
-            f"layer={layer!r} is unsupported",
-            file=output,
-        )
-        return 2
-    upstream = (
-        "bronze_silver"
-        if layer == "bronze_silver" and pipeline_mode == "combined"
-        else "silver"
-    )
-    resources = pipelines_doc.get("resources") or {}
-    pipelines = resources.get("pipelines") or {}
-    pipeline_job = (resources.get("jobs") or {}).get("pipelines")
-    if not isinstance(pipeline_job, dict) or not isinstance(
-        pipeline_job.get("tasks"), list
-    ):
-        print(
-            "ERROR: resources.jobs.pipelines.tasks must be a YAML task list",
-            file=output,
-        )
-        return 2
-    tasks = pipeline_job["tasks"]
-    task_keys = {
-        task.get("task_key")
-        for task in tasks
-        if isinstance(task, dict) and task.get("task_key")
-    }
-    if upstream not in task_keys:
-        print(
-            "ERROR: cannot add Gold because the pipelines workflow has no "
-            f"upstream `{upstream}` task",
-            file=output,
-        )
-        return 2
+        for name, block in _GOLD_VARIABLE_BLOCKS.items():
+            if name not in merged_variables:
+                variables.update(parse_bundle_yaml(block))
+        if _var_default(merged_variables, "gold_enabled") is not True:
+            marker = variables.setdefault("gold_enabled", {})
+            if not isinstance(marker, dict):
+                raise ValueError("gold_enabled must be a variable mapping")
+            marker["default"] = True
+        if variables:
+            variables_doc["variables"] = variables
 
-    changes: List[str] = []
-    variables_text = variables_path.read_text()
-    enabled_re = re.compile(
-        r"(^  gold_enabled:\n(?:(?!^  \S).*\n)*?^    default:\s*)false\s*$",
-        flags=re.MULTILINE,
-    )
-    variables_text, enabled_count = enabled_re.subn(r"\g<1>true", variables_text)
-    if enabled_count:
-        changes.append("enabled `gold_enabled`")
-    for name, block in _GOLD_VARIABLE_BLOCKS.items():
-        if name not in variables:
-            variables_text = variables_text.rstrip() + "\n" + block
-            changes.append(f"added variable `{name}`")
+        target_names = _gold_target_names(merged)
+        workflows = {
+            target: effective_gold_workflow(merged_pipelines, merged_tasks, merged, target)
+            for target in target_names
+        }
 
-    models_path = _var_default(variables, "gold_models_path") or "gold/models"
-    configured_path = Path(models_path)
-    models_dir = (bundle_dir / configured_path).resolve()
-    if (
-        configured_path.is_absolute()
-        or ".." in configured_path.parts
-        or not _path_is_within(models_dir, bundle_dir)
-    ):
-        print(
-            f"ERROR: gold_models_path {models_path!r} must stay inside the bundle",
-            file=output,
-        )
-        return 2
-    has_gold_models = models_dir.is_dir() and any(models_dir.rglob("*.sql"))
+        def add_gold_pipeline(section):
+            pipeline = parse_bundle_yaml(_GOLD_PIPELINE_BLOCK)["gold"]
+            if standalone:
+                pipeline.pop("configuration", None)
+            section.setdefault("resources", {}).setdefault("pipelines", {})["gold"] = pipeline
 
-    pipelines_text = pipelines_path.read_text()
-    if "gold" not in pipelines:
-        marker = re.search(r"^  jobs:\s*$", pipelines_text, flags=re.MULTILINE)
-        if marker is None:
-            print("ERROR: cannot find `resources.jobs` insertion point", file=output)
-            return 2
-        pipelines_text = (
-            pipelines_text[:marker.start()]
-            + _GOLD_PIPELINE_BLOCK
-            + pipelines_text[marker.start():]
-        )
-        changes.append("added Gold pipeline")
-    if "gold" not in task_keys:
-        task_block = (
-            "        # Incremental refresh requires serverless compute and compatible\n"
-            "        # Silver Delta change tracking (for example, row tracking or CDF).\n"
-            "        - task_key: gold\n"
-            "          depends_on:\n"
-            f"            - task_key: {upstream}\n"
-            "          pipeline_task:\n"
-            "            pipeline_id: ${resources.pipelines.gold.id}\n"
-            "            full_refresh: false\n"
-        )
-        try:
-            pipelines_text = _insert_gold_task_block(pipelines_text, task_block)
-        except ValueError as exc:
-            print(f"ERROR: cannot add Gold task: {exc}", file=output)
-            return 2
-        changes.append(f"added Gold task after `{upstream}`")
+        def add_gold_task(section):
+            target_jobs = section.setdefault("resources", {}).setdefault("jobs", {})
+            target_tasks = target_jobs.setdefault("pipelines", {}).setdefault("tasks", [])
+            task = next((task for task in target_tasks if task["task_key"] == "gold"), None)
+            if task is None:
+                task = {"task_key": "gold"}
+                target_tasks.append(task)
+            task["pipeline_task"] = {"pipeline_id": _GOLD_PIPELINE_RESOURCE_ID, "full_refresh": False}
 
-    variables_text = variables_text.rstrip() + "\n"
-    pipelines_text = pipelines_text.rstrip() + "\n"
-    try:
-        candidate_variables = yaml.safe_load(variables_text) or {}
-        candidate_pipelines = yaml.safe_load(pipelines_text) or {}
-    except yaml.YAMLError as exc:
-        print(
-            f"ERROR: generated Gold bundle edits are invalid YAML ({exc})",
-            file=output,
-        )
-        return 2
-    candidate_resources = candidate_pipelines.get("resources") or {}
-    candidate_tasks = (
-        ((candidate_resources.get("jobs") or {}).get("pipelines") or {}).get("tasks")
-        or []
-    )
-    candidate_gold_tasks = [
-        task
-        for task in candidate_tasks
-        if isinstance(task, dict) and task.get("task_key") == "gold"
-    ]
-    contract_errors = _gold_pipeline_contract_errors(
-        (candidate_resources.get("pipelines") or {}).get("gold")
-    )
-    if len(candidate_gold_tasks) == 1:
-        contract_errors.extend(
-            _gold_task_contract_errors(candidate_gold_tasks[0], upstream)
-        )
-    else:
-        contract_errors.append(
-            "the `pipelines` job must contain exactly one `gold` task"
-        )
-    if (
-        _var_default(candidate_variables.get("variables") or {}, "gold_enabled")
-        is not True
-        or contract_errors
-    ):
-        message = (
-            "generated edits did not produce a valid Gold pipeline and workflow task"
-            if changes
-            else "existing Gold resources do not match the bundle-add-gold contract"
-        )
-        print(f"ERROR: {message}; no files were changed", file=output)
-        for contract_error in contract_errors:
-            print(f"  - {contract_error}", file=output)
+        def add_where_missing(add, missing):
+            if len(missing) == len(workflows):
+                add(pipelines_doc)
+            else:
+                for target in missing:
+                    add(pipelines_doc.setdefault("targets", {}).setdefault(target, {}))
+
+        if "gold" not in merged_pipelines:
+            if not any(
+                not _gold_pipeline_contract_errors(effective.get("gold"), standalone=standalone)
+                for effective, _ in workflows.values()
+            ):
+                # Incomplete target fragments (for example a name override)
+                # depend on the base pipeline definition being added here.
+                add_gold_pipeline(pipelines_doc)
+            else:
+                add_where_missing(add_gold_pipeline, [
+                    target for target, (effective, _) in workflows.items() if "gold" not in effective
+                ])
+        add_where_missing(add_gold_task, [
+            target for target, (_, effective) in workflows.items()
+            if not any(
+                task["task_key"] == "gold" and any(key.endswith("_task") for key in task)
+                for task in effective
+            )
+        ])
+
+        updates = {}
+        if variables_doc != original_variables:
+            updates[variables_path] = patch_bundle_yaml(variables_text, original_variables, variables_doc)
+        if pipelines_doc != original_pipelines:
+            updates[pipelines_path] = patch_bundle_yaml(pipelines_text, original_pipelines, pipelines_doc)
+        proposed = load_gold_bundle_config(bundle_dir, root, staged=updates)
+        if not standalone:
+            _wire_gold_target_dependencies(pipelines_doc, proposed)
+            if pipelines_doc != original_pipelines:
+                updates[pipelines_path] = patch_bundle_yaml(pipelines_text, original_pipelines, pipelines_doc)
+                proposed = load_gold_bundle_config(bundle_dir, root, staged=updates)
+        proposed_variables = proposed.get("variables") or {}
+        if _var_default(proposed_variables, "gold_enabled") is not True:
+            raise ValueError("the merged bundle does not enable Gold; check other variable definitions")
+        proposed_pipelines, proposed_tasks = _gold_base_workflow(proposed, {}, [])
+        contract_errors = []
+        missing_models = set()
+        for target in _gold_target_names(proposed):
+            effective, effective_tasks = effective_gold_workflow(proposed_pipelines, proposed_tasks, proposed, target)
+            contract_errors.extend(f"Target {target!r}: {error}" for error in _gold_workflow_errors(
+                effective, effective_tasks, standalone=standalone,
+            ))
+            target_vars = ((proposed.get("targets") or {}).get(target) or {}).get("variables") or {}
+            for name in sorted(target_vars.keys() & ({"gold_enabled", "layer"} if standalone else {"gold_enabled"})):
+                contract_errors.append(f"Target {target!r} overrides immutable `{name}`")
+            resolve = _gold_variable_resolver(bundle_dir, proposed_variables, proposed, target)
+            models_path = resolve("gold_models_path")
+            if not isinstance(models_path, str) or not models_path.strip():
+                raise ValueError(f"Target {target!r}: gold_models_path must be a non-empty relative path")
+            models_path = expand_gold_variables(models_path, resolve, ("gold_models_path",), bundle_target=target)
+            configured_path = Path(models_path)
+            models_dir = (bundle_dir / configured_path).resolve()
+            if (configured_path.is_absolute() or ".." in configured_path.parts
+                    or models_dir == bundle_dir or models_dir != bundle_dir / configured_path):
+                raise ValueError(f"Target {target!r}: gold_models_path {models_path!r} must stay inside the bundle")
+            if not any(models_dir.rglob("*.sql")):
+                missing_models.add(models_path)
+        if contract_errors:
+            raise ValueError("; ".join(contract_errors))
+    except (OSError, RuntimeError, TypeError, AttributeError, ValueError, yaml.YAMLError) as exc:
+        print(f"ERROR: cannot enable Gold; no files were changed ({exc})", file=output)
         return 2
     try:
-        _write_text_files_transactionally(
-            [(variables_path, variables_text), (pipelines_path, pipelines_text)]
-        )
+        _write_text_files_transactionally(list(updates.items()))
     except OSError as exc:
         print(
             "ERROR: failed to write Gold bundle changes; prior file contents "
@@ -2732,13 +3138,13 @@ def bundle_add_gold(
             file=output,
         )
         return 2
-    if changes:
+    if updates:
         print("Gold enabled:", file=output)
-        for change in changes:
-            print(f"  - {change}", file=output)
+        if producers:
+            print(f"  - waits for {', '.join(sorted(producers))}", file=output)
     else:
         print("Gold is already enabled; no changes needed.", file=output)
-    if not has_gold_models:
+    for models_path in sorted(missing_models):
         print(
             "NEXT: add at least one Silver-compatible native SDP SQL model under "
             f"{models_path!r}, then run bundle-validate.",
@@ -2852,14 +3258,19 @@ def _var_default(variables: Dict[str, Any], name: str) -> Optional[str]:
     return node.get("default") if isinstance(node, dict) else None
 
 
-def _resolve_onboarding_path(bundle_dir: Path, override: Optional[str], variables: Dict[str, Any]) -> Path:
+def _resolve_onboarding_path(
+    bundle_dir: Path, override: Optional[str], variables: Dict[str, Any], *, require_local: bool = False,
+) -> Path:
     name = override or _var_default(variables, "onboarding_file_name")
     if not name:
         raise ValueError(
             "Cannot determine onboarding file. Either pass --onboarding-file or set "
             "`onboarding_file_name` in resources/variables.yml."
         )
-    path = (bundle_dir / "conf" / name).resolve()
+    candidate = bundle_dir / "conf" / name
+    path = candidate.resolve()
+    if require_local and (not _path_is_within(path, bundle_dir) or Path(os.path.abspath(candidate)) != path):
+        raise ValueError(f"onboarding path must be a non-symlinked file inside the bundle: {name}")
     if not path.is_file():
         raise FileNotFoundError(
             f"Onboarding file not found at {path.relative_to(bundle_dir.resolve())}."

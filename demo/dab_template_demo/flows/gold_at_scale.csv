@@ -1,0 +1,5 @@
+source_format,source_path,bronze_table,silver_table,data_flow_id,source_system,cloudfiles_format
+cloudFiles,{demo_data_volume_path}/customers/,customers,customers,auto,generated_retail,parquet
+cloudFiles,{demo_data_volume_path}/transactions/,transactions,transactions,auto,generated_retail,parquet
+cloudFiles,{demo_data_volume_path}/products/,products,products,auto,generated_retail,parquet
+cloudFiles,{demo_data_volume_path}/stores/,stores,stores,auto,generated_retail,parquet

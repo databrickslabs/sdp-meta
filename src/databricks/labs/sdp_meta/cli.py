@@ -2373,7 +2373,22 @@ def bundle_add_pipeline(sdp_meta: SDPMeta, flags: dict = None):
         sys.exit(rc)
 
 
-def bundle_add_gold(sdp_meta: SDPMeta, flags: dict = None):
+def bundle_init_gold(flags: dict):
+    """Scaffold a native Gold-only bundle without workspace credentials."""
+    from databricks.labs.sdp_meta.gold_bundle import init_gold_bundle
+
+    required = ("name", "catalog", "schema")
+    values = {key: _flag_value(flags, key) for key in required}
+    for key in required:
+        if not values[key]:
+            print(f"bundle-init-gold: --{key} is required", file=sys.stderr)
+            sys.exit(2)
+    rc = init_gold_bundle(_flag_value(flags, "output-dir", "output_dir") or ".", **values)
+    if rc:
+        sys.exit(rc)
+
+
+def bundle_add_gold(flags: dict):
     """Idempotently enable the optional Gold pipeline in an existing bundle."""
     from databricks.labs.sdp_meta.bundle import (
         BundleAddGoldCommand,
@@ -2386,6 +2401,61 @@ def bundle_add_gold(sdp_meta: SDPMeta, flags: dict = None):
     rc = _run(BundleAddGoldCommand(bundle_dir=bundle_dir))
     if rc != 0:
         sys.exit(rc)
+
+
+def gold_init(flags: dict):
+    """Scaffold a Gold YAML contract without creating a workspace client."""
+    from databricks.labs.sdp_meta.gold_model_spec import init_gold_model_spec
+
+    def csv_flag(name):
+        value = _flag_value(flags, name, name.replace("-", "_"))
+        return [item.strip() for item in value.split(",")] if value else []
+
+    try:
+        for required in ("name", "grain"):
+            if not _flag_value(flags, required):
+                raise ValueError(f"--{required} is required")
+        silver_inputs = csv_flag("silver-inputs")
+        gold_inputs = csv_flag("gold-inputs")
+        uc_inputs = csv_flag("uc-inputs")
+        if not (silver_inputs or gold_inputs or uc_inputs):
+            raise ValueError("Provide --silver-inputs or --gold-inputs or --uc-inputs")
+        path = init_gold_model_spec(
+            _flag_value(flags, "bundle-dir", "bundle_dir") or ".",
+            name=_flag_value(flags, "name"),
+            grain=csv_flag("grain"),
+            silver_inputs=silver_inputs,
+            gold_inputs=gold_inputs,
+            uc_inputs=uc_inputs,
+            model_dir=_flag_value(flags, "model-dir", "model_dir") or "gold/models",
+            mode=_flag_value(flags, "mode") or "agent_authored",
+            description=_flag_value(flags, "description"),
+        )
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"gold-init: {exc}", file=sys.stderr)
+        sys.exit(2)
+    print(f"Created Gold model spec: {path}")
+
+
+def gold_validate(flags: dict):
+    """Validate a Gold YAML contract without creating a workspace client."""
+    from databricks.labs.sdp_meta.gold_model_spec import main as validate
+
+    spec = _flag_value(flags, "spec")
+    if not spec:
+        print("gold-validate: --spec is required", file=sys.stderr)
+        sys.exit(2)
+    require_model = _flag_value(flags, "require-model", "require_model")
+    require_model = str(require_model).strip().lower() if require_model is not None else "false"
+    if require_model not in ("true", "false"):
+        print("gold-validate: --require-model must be true or false", file=sys.stderr)
+        sys.exit(2)
+    bundle_dir = _flag_value(flags, "bundle-dir", "bundle_dir") or "."
+    model_dir = _flag_value(flags, "model-dir", "model_dir") or "gold/models"
+    args = [f"--bundle-dir={bundle_dir}", f"--model-dir={model_dir}"]
+    if require_model == "true":
+        args.append("--require-model")
+    validate([*args, "--", spec])
 
 
 def mcp(sdp_meta: SDPMeta, flags: dict = None):
@@ -2425,6 +2495,10 @@ MAPPING = {
     "bundle-validate": bundle_validate,
     "bundle-add-flow": bundle_add_flow,
     "bundle-add-pipeline": bundle_add_pipeline,
+    "bundle-init-gold": bundle_init_gold,
+    "bundle-add-gold": bundle_add_gold,
+    "gold-init": gold_init,
+    "gold-validate": gold_validate,
     "mcp": mcp,
 }
 
@@ -2437,6 +2511,9 @@ def main(raw):
         msg = f"cannot find command: {command}. Available: {list(MAPPING.keys())}"
         raise KeyError(msg)
     flags = payload["flags"]
+    if command in ("bundle-init-gold", "bundle-add-gold", "gold-init", "gold-validate"):
+        MAPPING[command](flags)
+        return
     log_level = flags.pop("log_level")
     if log_level != "disabled":
         databricks_logger = logging.getLogger("databricks")

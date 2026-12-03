@@ -52,7 +52,17 @@ const sidebars = {
         'guides/dlt-sink',
         'guides/multi-source-cdc',
         'guides/row-filters',
-        'guides/gold',
+        {
+          type: 'category',
+          label: 'Native SQL Gold Layer',
+          link: { type: 'doc', id: 'guides/gold' },
+          items: [
+            'guides/gold-standalone',
+            'guides/gold-integrated',
+            'guides/gold-models',
+            'guides/gold-at-scale',
+          ],
+        },
       ],
     },
     {

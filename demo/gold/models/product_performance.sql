@@ -9,7 +9,8 @@ SELECT
   COUNT(transactions.transaction_id) AS transaction_count,
   COUNT(DISTINCT transactions.customer_id) AS customer_count,
   COUNT(DISTINCT transactions.store_id) AS store_count,
-  COALESCE(SUM(products.price), 0) AS estimated_revenue
+  COALESCE(SUM(CASE WHEN transactions.transaction_id IS NOT NULL THEN products.price END), 0)
+    AS estimated_revenue
 FROM ${silver_catalog}.${silver_schema}.products AS products
 LEFT JOIN ${silver_catalog}.${silver_schema}.transactions AS transactions
   ON transactions.product_id = products.product_id

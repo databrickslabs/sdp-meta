@@ -14,6 +14,45 @@ A [Databricks Declarative Automation Bundle](https://docs.databricks.com/aws/en/
 - Databricks CLI v0.213 or later on `PATH`
 - `databricks labs install sdp-meta`
 
+## Recommended Bronze → Silver → Gold workflow
+
+For a new project that owns all three layers, start with **one bundle, separate
+Bronze and Silver pipelines, and a separate native SQL Gold pipeline**. The
+`pipelines` job runs them in order, and you can see which layer failed without
+digging through a shared pipeline run. Use a separate Unity Catalog schema for
+each layer and distinct output destinations for `dev` and `prod`.
+
+1. **Scaffold the bundle.** Run `databricks labs sdp-meta bundle-init` and
+   choose `layer=bronze_silver`, `pipeline_mode=split`, and
+   `gold_enabled=true`.
+2. **Bronze: ingest and preserve.** Declare sources and ingestion settings in
+   `conf/onboarding.yml` (or `.json`). Keep records close to their source
+   shape, retain metadata needed for replay and troubleshooting, and configure
+   quarantine where malformed records need investigation.
+3. **Silver: publish reusable tables.** Use Silver transformations for typing
+   and standardization, configure deduplication or CDC where needed, and apply
+   shared quality rules. Document what one row represents and which columns
+   identify it. Treat the published tables as the contract Gold depends on.
+4. **Gold: model business outputs in SQL.** Put native SQL in `gold/models/`
+   by default, with one published dataset per file. Use materialized views
+   for reporting aggregates. Optionally use `gold-init` to capture inputs,
+   output grain, and business logic in YAML. Whether you write the SQL or
+   have an agent draft it, review the joins and test for double counting,
+   missing matches, and late corrections where relevant. SQL is what runs;
+   the YAML is an authoring contract. See the [Gold guide](../guides/gold.md).
+5. **Validate in development before promoting.** Run `bundle-validate`,
+   deploy to `dev`, run the `onboarding` job, then run the `pipelines` job
+   using the [commands below](#validate--deploy--run). Check Bronze ingestion
+   counts and quarantine routing, Silver keys and CDC behavior where
+   configured, and Gold grain and business totals against known inputs.
+   Bundle validation does not replace checking the actual outputs.
+
+Use **combined Bronze/Silver** when both layers should share one Lakeflow DAG
+and lifecycle; Gold still runs separately after the combined task. If another
+tool already publishes the tables Gold needs, use **standalone Gold**
+(`bundle-init-gold`) and run it after your existing upstream job. You don't need
+to recreate Bronze or Silver in SDP-META.
+
 ## Scaffold a new bundle
 
 ```bash
@@ -92,8 +131,11 @@ Models use those values for Silver inputs:
 
 ```sql
 CREATE OR REFRESH MATERIALIZED VIEW customer_360 AS
-SELECT customer_id, email
-FROM ${silver_catalog}.${silver_schema}.customers;
+SELECT c.customer_id, c.email, COUNT(t.transaction_id) AS transaction_count
+FROM ${silver_catalog}.${silver_schema}.customers AS c
+LEFT JOIN ${silver_catalog}.${silver_schema}.transactions AS t
+  ON c.customer_id = t.customer_id
+GROUP BY c.customer_id, c.email;
 ```
 
 Gold-to-Gold references should be unqualified, allowing SDP to derive model

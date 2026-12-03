@@ -22,6 +22,11 @@
 
 `SDP-META` is a metadata-driven framework for [Lakeflow Spark Declarative Pipelines](https://www.databricks.com/product/data-engineering/spark-declarative-pipelines). Define your Bronze and Silver pipelines in a JSON or YAML onboarding file — a single generic Declarative Pipeline reads the resulting DataflowSpec at runtime and builds the full processing graph automatically. Generated DABs can optionally chain a separate native SDP SQL Gold pipeline for business models.
 
+You can also use SDP-META for **Gold only**: `bundle-init-gold` scaffolds a
+native SQL pipeline over existing Unity Catalog tables, without SDP-META
+Bronze, Silver, onboarding, or a runtime wheel. See the [Gold guide](docs/docs/guides/gold.md)
+and the [Gold Builder worked example](skills/sdp-meta-gold-builder/references/workflows.md#worked-example-count-transactions-per-customer).
+
 > 📺 **New to SDP-META?** Watch the [SDP-Meta Deep-Dive: Building Data Pipelines at Scale on Databricks](https://youtu.be/Z0CYboIzp9M) — a video walkthrough of the framework with a Demo.
 
 **Who it's for:** platform and data engineering teams standardizing repeatable Bronze/Silver pipelines across many datasets — onboarding new feeds through metadata instead of new pipeline code, with consistent data quality, quarantine, CDC, clustering, and sink patterns available through Bundles, CLI, UI, MCP, and agent workflows. DAB users can extend those published Silver tables with native SDP SQL Gold models.

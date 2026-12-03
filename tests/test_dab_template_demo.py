@@ -340,6 +340,7 @@ class LauncherRegistryTests(unittest.TestCase):
                 "cloudfiles",
                 "cloudfiles_combined",
                 "gold",
+                "gold_at_scale",
                 "multi_pipeline_cloudfiles",
                 "kafka",
                 "eventhub",
@@ -536,7 +537,7 @@ class LauncherRegistryTests(unittest.TestCase):
                             f"{name}: topics file missing -> {topics_args[0]}")
 
     def test_scenario_recipe_names_are_real_recipes(self):
-        valid = {"from_uc.py", "from_volume.py", "from_topics.py", "from_inventory.py"}
+        valid = {None, "from_uc.py", "from_volume.py", "from_topics.py", "from_inventory.py"}
         for name, scenario in self.module.SCENARIOS.items():
             self.assertIn(scenario.recipe_name, valid,
                           f"{name}: unknown recipe {scenario.recipe_name}")
@@ -1177,6 +1178,7 @@ class CustomizedBundleValidationStageTests(unittest.TestCase):
         (root / "conf" / "onboarding.yml").write_text(yaml.safe_dump([
             {
                 "data_flow_id": "1",
+                "source_format": "cloudFiles",
                 "data_flow_group": "primary_group",
                 "bronze_database_dev": "cat.bronze",
                 "bronze_table": "orders_bronze",
@@ -1185,6 +1187,7 @@ class CustomizedBundleValidationStageTests(unittest.TestCase):
             },
             {
                 "data_flow_id": "2",
+                "source_format": "cloudFiles",
                 "data_flow_group": "secondary_group",
                 "bronze_database_dev": "cat.bronze_secondary",
                 "bronze_table": "customers_bronze",
@@ -1304,6 +1307,7 @@ class CustomizedBundleValidationStageTests(unittest.TestCase):
                     scenario,
                     bundle_dir,
                     profile="fevm",
+                    apply_databricks_validate=True,
                 )
                 self.assertEqual(
                     os.environ["DATABRICKS_BUNDLE_TARGET"],
@@ -1343,6 +1347,62 @@ class CustomizedBundleValidationStageTests(unittest.TestCase):
                 tasks["silver"]["depends_on"],
                 [{"task_key": "secondary"}],
             )
+
+    def test_default_and_customized_validation_are_offline_by_default(self):
+        import tempfile
+        from unittest.mock import patch
+
+        scenario = self.module.SCENARIOS["multi_pipeline_cloudfiles"]
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle_dir = Path(tmp)
+            self._write_bundle(bundle_dir)
+            with patch.object(self.module, "bundle_validate") as workspace_validate:
+                self.module.stage_assert_customized_bundle_validation(
+                    scenario, bundle_dir, profile="unused",
+                )
+                self.module.stage_validate(bundle_dir, profile="unused")
+                workspace_validate.assert_not_called()
+
+    def test_main_enables_all_stage_five_workspace_checks_only_on_request_or_deploy(self):
+        from contextlib import ExitStack
+        import tempfile
+        from unittest.mock import patch
+
+        stages = (
+            "stage_bundle_init", "_install_gold_demo_models", "stage_prepare_wheel",
+            "stage_add_flow", "stage_add_independent_pipeline",
+            "stage_assert_duplicate_pipeline_rejected", "stage_recipe",
+            "stage_assert_customized_bundle_validation", "stage_validate",
+            "stage_deploy_and_run",
+        )
+        cases = (
+            ([], False, False),
+            (["--apply-databricks-validate"], True, False),
+            (["--apply-deploy"], True, True),
+        )
+        for flags, validate, deploy in cases:
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                bundle_dir = Path(tmp)
+                argv = [
+                    "launcher", "--uc-catalog-name", "catalog",
+                    "--scenario", "multi_pipeline_cloudfiles", "--out-dir", tmp,
+                    "--profile", "test-profile", *flags,
+                ]
+                stack.enter_context(patch.object(sys, "argv", argv))
+                mocks = {
+                    name: stack.enter_context(patch.object(self.module, name))
+                    for name in stages
+                }
+                mocks["stage_bundle_init"].return_value = bundle_dir
+                self.assertEqual(self.module.main(), 0)
+                mocks["stage_validate"].assert_called_once_with(
+                    bundle_dir, "test-profile", apply_databricks_validate=validate,
+                )
+                mocks["stage_assert_customized_bundle_validation"].assert_called_once_with(
+                    self.module.SCENARIOS["multi_pipeline_cloudfiles"],
+                    bundle_dir, "test-profile", apply_databricks_validate=validate,
+                )
+                self.assertEqual(mocks["stage_deploy_and_run"].called, deploy)
 
     def test_stage_skips_non_multi_pipeline_scenarios(self):
         scenario = self.module.SCENARIOS["cloudfiles"]

@@ -101,6 +101,7 @@ from databricks.labs.sdp_meta.identifiers import (  # noqa: E402
 )
 
 DEMO_NOTEBOOK_SRC: Path = REPO_ROOT / "demo" / "SDP_META_INTERACTIVE_DEMO.py"
+GOLD_ONLY_NOTEBOOK_SRC: Path = REPO_ROOT / "demo" / "SDP_META_GOLD_ONLY_DEMO.py"
 DEMO_CONF_DIR: Path = REPO_ROOT / "demo" / "conf"
 DEMO_GOLD_MODELS_DIR: Path = REPO_ROOT / "demo" / "gold" / "models"
 
@@ -141,6 +142,28 @@ def _upload_demo_notebook(ws: WorkspaceClient, target_path: str) -> None:
         language=Language.PYTHON,
         overwrite=True,
     )
+
+
+def _upload_gold_only_notebook(ws: WorkspaceClient, target_path: str) -> None:
+    """Keep the Gold walkthrough and the shared deployment code in separate notebooks."""
+    target_dir = target_path.rsplit("/", 1)[0]
+    source = DEMO_NOTEBOOK_SRC.read_text(encoding="utf-8")
+    sections = []
+    for label in ("DEMO OWNERSHIP UUID HELPER", "GOLD TABLE OWNERSHIP HELPERS", "STANDALONE GOLD HELPERS"):
+        _, start, rest = source.partition(f"# BEGIN {label}\n")
+        helpers, end, _ = rest.partition(f"# END {label}")
+        if not start or not end or not helpers.strip():
+            raise RuntimeError(f"{label} section is missing from the interactive notebook")
+        sections.append(helpers)
+    ws.workspace.mkdirs(target_dir)
+    for path, content in (
+        (f"{target_dir}/_standalone_gold_helpers",
+         b"# Databricks notebook source\n" + "\n\n".join(sections).encode("utf-8")),
+        (target_path, GOLD_ONLY_NOTEBOOK_SRC.read_bytes()),
+    ):
+        ws.workspace.upload(
+            path=path, content=content, format=ImportFormat.SOURCE, language=Language.PYTHON, overwrite=True,
+        )
 
 
 def _upload_demo_conf(ws: WorkspaceClient, repo_root_ws: str) -> None:
@@ -487,9 +510,14 @@ def main() -> int:
         "--gold-enabled",
         default="true",
         choices=["true", "false"],
-        help="Run the separate native SDP SQL Gold stage (default: true). "
-             "This demonstrates interoperability over published Silver tables; "
-             "Gold is not onboarded into DataflowSpec.",
+        help="Run both native SDP SQL Gold stages (default: true): "
+             "integrated Gold over Silver and a standalone Gold bundle over a seeded UC table.",
+    )
+    parser.add_argument(
+        "--gold-only",
+        action="store_true",
+        help="Run the standalone Gold customer walkthrough instead of the full demo. "
+             "Requires a local wheel build or --install-source whl_file.",
     )
     parser.add_argument(
         "--validate-counts",
@@ -504,14 +532,14 @@ def main() -> int:
         "--cleanup",
         default="false",
         choices=["true", "false"],
-        help="Demo cleanup widget. When 'true', the demo's final cell "
-             "drops every per-run resource it created -- pipelines, "
-             "runner notebooks, and per-run schemas (bronze, silver, "
-             "pipeline target, config volume). The user-supplied UC "
-             "catalog is intentionally preserved (it's shared across "
-             "runs). Default 'false' so interactive runs leave tables "
-             "available for inspection. Set to 'true' for CI / smoke "
-             "runs that need to leave the workspace clean.",
+        help="When 'true', clean up verified per-run resources while preserving the UC catalog. "
+             "The Gold-only notebook also attempts cleanup after failed stages. "
+             "Default 'false' leaves resources available for inspection.",
+    )
+    parser.add_argument(
+        "--cleanup-only",
+        action="store_true",
+        help="Retry Gold-only cleanup without deploying. Supply the original catalog, demo schema, wheel and profile.",
     )
     parser.add_argument(
         "--timeout-minutes",
@@ -534,6 +562,10 @@ def main() -> int:
         validate_uc_identifier(
             args.uc_schema_name, kind="--uc-schema-name"
         )
+    if args.gold_only and not args.build_and_upload_whl and args.install_source != "whl_file":
+        parser.error("--gold-only requires --build-and-upload-whl or --install-source whl_file --whl-file-path ...")
+    if args.cleanup_only and (not args.gold_only or not args.uc_schema_name or args.build_and_upload_whl):
+        parser.error("--cleanup-only requires --gold-only, the original --uc-schema-name and an existing wheel path")
     if args.install_source == "whl_file" and not args.whl_file_path \
             and not args.build_and_upload_whl:
         raise SystemExit(
@@ -575,9 +607,8 @@ def main() -> int:
     # uniqueness even if two launches share the same second + catalog).
     # Example: ``sdp-meta-demo-20260427T201112Z-sdp_meta_uc-a2b35bc8aa93``
     launch_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_name = (
-        f"sdp-meta-demo-{launch_ts}-{args.uc_catalog_name}-{run_id}"
-    )
+    demo_name = "sdp-meta-gold-only" if args.gold_only else "sdp-meta-demo"
+    run_name = f"{demo_name}-{launch_ts}-{args.uc_catalog_name}-{run_id}"
     # The schema the demo writes to is intentionally distinct from the
     # schema the optional wheel volume lives under (see the schema/volume
     # check above). When --build-and-upload-whl is set,
@@ -604,9 +635,8 @@ def main() -> int:
     # finds the conf files we co-upload below at
     # ``.../<run-id>/demo/conf/{fmt}/sample_onboarding.{ext}``.
     repo_root_ws = f"/Users/{me}/sdp_meta_demo_runs/{run_id}"
-    target_notebook_path = (
-        f"{repo_root_ws}/demo/SDP_META_INTERACTIVE_DEMO"
-    )
+    notebook_name = GOLD_ONLY_NOTEBOOK_SRC.stem if args.gold_only else DEMO_NOTEBOOK_SRC.stem
+    target_notebook_path = f"{repo_root_ws}/demo/{notebook_name}"
 
     # Optional STAGE 0: build + upload the wheel before submitting the
     # job. We resolve install_source / whl_file_path AFTER this so the
@@ -637,9 +667,12 @@ def main() -> int:
         install_source = "whl_file"
         print(f"Wheel uploaded to: {whl_file_path}")
 
-    _upload_demo_notebook(ws, target_notebook_path)
-    _upload_demo_conf(ws, repo_root_ws)
-    _upload_demo_gold_models(ws, repo_root_ws)
+    if args.gold_only:
+        _upload_gold_only_notebook(ws, target_notebook_path)
+    else:
+        _upload_demo_notebook(ws, target_notebook_path)
+        _upload_demo_conf(ws, repo_root_ws)
+        _upload_demo_gold_models(ws, repo_root_ws)
 
     # ``base_parameters`` map 1:1 to the widgets defined at the top of
     # SDP_META_INTERACTIVE_DEMO.py. When a notebook task launches with
@@ -661,6 +694,12 @@ def main() -> int:
         "validate_counts": args.validate_counts,
         "cleanup": args.cleanup,
     }
+    if args.gold_only:
+        base_parameters = {
+            key: base_parameters[key]
+            for key in ("uc_catalog_name", "uc_schema_name", "whl_file_path", "cleanup")
+        }
+        base_parameters["cleanup_only"] = "true" if args.cleanup_only else "false"
     print("Demo run parameters:")
     for k, v in base_parameters.items():
         print(f"  {k}: {v!r}")
