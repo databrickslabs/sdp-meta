@@ -13,6 +13,8 @@ from pyspark.sql.window import Window
 logger = logging.getLogger("sdp-meta")
 logger.setLevel(logging.INFO)
 
+# Persisted marker reserved for future legacy DQE policy; runtime does not
+# branch on it. Keep writing it so existing spec-table schemas stay stable.
 DQE_CONTRACT_VERSION = "v2"
 
 
@@ -88,8 +90,7 @@ class BronzeDataflowSpec:
     # Validated, immutable quality-engine snapshot. ``None`` selects the
     # existing legacy/standard runtime paths.
     qualityConfig: str = None
-    # ``None`` identifies rows onboarded before strict legacy-DQE validation.
-    # New/re-onboarded rows are stamped with :data:`DQE_CONTRACT_VERSION`.
+    # Optional marker reserved for future legacy DQE policy; not read at runtime.
     dqeContract: str = None
 
 
@@ -140,6 +141,7 @@ class SilverDataflowSpec:
     # Validated, immutable quality-engine snapshot. ``None`` selects the
     # existing legacy/standard runtime paths.
     qualityConfig: str = None
+    # Same reserved marker as BronzeDataflowSpec.dqeContract.
     dqeContract: str = None
 
 

@@ -92,7 +92,8 @@ Onboarding analyzes rules against the declared source schema when it matches
 the columns the flow reads. Kafka and Event Hubs Bronze flows expose the
 payload under a nested `parsed_records` struct rather than as top-level
 columns, so their rule analysis is deferred to pipeline startup, where rules
-are checked against the actual input view.
+are checked against the actual input view. Invalid column references surface
+on the first pipeline run, not during onboarding.
 
 The DAB template exposes a `quality_engine` prompt. Select `lakeflow` to
 scaffold the engine fields, an explicit quarantine target, and a starter rules
@@ -209,8 +210,9 @@ rows. To enable quarantine, set the table name and re-onboard.
 
 This compatibility behavior applies to legacy expectations only. Explicit
 quality-engine configurations still require a valid quarantine target.
-The nullable `dqeContract` spec-table column is managed by onboarding and
-does not change the missing-table behavior for legacy expectations.
+Onboarding writes `v2` to the nullable `dqeContract` spec-table column to
+reserve a marker for future legacy DQE policy. Runtime does not read it, so
+it does not change the missing-table behavior for legacy expectations.
 
 ## Monitoring
 
