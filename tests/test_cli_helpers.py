@@ -125,42 +125,21 @@ class TestCreatePipelineSchemaFallback(unittest.TestCase):
 
 class TestReadPersistedDependency(unittest.TestCase):
     def test_returns_none_when_file_is_missing(self):
-        with patch(
-            "databricks.labs.sdp_meta.cli.os.path.isfile",
-            return_value=False,
-        ):
+        with patch("builtins.open", side_effect=FileNotFoundError):
             self.assertIsNone(_read_dependency_from_onboarding_json())
 
     def test_returns_none_for_invalid_json(self):
-        with (
-            patch(
-                "databricks.labs.sdp_meta.cli.os.path.isfile",
-                return_value=True,
-            ),
-            patch("builtins.open", unittest.mock.mock_open(read_data="{")),
-        ):
+        with patch("builtins.open", unittest.mock.mock_open(read_data="{")):
             self.assertIsNone(_read_dependency_from_onboarding_json())
 
     def test_returns_none_for_non_mapping_or_blank_dependency(self):
         for payload in ('["not", "a", "mapping"]', '{"sdp_meta_dependency": " "}'):
-            with (
-                patch(
-                    "databricks.labs.sdp_meta.cli.os.path.isfile",
-                    return_value=True,
-                ),
-                patch("builtins.open", unittest.mock.mock_open(read_data=payload)),
-            ):
+            with patch("builtins.open", unittest.mock.mock_open(read_data=payload)):
                 self.assertIsNone(_read_dependency_from_onboarding_json())
 
     def test_returns_non_empty_dependency(self):
         payload = '{"sdp_meta_dependency": "/Volumes/c/s/v/package.whl"}'
-        with (
-            patch(
-                "databricks.labs.sdp_meta.cli.os.path.isfile",
-                return_value=True,
-            ),
-            patch("builtins.open", unittest.mock.mock_open(read_data=payload)),
-        ):
+        with patch("builtins.open", unittest.mock.mock_open(read_data=payload)):
             self.assertEqual(
                 _read_dependency_from_onboarding_json(),
                 "/Volumes/c/s/v/package.whl",

@@ -128,6 +128,18 @@ class QualitySpecEditorValidationTests(unittest.TestCase):
             any("must be one of" in error for error in body["errors"])
         )
 
+    def test_dqx_is_available_by_default(self):
+        with patch.dict(os.environ):
+            os.environ.pop("SDP_META_QUALITY_ENGINE_DEPENDENCY", None)
+            body = self._parse({
+                "data_flow_id": "100",
+                "bronze_quality_engine": "dqx",
+                "bronze_quality_rules_path_dev": "/rules.yml",
+                "bronze_database_quarantine_dev": "bronze",
+                "bronze_quarantine_table": "invalid_rows",
+            })
+        self.assertEqual(body["errors"], [])
+
     def test_custom_plugin_dependency_does_not_enable_dqx(self):
         row = {
             "data_flow_id": "100",

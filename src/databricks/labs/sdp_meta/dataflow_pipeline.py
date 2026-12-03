@@ -11,7 +11,6 @@ from pyspark.sql.types import StructType, StructField
 from databricks.labs.sdp_meta.dataflow_spec import (
     BronzeDataflowSpec,
     DataflowSpecUtils,
-    DQE_CONTRACT_VERSION,
     SilverDataflowSpec,
 )
 from databricks.labs.sdp_meta.pipeline_writers import AppendFlowWriter, DLTSinkWriter
@@ -172,13 +171,6 @@ class DataflowPipeline:
     def table_has_expectations(self):
         """Table has expectations check."""
         return self.dataflowSpec.dataQualityExpectations is not None
-
-    def _legacy_dqe_strict(self):
-        """Whether this row was onboarded under the strict legacy-DQE contract."""
-        return (
-            getattr(self.dataflowSpec, "dqeContract", None)
-            == DQE_CONTRACT_VERSION
-        )
 
     def _get_row_filter(self):
         """Return rowFilter when UC is enabled — row filters are a UC-only feature.
@@ -896,18 +888,17 @@ class DataflowPipeline:
             quarantine_db = quarantine_target_details.get('database', '')
             quarantine_table_name = quarantine_target_details.get('table', '')
 
-            # Check if quarantine_table_name is not empty (handles both None and empty string)
+            # Legacy onboarding allows missing targets on both old and newly
+            # written rows. The primary output has already been registered.
             if not quarantine_table_name or quarantine_table_name.strip() == '':
                 layer_name = "bronze" if is_bronze else "silver"
                 msg = (
                     f"Flow {flow_id} ({layer_name}) has expect_or_quarantine rules but "
                     f"{layer_name}_quarantine_table is missing or empty"
                 )
-                if self._legacy_dqe_strict():
-                    raise ValueError(msg)
                 logger.error(
                     msg
-                    + "; quarantine skipped for this pre-upgrade spec row. "
+                    + "; skipping legacy quarantine output. "
                     "Re-onboard with the field set to enable quarantine."
                 )
                 return

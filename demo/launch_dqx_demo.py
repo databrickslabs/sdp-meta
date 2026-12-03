@@ -36,7 +36,7 @@ from integration_tests.run_integration_tests import (  # noqa: E402
     process_arguments,
 )
 
-DQX_VERSION = "0.16.0"
+DQX_VERSION = "0.17.2"
 DQX_DEPENDENCY = f"databricks-labs-dqx=={DQX_VERSION}"
 
 

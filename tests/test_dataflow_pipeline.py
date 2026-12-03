@@ -973,38 +973,35 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
         )
 
     @patch('databricks.labs.sdp_meta.dataflow_pipeline.dp')
-    def test_strict_contract_empty_quarantine_target_raises(self, mock_dp):
-        """Strict-contract rows fail if their quarantine target is empty."""
+    def test_legacy_missing_quarantine_table_preserves_main_output(self, mock_dp):
+        """A missing legacy quarantine table never prevents the main output."""
         mock_dp.table.side_effect = lambda func, **kwargs: func
-        mock_dp.expect_all_or_drop.side_effect = lambda rules: lambda func: func
         for spec_class, spec_map, layer in (
             (BronzeDataflowSpec, self.bronze_dataflow_spec_map, "bronze"),
             (SilverDataflowSpec, self.silver_dataflow_spec_map, "silver"),
         ):
-            with self.subTest(layer=layer):
-                spec_values = copy.deepcopy(spec_map)
-                spec_values["dataQualityExpectations"] = json.dumps(
-                    {"expect_or_quarantine": {"invalid_id": "id IS NULL"}}
-                )
-                spec_values["cdcApplyChanges"] = None
-                spec_values["dqeContract"] = DQE_CONTRACT_VERSION
-                spec_values["quarantineTargetDetails"] = {
-                    "database": f"{layer}_quarantine",
-                    "table": "",
-                }
-                spec = spec_class(**spec_values)
-                pipeline = DataflowPipeline(
-                    self.spark,
-                    spec,
-                    f"{spec.targetDetails['table']}_inputview",
-                )
+            for contract in (None, DQE_CONTRACT_VERSION):
+                for target in ({}, {"table": None}, {"table": ""}, {"table": " "}):
+                    with self.subTest(layer=layer, contract=contract, target=target):
+                        mock_dp.reset_mock()
+                        spec_values = copy.deepcopy(spec_map)
+                        spec_values.update(
+                            dataQualityExpectations=json.dumps(
+                                {"expect_or_quarantine": {"invalid_id": "id IS NULL"}}
+                            ),
+                            cdcApplyChanges=None,
+                            dqeContract=contract,
+                            quarantineTargetDetails=target,
+                        )
+                        spec = spec_class(**spec_values)
+                        pipeline = DataflowPipeline(self.spark, spec, "inputview")
 
-                with self.assertRaisesRegex(
-                    ValueError,
-                    rf"Flow .* \({layer}\).*"
-                    rf"{layer}_quarantine_table is missing or empty",
-                ):
-                    pipeline.write_layer_with_dqe()
+                        with self.assertLogs("databricks.labs.sdp_meta", level="ERROR") as logged:
+                            pipeline.write_layer_with_dqe()
+                        self.assertIn(f"{layer}_quarantine_table is missing or empty", logged.output[0])
+                        mock_dp.table.assert_called_once()
+                        self.assertEqual(mock_dp.table.call_args.args[0], pipeline.write_to_delta)
+                        mock_dp.expect_all_or_drop.assert_not_called()
 
     def test_legacy_inverse_quarantine_predicate_routing(self):
         """Legacy quarantine predicates continue to describe invalid rows."""

@@ -113,22 +113,31 @@ sends rows with errors or warnings to quarantine. Warning-only rows therefore
 appear in both outputs. The main table drops DQX-owned `_errors`, `_warnings`,
 and `_dq_info` columns when present. Quarantine always retains `_errors` and
 `_warnings`; `_dq_info` is check-dependent and appears only for checks that
-produce supplemental information, such as anomaly checks.
+produce supplemental information.
+
+SDP-META applies DQX to streaming inputs, so use row-level checks such as
+`is_not_null`. Dataset-level checks such as `is_unique`, `is_aggr_*`,
+`foreign_key`, and `compare_datasets` are rejected at onboarding and when
+applying previously onboarded rules to a stream. Run dataset-level checks
+separately on batch data.
 
 The DAB template installs DQX and scaffolds DQX-native rules when
 `quality_engine=dqx`.
 
-The Databricks App accepts `dqx` only when `SDP_META_QUALITY_ENGINE_DEPENDENCY`
-installs a supported DQX version. That dependency is what the App-launched
-onboarding job and pipeline install. Accepted values are:
+The Databricks App defaults to the running SDP-META release's `dqx` extra,
+which provides a supported DQX version and pandas. The App skips the extra
+for confirmed Lakeflow-only deployments, but uses it as a fallback if it
+cannot inspect all selected DataflowSpecs and has no override or saved
+dependency. To override the default and still use DQX, set
+`SDP_META_QUALITY_ENGINE_DEPENDENCY` to one of these values:
 
 - a `databricks-labs-dqx` requirement bounded inside the supported range,
-  such as `databricks-labs-dqx>=0.14,<0.17` or an exact pin like
-  `databricks-labs-dqx==0.16.0`;
+  such as `databricks-labs-dqx>=0.14,<=0.17.2` or an exact pin like
+  `databricks-labs-dqx==0.17.2`;
 - a `databricks_labs_dqx-<version>-*.whl` path or URL (query strings such as
   signed-URL tokens are allowed) whose version is in the supported range;
 - the `databricks-labs-sdp-meta[dqx]` extra pinned to the App's own SDP-META
-  version, such as the `app.yaml` default
+  version, such as
   `databricks-labs-sdp-meta[dqx]==0.2.0` or
   `databricks-labs-sdp-meta[dqx] @ file:///Volumes/.../databricks_labs_sdp_meta-0.2.0-py3-none-any.whl`.
 
@@ -192,20 +201,16 @@ rather than valid rows. When multiple legacy quarantine predicates are
 configured, a row is selected only when all of them evaluate to true.
 SDP-META does not rewrite or invert them.
 
-New and re-onboarded legacy quarantine-only specifications declare the
-previously missing main target. Persisted pre-upgrade rows preserve their
-existing graph topology until they are re-onboarded.
+Legacy quarantine-only specs still declare the main target. If
+`<layer>_quarantine_table` is missing or blank, onboarding warns and the
+pipeline logs an error naming the missing field, skips the quarantine output,
+and keeps the main output. This applies to both pre-upgrade and re-onboarded
+rows. To enable quarantine, set the table name and re-onboard.
 
-Onboarding rejects a missing or blank `<layer>_quarantine_table` when legacy
-quarantine rules are present. A persisted pre-upgrade row with this defect
-continues to run its main path, logs an error naming the missing field, and
-skips quarantine. Re-onboarding opts the row into strict behavior and requires
-the target.
-
-SDP-META tracks this compatibility boundary in the internal nullable
-`dqeContract` spec-table column. `NULL` means pre-upgrade behavior; newly
-written rows are stamped with the current contract. This field is managed by
-onboarding and is not an onboarding-file setting.
+This compatibility behavior applies to legacy expectations only. Explicit
+quality-engine configurations still require a valid quarantine target.
+The nullable `dqeContract` spec-table column is managed by onboarding and
+does not change the missing-table behavior for legacy expectations.
 
 ## Monitoring
 

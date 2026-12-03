@@ -129,6 +129,8 @@
 
       This scenario runs customer, transaction, store, and product feeds in one pipeline. Each feed has independent DQX rules and main/quarantine targets. Validation checks exact error routing, warning-only overlap, diagnostics, immutable snapshots, and second-update stability.
 
+      The integration runner pins DQX `0.16.0` for regression coverage in both JSON and YAML runs. Use the [standalone DQX demo](../demo/README.md#standalone-dqx-demo) to exercise DQX `0.17.2`.
+
     > **Tip:** any of the seven sources (`cloudfiles`, `eventhub`, `kafka`, `snapshot`, `quality`, `quality_dqx`, `multi_source_cdc`) accepts ```--onboarding_file_format=yaml``` to run the same test against the YAML onboarding spec.
 
 

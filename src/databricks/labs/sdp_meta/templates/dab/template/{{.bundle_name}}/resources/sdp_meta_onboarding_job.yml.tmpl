@@ -58,5 +58,5 @@ resources:
             dependencies:
               - ${var.sdp_meta_dependency}
 {{- if eq .quality_engine "dqx"}}
-              - databricks-labs-dqx>=0.14,<0.17
+              - databricks-labs-dqx>=0.14,<=0.17.2
 {{- end}}

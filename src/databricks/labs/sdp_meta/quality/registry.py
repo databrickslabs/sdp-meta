@@ -285,7 +285,7 @@ def _supported_dqx_specifier():
 
     try:
         return SpecifierSet(_supported_dqx_versions())
-    except (ImportError, RuntimeError, InvalidSpecifier):
+    except (QualityEngineNotAvailable, InvalidSpecifier):
         return None
 
 
@@ -433,12 +433,14 @@ def resolve_quality_engine(name, spark):
     if canonical_name == "dqx":
         from databricks.labs.sdp_meta.quality.dqx_engine import (
             DQXQualityEngine,
+            _load_dqx_engine,
         )
 
         plugin = DQXQualityEngine(spark)
         _validate_supported_engine_version(
-            plugin, getattr(plugin, "engine_version", None), "Installed"
+            plugin, plugin.engine_version, "Installed"
         )
+        _load_dqx_engine()
         return plugin
     matches = [
         ep for ep in _entry_points()

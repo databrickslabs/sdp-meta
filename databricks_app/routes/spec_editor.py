@@ -15,8 +15,6 @@ from __future__ import annotations
 import io
 import json
 import logging
-import os
-
 from databricks.labs.sdp_meta.quality.onboarding_preflight import (
     collect_quality_configuration_errors,
 )
@@ -24,6 +22,8 @@ from databricks.labs.sdp_meta.quality.registry import (
     deployable_quality_engines,
 )
 from flask import Blueprint, jsonify, request
+
+from services.quality_dependencies import configured_quality_dependency
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +162,7 @@ def parse_spec():
                 env=env,
                 uc_enabled=uc_enabled,
                 supported_engines=deployable_quality_engines(
-                    os.getenv("SDP_META_QUALITY_ENGINE_DEPENDENCY")
+                    configured_quality_dependency()
                 ),
             )
         )

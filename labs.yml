@@ -14,7 +14,7 @@ commands:
       - name: whl-file-path
         description: Existing wheel path to use for the onboarding job, such as /Volumes/<catalog>/<schema>/<volume>/<wheel>.whl. Mutually exclusive with --build-and-upload-whl.
       - name: quality-engine-dependency
-        description: Optional pip-installable quality-engine package for the onboarding job, for example databricks-labs-dqx>=0.14,<0.17. Persisted for the subsequent deploy command.
+        description: Optional pip-installable quality-engine package for the onboarding job, for example databricks-labs-dqx>=0.14,<=0.17.2. Persisted for the subsequent deploy command.
       - name: git-branch
         description: Git branch to build a wheel from when --build-and-upload-whl is set. Defaults to the databrickslabs/sdp-meta repository when --git-url is omitted.
       - name: git-url
@@ -45,7 +45,7 @@ commands:
       - name: whl-file-path
         description: "Existing wheel path to bake into the SDP runner notebook's `%pip install` (e.g. /Volumes/<catalog>/<schema>/<volume>/<wheel>.whl). Mutually exclusive with --build-and-upload-whl."
       - name: quality-engine-dependency
-        description: Optional pip-installable quality-engine package for the pipeline and managed migration job, for example databricks-labs-dqx>=0.14,<0.17.
+        description: Optional pip-installable quality-engine package for the pipeline and managed migration job, for example databricks-labs-dqx>=0.14,<=0.17.2.
       - name: git-branch
         description: Git branch to build a wheel from when --build-and-upload-whl is set. Defaults to the databrickslabs/sdp-meta repository when --git-url is omitted.
       - name: git-url

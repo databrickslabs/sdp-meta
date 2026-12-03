@@ -1060,11 +1060,11 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
                     f"{layer}_dataflow_spec_dataframe",
                 )
                 with self.subTest(layer=layer):
-                    with self.assertLogs(
-                        "databricks.labs.sdp_meta", level="WARNING"
-                    ):
+                    with self.assertLogs("databricks.labs.sdp_meta", level="WARNING") as logged:
                         rows = build_specs(onboarding_df, "dev").collect()
                     self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["dqeContract"], DQE_CONTRACT_VERSION)
+                    self.assertIn(f"{layer}_quarantine_table", "\n".join(logged.output))
 
     def test_optional_quarantine_metadata_is_preserved_without_dqe(self):
         with tempfile.TemporaryDirectory() as tmp_dir:

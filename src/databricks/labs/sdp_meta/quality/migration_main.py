@@ -30,7 +30,9 @@ def main(argv=None):
     )
 
     args = parse_args(argv)
-    return run_managed_quality_update(
+    # This is also a console script entry point: returning the SDK response
+    # would make sys.exit(response) report a failed job after a successful update.
+    run_managed_quality_update(
         WorkspaceClient(),
         SparkSession.getActiveSession() or SparkSession.builder.getOrCreate(),
         args.pipeline_id,

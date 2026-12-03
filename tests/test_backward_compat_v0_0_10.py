@@ -452,7 +452,7 @@ class TestV010DataflowPipelineRuntimeCompatibility(SDPFrameworkTestCase):
 
         self.assertIsNone(pipeline._get_row_filter())
         self.assertIsNone(pipeline._get_quarantine_row_filter())
-        self.assertFalse(pipeline._legacy_dqe_strict())
+        self.assertIsNone(spec.dqeContract)
         # Multi-source AUTO CDC parsed-attribute is None on legacy specs.
         self.assertIsNone(pipeline.cdcApplyChangesFlows)
         # Single-source CDC default is also None.

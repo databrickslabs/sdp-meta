@@ -1,5 +1,6 @@
 """Tests for the experimental quality-engine SPI and discovery."""
 
+from importlib.metadata import PackageNotFoundError
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -255,9 +256,12 @@ class QualityRegistryTests(TestCase):
     def test_supported_dqx_dependency_forms_enable_dqx(self):
         for dependency in (
             "databricks-labs-dqx==0.16.0",
+            "databricks-labs-dqx==0.17.0",
+            "databricks-labs-dqx==0.17.2",
             "databricks-labs-dqx==0.14.*",
             "databricks-labs-dqx~=0.16.0",
             "databricks-labs-dqx>=0.14,<0.17",
+            "databricks-labs-dqx>=0.14,<=0.17.2",
             "databricks-labs-dqx>=0.15,<0.16,!=0.15.1",
             "databricks-labs-dqx>0.14,<=0.16.9",
             "Databricks_Labs.DQX>=0.14,<0.17",
@@ -269,7 +273,7 @@ class QualityRegistryTests(TestCase):
             f"databricks_labs_sdp_meta-{__version__}-py3-none-any.whl",
             "databricks_labs_dqx-0.16.0-py3-none-any.whl",
             "/Volumes/main/libs/databricks_labs_dqx-0.16.0-py3-none-any.whl",
-            "https://example.com/databricks_labs_dqx-0.16.0-py3-none-any"
+            "https://example.com/databricks_labs_dqx-0.17.2-py3-none-any"
             ".whl?token=x",
             "https://example.com/dl/databricks_labs_dqx-0.16.0-py3-none-any"
             ".whl#sha256=abc",
@@ -282,21 +286,21 @@ class QualityRegistryTests(TestCase):
             "databricks-labs-dqx",
             "databricks-labs-dqx==99.0",
             "databricks-labs-dqx==0.13.0",
-            "databricks-labs-dqx==0.17.0",
+            "databricks-labs-dqx==0.17.3",
             "databricks-labs-dqx==0.*",
             "databricks-labs-dqx~=0.16",
             "databricks-labs-dqx>=0.14",
             "databricks-labs-dqx<0.17",
             "databricks-labs-dqx>=0.14,<0.18",
             "databricks-labs-dqx>=0.13,<0.17",
-            "databricks-labs-dqx>=0.14,<=0.17",
-            "databricks-labs-dqx>=0.16,<=0.17.0rc1",
-            "databricks-labs-dqx>=0.16,<0.17.0rc1",
+            "databricks-labs-dqx>=0.14,<=0.17.3",
+            "databricks-labs-dqx>=0.16,<=0.17.3rc1",
+            "databricks-labs-dqx>=0.16,<0.17.3rc1",
             "databricks-labs-dqx!=0.15",
             "databricks-labs-dqx @ https://example.com/dqx.whl",
             "databricks-labs-dqx @ git+https://github.com/databrickslabs/dqx",
             "/Volumes/main/libs/databricks_labs_dqx-99.0-py3-none-any.whl",
-            "https://example.com/databricks_labs_dqx-0.17.0-py3-none-any"
+            "https://example.com/databricks_labs_dqx-0.17.3-py3-none-any"
             ".whl?token=x",
             # contradictory or empty ranges
             "databricks-labs-dqx==0.16,!=0.16",
@@ -352,7 +356,7 @@ class QualityRegistryTests(TestCase):
         with patch(
             "databricks.labs.sdp_meta.quality.dqx_engine."
             "_supported_dqx_versions",
-            side_effect=ImportError("no metadata"),
+            side_effect=QualityEngineNotAvailable("no metadata"),
         ):
             self.assertNotIn(
                 "dqx",
@@ -399,6 +403,78 @@ class QualityRegistryTests(TestCase):
             resolve_quality_engine("dqx", object()).__class__.__name__,
             "DQXQualityEngine",
         )
+
+    def test_dqx_resolve_reports_missing_distribution_and_metadata(self):
+        for attribute, missing, message in (
+            ("version", PackageNotFoundError("databricks-labs-dqx"), r"\[dqx\]"),
+            (
+                "requires",
+                PackageNotFoundError("databricks-labs-sdp-meta"),
+                "SDP-META distribution",
+            ),
+        ):
+            with self.subTest(attribute=attribute), patch(
+                f"databricks.labs.sdp_meta.quality.dqx_engine.{attribute}",
+                side_effect=missing,
+            ):
+                with self.assertRaisesRegex(
+                    QualityEngineNotAvailable, message
+                ) as ctx:
+                    resolve_quality_engine("dqx", object())
+                self.assertIs(ctx.exception.__cause__, missing)
+
+        with patch(
+            "databricks.labs.sdp_meta.quality.dqx_engine.requires", return_value=[]
+        ):
+            with self.assertRaisesRegex(QualityEngineNotAvailable, "does not declare"):
+                resolve_quality_engine("dqx", object())
+
+    def test_dqx_resolve_reports_missing_module_but_propagates_import_bugs(self):
+        with patch.dict("sys.modules", {"databricks.labs.dqx.engine": None}):
+            with self.assertRaisesRegex(QualityEngineNotAvailable, r"\[dqx\]") as ctx:
+                resolve_quality_engine("dqx", object())
+            self.assertIsInstance(ctx.exception.__cause__, ModuleNotFoundError)
+
+        real_import = __import__
+        for bug in (
+            ImportError("bad DQX import"),
+            ModuleNotFoundError("unrelated missing module", name="other"),
+            RuntimeError("DQX startup bug"),
+        ):
+            def failing_import(name, *args, **kwargs):
+                if name == "databricks.labs.dqx.engine":
+                    raise bug
+                return real_import(name, *args, **kwargs)
+
+            with self.subTest(bug=bug), patch("builtins.__import__", failing_import):
+                with self.assertRaises(type(bug)) as ctx:
+                    resolve_quality_engine("dqx", object())
+                self.assertIs(ctx.exception, bug)
+
+    def test_dqx_snapshot_checks_installed_version_and_reports_missing_metadata(self):
+        plugin = resolve_quality_engine("dqx", object())
+        config = {
+            "spi_version": plugin.api_version,
+            "plugin_version": plugin.plugin_version,
+            "engine_version": plugin.engine_version,
+            "diagnostic_schema_fingerprint": plugin.diagnostic_schema_fingerprint,
+        }
+        with patch.object(type(plugin), "engine_version", "99.0"):
+            with self.assertRaisesRegex(
+                QualityEngineNotAvailable, r"Installed quality engine version 99\.0"
+            ):
+                validate_plugin_snapshot(plugin, config)
+            with self.assertRaisesRegex(
+                QualityEngineNotAvailable, r"Installed quality engine version 99\.0"
+            ):
+                resolve_quality_engine("dqx", object())
+        for attribute in ("version", "requires"):
+            with self.subTest(attribute=attribute), patch(
+                f"databricks.labs.sdp_meta.quality.dqx_engine.{attribute}",
+                side_effect=PackageNotFoundError("databricks-labs-sdp-meta"),
+            ):
+                with self.assertRaises(QualityEngineNotAvailable):
+                    validate_plugin_snapshot(plugin, config)
 
     def test_external_engine_lookup_is_case_insensitive(self):
         entry_point = SimpleNamespace(

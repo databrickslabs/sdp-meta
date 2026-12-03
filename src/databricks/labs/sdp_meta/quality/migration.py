@@ -8,12 +8,16 @@ import logging
 import time
 from dataclasses import dataclass
 
+from databricks.sdk.service.pipelines import UpdateInfoState
 from pyspark.sql import functions as f
 from databricks.labs.sdp_meta.quality.targets import target_identity
 
 
 TERMINAL_SUCCESS_STATES = {"COMPLETED"}
 TERMINAL_FAILURE_STATES = {"FAILED", "CANCELED"}
+ACTIVE_UPDATE_STATES = {state.value for state in UpdateInfoState} - (
+    TERMINAL_SUCCESS_STATES | TERMINAL_FAILURE_STATES
+)
 logger = logging.getLogger("databricks.labs.sdp_meta")
 
 
@@ -309,6 +313,11 @@ def run_managed_quality_update(
                 raise RuntimeError(
                     f"Pipeline {pipeline_id} update {update_id} ended in "
                     f"{state}"
+                )
+            if state not in ACTIVE_UPDATE_STATES:
+                raise RuntimeError(
+                    f"Pipeline {pipeline_id} update {update_id} has unknown "
+                    f"state {state!r}"
                 )
             if time.monotonic() >= deadline:
                 raise TimeoutError(

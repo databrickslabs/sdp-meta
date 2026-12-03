@@ -1,10 +1,17 @@
 import unittest
+import multiprocessing
 import os
+from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, mock_open
 import json
+from databricks.sdk.service import jobs
 from databricks.sdk.service.catalog import VolumeType
 from databricks.labs.sdp_meta.__about__ import __version__
+from databricks.labs.sdp_meta import cli as cli_module
 from databricks.labs.sdp_meta.cli import (
     SDP_META_RUNNER_NOTEBOOK,
     DeployCommand,
@@ -20,7 +27,57 @@ from databricks.labs.sdp_meta.cli import (
 )
 
 
-class CliTests(unittest.TestCase):
+def _persist_onboarding_from_process(path, onboarding_cmd, onboarding, start, probe):
+    """Prove the old writer holds the same native lock the new writer needs."""
+    original_lock = cli_module._onboarding_details_lock
+
+    @contextmanager
+    def probe_then_lock():
+        with Path(path).with_suffix(".json.lock").open("a+b") as lock_file:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as err:
+                from errno import EACCES, EAGAIN
+
+                if err.errno not in (EACCES, EAGAIN):
+                    raise
+                probe.send(True)
+            else:
+                probe.send(False)
+        with original_lock():
+            yield
+
+    try:
+        if not start.wait(15):
+            raise RuntimeError("completion did not reach its write")
+        with (
+            patch.object(cli_module, "_ONBOARDING_DETAILS_PATH", Path(path)),
+            patch.object(cli_module, "_onboarding_details_lock", probe_then_lock),
+        ):
+            _persist_quality_migration_layers(["bronze"], onboarding_cmd, onboarding=onboarding)
+    finally:
+        probe.close()
+
+
+class OnboardingDetailsTestCase(unittest.TestCase):
+    def setUp(self):
+        state_dir = TemporaryDirectory()
+        self.addCleanup(state_dir.cleanup)
+        self.onboarding_details_path = Path(state_dir.name) / "onboarding_job_details.json"
+        path_patch = patch.object(cli_module, "_ONBOARDING_DETAILS_PATH", self.onboarding_details_path)
+        path_patch.start()
+        self.addCleanup(path_patch.stop)
+
+
+class CliTests(OnboardingDetailsTestCase):
     onboarding_file_path = "tests/resources/onboarding.json"
     onboard_cmd_with_uc = OnboardCommand(
         onboarding_file_path=onboarding_file_path,
@@ -136,7 +193,7 @@ class CliTests(unittest.TestCase):
             ),
             patch("builtins.open", file_handle),
             patch(
-                "databricks.labs.sdp_meta.cli.json.dump"
+                "databricks.labs.sdp_meta.cli._write_onboarding_details_atomic"
             ) as dump,
         ):
             _persist_quality_engine_dependency("quality-plugin==1.0")
@@ -191,7 +248,7 @@ class CliTests(unittest.TestCase):
             ),
             patch("builtins.open", file_handle),
             patch(
-                "databricks.labs.sdp_meta.cli.json.dump"
+                "databricks.labs.sdp_meta.cli._write_onboarding_details_atomic"
             ) as dump,
         ):
             _persist_quality_migration_layers(
@@ -224,7 +281,7 @@ class CliTests(unittest.TestCase):
             ),
             patch("builtins.open", file_handle),
             patch(
-                "databricks.labs.sdp_meta.cli.json.dump"
+                "databricks.labs.sdp_meta.cli._write_onboarding_details_atomic"
             ) as dump,
         ):
             _persist_quality_migration_layers(["bronze"])
@@ -280,7 +337,7 @@ class CliTests(unittest.TestCase):
             ),
             patch("builtins.open", file_handle),
             patch(
-                "databricks.labs.sdp_meta.cli.json.dump"
+                "databricks.labs.sdp_meta.cli._write_onboarding_details_atomic"
             ) as dump,
         ):
             _complete_quality_migrations(deploy_cmd, ["bronze"])
@@ -327,7 +384,13 @@ class CliTests(unittest.TestCase):
     def test_managed_quality_update_uses_one_time_submit_run(self):
         mock_ws = MagicMock()
         waiter = mock_ws.jobs.submit.return_value
-        waiter.result.return_value = MagicMock(run_id="run_id")
+        waiter.result.return_value = jobs.Run(
+            run_id=123,
+            state=jobs.RunState(
+                life_cycle_state=jobs.RunLifeCycleState.TERMINATED,
+                result_state=jobs.RunResultState.SUCCESS,
+            ),
+        )
         sdp_meta = SDPMeta(mock_ws)
         cmd = replace(
             self.deploy_cmd,
@@ -351,7 +414,7 @@ class CliTests(unittest.TestCase):
             waiter.result.call_args.kwargs["timeout"].total_seconds(),
             8100,
         )
-        self.assertEqual(result.run_id, "run_id")
+        self.assertEqual(result.run_id, 123)
 
     def test_managed_quality_update_rejects_nonpositive_timeout(self):
         with self.assertRaisesRegex(
@@ -367,7 +430,13 @@ class CliTests(unittest.TestCase):
         mock_ws.clusters.select_node_type.return_value = "i3.xlarge"
         mock_ws.clusters.select_spark_version.return_value = "15.4.x-scala2.12"
         waiter = mock_ws.jobs.submit.return_value
-        waiter.result.return_value = MagicMock(run_id="run_id")
+        waiter.result.return_value = jobs.Run(
+            run_id=123,
+            state=jobs.RunState(
+                life_cycle_state=jobs.RunLifeCycleState.TERMINATED,
+                result_state=jobs.RunResultState.SUCCESS,
+            ),
+        )
         sdp_meta = SDPMeta(mock_ws)
         cmd = DeployCommand(
             layer="bronze",
@@ -710,13 +779,16 @@ class CliTests(unittest.TestCase):
             dbfs_path="/dbfs",
         )
 
-        sdp_meta.deploy(deploy_cmd)
+        with patch("builtins.print") as output:
+            sdp_meta.deploy(deploy_cmd)
 
         sdp_meta._create_sdp_meta_pipeline.assert_called_once_with(deploy_cmd)
         sdp_meta._run_managed_quality_update_job.assert_not_called()
         mock_pipelines_start_update.assert_called_once_with(
             pipeline_id="pipeline_id"
         )
+        self.assertIn("update_id=update_id", output.call_args.args[0])
+        self.assertNotIn("run_id=", output.call_args.args[0])
 
     @patch("databricks.labs.sdp_meta.cli._complete_quality_migrations")
     @patch("databricks.labs.sdp_meta.cli.WorkspaceClient")
@@ -743,15 +815,16 @@ class CliTests(unittest.TestCase):
             quality_migration_layers=["bronze"],
         )
 
-        sdp_meta.deploy(deploy_cmd)
+        with patch("builtins.print") as output:
+            sdp_meta.deploy(deploy_cmd)
 
         sdp_meta._run_managed_quality_update_job.assert_called_once_with(
             deploy_cmd, "pipeline_id"
         )
-        mock_complete_migrations.assert_called_once_with(
-            deploy_cmd, ["bronze"]
-        )
+        mock_complete_migrations.assert_not_called()
         mock_workspace_client.pipelines.start_update.assert_not_called()
+        self.assertIn("managed quality job run_id=run_id", output.call_args.args[0])
+        self.assertNotIn("update_id=", output.call_args.args[0])
 
     @patch("databricks.labs.sdp_meta.cli._complete_quality_migrations")
     @patch("databricks.labs.sdp_meta.cli.WorkspaceClient")
@@ -780,10 +853,234 @@ class CliTests(unittest.TestCase):
         sdp_meta._run_managed_quality_update_job.assert_called_once_with(
             deploy_cmd, "pipeline_id"
         )
-        mock_complete_migrations.assert_called_once_with(
-            deploy_cmd, ["bronze"]
-        )
+        mock_complete_migrations.assert_not_called()
         mock_workspace_client.pipelines.start_update.assert_not_called()
+
+    def _tracked_migration(self):
+        path = self.onboarding_details_path
+        ws = MagicMock()
+        ws.config.host = "https://workspace.example"
+        sdp_meta = SDPMeta(ws)
+        sdp_meta._create_sdp_meta_pipeline = MagicMock(return_value="pipeline-1")
+        cmd = replace(self.deploy_cmd, layer="bronze", quality_migration_layers=None)
+        onboarding_cmd = replace(
+            self.onboard_cmd_with_uc,
+            uc_catalog_name=cmd.uc_catalog_name,
+            sdp_meta_schema=cmd.sdp_meta_bronze_schema,
+            bronze_dataflowspec_table=cmd.dataflowspec_bronze_table,
+            quality_migration_layers=["bronze"],
+            quality_migration_groups={"bronze": ["A1", "A2"]},
+        )
+        return ws, sdp_meta, cmd, onboarding_cmd, path
+
+    @staticmethod
+    def _job_run(result=jobs.RunResultState.SUCCESS, *, run_id=456,
+                 lifecycle=jobs.RunLifeCycleState.TERMINATED):
+        return jobs.Run(
+            run_id=run_id,
+            state=jobs.RunState(life_cycle_state=lifecycle, result_state=result),
+        )
+
+    def test_deploy_waits_until_scoped_async_onboarding_is_successful(self):
+        ws, sdp_meta, cmd, onboarding_cmd, path = self._tracked_migration()
+        onboarding_cmd.quality_engine_dependency = "databricks-labs-dqx>=0.14,<0.17"
+        sdp_meta.create_uc_schema = MagicMock()
+        sdp_meta.create_uc_volume = MagicMock(return_value="/Volumes/main/meta/vol")
+        sdp_meta.update_ws_onboarding_paths = MagicMock()
+        sdp_meta.copy_to_uc_volume = MagicMock()
+        sdp_meta.create_onnboarding_job = MagicMock(return_value=SimpleNamespace(job_id=12))
+        ws.jobs.submit.return_value.result.return_value = self._job_run()
+
+        def dispatch(**_):
+            before = path.read_text()
+            self.assertIsNone(json.loads(before)["quality_migration_scope"]["bronze"]["onboarding"]["run_id"])
+            with self.assertRaisesRegex(RuntimeError, "no tracked run_id yet"):
+                sdp_meta.deploy(cmd)
+            self.assertEqual(path.read_text(), before)
+            sdp_meta._create_sdp_meta_pipeline.assert_not_called()
+            return SimpleNamespace(run_id=123)
+
+        ws.jobs.run_now.side_effect = dispatch
+        sdp_meta.onboard(onboarding_cmd)
+
+        def finish_onboarding(**kwargs):
+            self.assertEqual(kwargs["run_id"], 123)
+            sdp_meta._create_sdp_meta_pipeline.assert_not_called()
+            ws.jobs.submit.assert_not_called()
+            return self._job_run(run_id=123)
+
+        ws.jobs.wait_get_run_job_terminated_or_skipped.side_effect = finish_onboarding
+        sdp_meta.deploy(cmd)
+
+        self.assertEqual(cmd.quality_engine_dependency, onboarding_cmd.quality_engine_dependency)
+        args = ws.jobs.submit.call_args.kwargs["tasks"][0].python_wheel_task.named_parameters
+        self.assertEqual(json.loads(args["groups"]), {"bronze": "A1"})
+        self.assertEqual(json.loads(args["spec_tables"]), {
+            "bronze": f"{cmd.uc_catalog_name}.{cmd.sdp_meta_bronze_schema}.{cmd.dataflowspec_bronze_table}"
+        })
+        state = json.loads(path.read_text())
+        self.assertEqual(state["quality_migration_layers"], ["bronze"])
+        self.assertEqual(state["quality_migration_scope"]["bronze"]["groups"], ["A2"])
+        self.assertEqual(state["quality_migration_scope"]["bronze"]["onboarding"]["run_id"], 123)
+
+    def test_failed_managed_runs_keep_intent_and_do_not_announce_launch(self):
+        ws, sdp_meta, cmd, onboarding_cmd, path = self._tracked_migration()
+        _persist_quality_migration_layers(
+            ["bronze"], onboarding_cmd, onboarding={
+                "token": "onboard", "run_id": 123, "workspace_host": ws.config.host,
+            },
+        )
+        before = path.read_text()
+        ws.jobs.wait_get_run_job_terminated_or_skipped.return_value = self._job_run(run_id=123)
+        waiter = ws.jobs.submit.return_value.result
+        for result, lifecycle in (
+            (jobs.RunResultState.FAILED, jobs.RunLifeCycleState.TERMINATED),
+            (jobs.RunResultState.TIMEDOUT, jobs.RunLifeCycleState.TERMINATED),
+            (jobs.RunResultState.CANCELED, jobs.RunLifeCycleState.TERMINATED),
+            (None, jobs.RunLifeCycleState.TERMINATED),
+            (None, jobs.RunLifeCycleState.SKIPPED),
+            (jobs.RunResultState.SUCCESS, None),
+        ):
+            with self.subTest(result=result, lifecycle=lifecycle):
+                waiter.return_value = self._job_run(result, lifecycle=lifecycle)
+                with patch("builtins.print") as output, self.assertRaisesRegex(
+                    RuntimeError, "run_id=456 did not succeed"
+                ):
+                    sdp_meta.deploy(cmd)
+                output.assert_not_called()
+                self.assertEqual(path.read_text(), before)
+
+        waiter.side_effect = TimeoutError("waiter timed out")
+        with patch("builtins.print") as output, self.assertRaises(TimeoutError):
+            sdp_meta.deploy(cmd)
+        output.assert_not_called()
+        self.assertEqual(path.read_text(), before)
+        ws.pipelines.start_update.assert_not_called()
+
+        waiter.side_effect = None
+        waiter.return_value = self._job_run()
+        sdp_meta.deploy(cmd)
+        remaining = json.loads(path.read_text())["quality_migration_scope"]["bronze"]
+        self.assertEqual(remaining["groups"], ["A2"])
+
+    def test_unsuccessful_onboarding_blocks_matching_deploy_but_not_other_scope(self):
+        ws, sdp_meta, cmd, onboarding_cmd, path = self._tracked_migration()
+        _persist_quality_migration_layers(
+            ["bronze"], onboarding_cmd, onboarding={
+                "token": "onboard", "run_id": 123, "workspace_host": ws.config.host,
+            },
+        )
+        before = path.read_text()
+        wait = ws.jobs.wait_get_run_job_terminated_or_skipped
+        wait.return_value = self._job_run(jobs.RunResultState.FAILED, run_id=123)
+        with self.assertRaisesRegex(RuntimeError, "Quality migration onboarding run_id=123"):
+            sdp_meta.deploy(cmd)
+        wait.side_effect = TimeoutError("onboarding still running")
+        with self.assertRaises(TimeoutError):
+            sdp_meta.deploy(cmd)
+        self.assertEqual(path.read_text(), before)
+        sdp_meta._create_sdp_meta_pipeline.assert_not_called()
+        ws.jobs.submit.assert_not_called()
+        wait.reset_mock()
+        for unrelated in (
+            replace(cmd, onboard_bronze_group="other"),
+            replace(cmd, dataflowspec_bronze_table="other_specs"),
+        ):
+            sdp_meta.deploy(unrelated)
+        wait.assert_not_called()
+        self.assertEqual(ws.pipelines.start_update.call_count, 2)
+        self.assertEqual(path.read_text(), before)
+
+    def test_successful_deploy_does_not_clear_newer_onboarding(self):
+        ws, sdp_meta, cmd, onboarding_cmd, path = self._tracked_migration()
+        onboarding = {"token": "old", "run_id": 123, "workspace_host": ws.config.host}
+        _persist_quality_migration_layers(["bronze"], onboarding_cmd, onboarding=onboarding)
+        ws.jobs.wait_get_run_job_terminated_or_skipped.return_value = self._job_run(run_id=123)
+
+        def managed_result(**_):
+            _persist_quality_migration_layers(
+                ["bronze"], onboarding_cmd, onboarding={**onboarding, "token": "new", "run_id": 789}
+            )
+            return self._job_run()
+
+        ws.jobs.submit.return_value.result.side_effect = managed_result
+        sdp_meta.deploy(cmd)
+        target = json.loads(path.read_text())["quality_migration_scope"]["bronze"]
+        self.assertEqual(target["groups"], ["A1", "A2"])
+        self.assertEqual(target["onboarding"]["run_id"], 789)
+
+    def test_completion_serializes_with_new_onboarding_in_another_process(self):
+        ws, _, cmd, onboarding_cmd, path = self._tracked_migration()
+        old = {"token": "old", "run_id": 123, "workspace_host": ws.config.host}
+        new = {**old, "token": "new", "run_id": 789}
+        _persist_quality_migration_layers(["bronze"], onboarding_cmd, onboarding=old)
+        before = json.loads(path.read_text())
+        original_write = cli_module._write_onboarding_details_atomic
+        ctx = multiprocessing.get_context("spawn")
+        start = ctx.Event()
+        receiver, sender = ctx.Pipe(duplex=False)
+        process = ctx.Process(
+            target=_persist_onboarding_from_process,
+            args=(path, onboarding_cmd, new, start, sender),
+        )
+        try:
+            process.start()
+            sender.close()
+
+            def replace_after_contender_checks_lock(data):
+                # Completion has compared tokens and pruned A1, but has not
+                # replaced the file. The competing onboarding starts here.
+                self.assertEqual(data["quality_migration_scope"]["bronze"]["groups"], ["A2"])
+                start.set()
+                self.assertTrue(receiver.poll(15), "onboarding did not attempt the lock")
+                self.assertTrue(receiver.recv(), "completion did not hold the native lock")
+                self.assertEqual(json.loads(path.read_text()), before)
+                original_write(data)
+
+            with patch.object(
+                cli_module, "_write_onboarding_details_atomic", replace_after_contender_checks_lock
+            ):
+                _complete_quality_migrations(cmd, ["bronze"], expected_onboarding={"bronze": old})
+            process.join(15)
+            self.assertEqual(process.exitcode, 0)
+        finally:
+            receiver.close()
+            sender.close()
+            if process.pid is not None:
+                if process.is_alive():
+                    process.terminate()
+                    process.join()
+                process.close()
+
+        target = json.loads(path.read_text())["quality_migration_scope"]["bronze"]
+        self.assertEqual(target["groups"], ["A1", "A2"])
+        self.assertEqual(target["onboarding"], new)
+
+    def test_configuration_and_dependency_writes_replace_complete_documents(self):
+        path = self.onboarding_details_path
+        original_dump = json.dump
+        writers = (
+            lambda: cli_module._write_onboarding_config({"uc_enabled": True}),
+            lambda: cli_module._persist_dependency_to_onboarding_json("sdp-meta==1.0"),
+            lambda: _persist_quality_engine_dependency("quality-plugin==1.0"),
+        )
+        for writer in writers:
+            with self.subTest(writer=writer):
+                initial = {"quality_migration_layers": ["bronze"]}
+                path.write_text(json.dumps(initial))
+
+                def dump_with_partial_write(data, fh, **kwargs):
+                    fh.write("{")
+                    fh.flush()
+                    self.assertEqual(json.loads(path.read_text()), initial)
+                    fh.seek(0)
+                    original_dump(data, fh, **kwargs)
+
+                with patch.object(cli_module.json, "dump", dump_with_partial_write):
+                    writer()
+                persisted = json.loads(path.read_text())
+                self.assertEqual(persisted["quality_migration_layers"], ["bronze"])
+                self.assertGreater(len(persisted), len(initial))
 
     @patch("databricks.labs.sdp_meta.cli.WorkspaceInstaller")
     @patch("databricks.labs.sdp_meta.cli.WorkspaceClient")
@@ -853,6 +1150,7 @@ class CliTests(unittest.TestCase):
     @patch("databricks.labs.sdp_meta.cli.WorkspaceInstaller")
     @patch("databricks.labs.sdp_meta.cli.WorkspaceClient")
     def test_load_deploy_config_with_uc_enabled(self, mock_workspace_client, mock_workspace_installer):
+        self.onboarding_details_path.write_text("{}")
         mock_workspace_installer._choice.side_effect = ["No", "True", "True", "bronze_silver"]
         mock_workspace_installer._question.side_effect = [
             "uc_catalog", "group", "sdp_meta_schema", "bronze_dataflowspec",
@@ -879,7 +1177,7 @@ class CliTests(unittest.TestCase):
     @patch("databricks.labs.sdp_meta.cli.WorkspaceInstaller")
     @patch("databricks.labs.sdp_meta.cli.WorkspaceClient")
     def test_load_deploy_config_without_uc_enabled(self, mock_workspace_client, mock_workspace_installer):
-        mock_workspace_installer._choice.side_effect = ["No", "False", "bronze"]
+        mock_workspace_installer._choice.side_effect = ["False", "bronze"]
         mock_workspace_installer._question.side_effect = [
             "group", "sdp_meta_schema", "bronze_dataflowspec",
             "dataflowspec_path", 4, "pipeline_name", "dlt_target_schema"
@@ -1782,10 +2080,10 @@ class CliTests(unittest.TestCase):
             "bronze_dataflowspec_table": "bronze_dataflowspec_table",
             "bronze_dataflowspec_path": "bronze_dataflowspec_path"
         }
-        with patch("builtins.open", mock_open(read_data=json.dumps(oc_job_details_json))):
-            sdp_meta = SDPMeta(mock_workspace_client)
-            sdp_meta._wsi = mock_workspace_installer
-            deploy_cmd = sdp_meta._load_deploy_config()
+        self.onboarding_details_path.write_text(json.dumps(oc_job_details_json))
+        sdp_meta = SDPMeta(mock_workspace_client)
+        sdp_meta._wsi = mock_workspace_installer
+        deploy_cmd = sdp_meta._load_deploy_config()
         self.assertTrue(deploy_cmd.uc_enabled)
         self.assertTrue(deploy_cmd.serverless)
         self.assertEqual(deploy_cmd.uc_catalog_name, "uc_catalog")
@@ -1809,10 +2107,10 @@ class CliTests(unittest.TestCase):
             "bronze_dataflowspec_path": "bronze_dataflowspec_path",
             "silver_dataflowspec_path": "silver_dataflowspec_path"
         }
-        with patch("builtins.open", mock_open(read_data=json.dumps(oc_job_details_json))):
-            sdp_meta = SDPMeta(mock_workspace_client)
-            sdp_meta._wsi = mock_workspace_installer
-            deploy_cmd = sdp_meta._load_deploy_config()
+        self.onboarding_details_path.write_text(json.dumps(oc_job_details_json))
+        sdp_meta = SDPMeta(mock_workspace_client)
+        sdp_meta._wsi = mock_workspace_installer
+        deploy_cmd = sdp_meta._load_deploy_config()
         self.assertFalse(deploy_cmd.uc_enabled)
         self.assertFalse(deploy_cmd.serverless)
         self.assertEqual(deploy_cmd.layer, "bronze_silver")
@@ -1826,7 +2124,7 @@ class CliTests(unittest.TestCase):
     @patch("databricks.labs.sdp_meta.cli.WorkspaceInstaller")
     @patch("databricks.labs.sdp_meta.cli.WorkspaceClient")
     def test_load_deploy_config_without_json(self, mock_workspace_client, mock_workspace_installer):
-        mock_workspace_installer._choice.side_effect = ["No", "True", "True", "bronze"]
+        mock_workspace_installer._choice.side_effect = ["True", "True", "bronze"]
         mock_workspace_installer._question.side_effect = [
             "uc_catalog", "group", "sdp_meta_schema", "bronze_dataflowspec",
             "pipeline_name", "dlt_target_schema"
@@ -1848,7 +2146,7 @@ class CliTests(unittest.TestCase):
     @patch("databricks.labs.sdp_meta.cli.WorkspaceInstaller")
     @patch("databricks.labs.sdp_meta.cli.WorkspaceClient")
     def test_load_deploy_config_with_silver_layer(self, mock_workspace_client, mock_workspace_installer):
-        mock_workspace_installer._choice.side_effect = ["No", "True", "True", "silver"]
+        mock_workspace_installer._choice.side_effect = ["True", "True", "silver"]
         mock_workspace_installer._question.side_effect = [
             "uc_catalog", "group", "sdp_meta_schema", "silver_dataflowspec",
             "pipeline_name", "dlt_target_schema"
@@ -1870,7 +2168,7 @@ class CliTests(unittest.TestCase):
     @patch("databricks.labs.sdp_meta.cli.WorkspaceInstaller")
     @patch("databricks.labs.sdp_meta.cli.WorkspaceClient")
     def test_load_deploy_config_with_bronze_silver_layer(self, mock_workspace_client, mock_workspace_installer):
-        mock_workspace_installer._choice.side_effect = ["No", "True", "True", "bronze_silver"]
+        mock_workspace_installer._choice.side_effect = ["True", "True", "bronze_silver"]
         mock_workspace_installer._question.side_effect = [
             "uc_catalog", "bronze_group", "sdp_meta_bronze_schema", "bronze_dataflowspec",
             "silver_group", "sdp_meta_silver_schema", "silver_dataflowspec",
@@ -1899,7 +2197,7 @@ class CliTests(unittest.TestCase):
         mock_workspace_installer._choice.side_effect = ["Yes", "True", "True", "bronze_silver"]
         oc_job_details_json = "tests/resources/onboarding_job_details.json"
         import shutil
-        shutil.copyfile(oc_job_details_json, "onboarding_job_details.json")
+        shutil.copyfile(oc_job_details_json, self.onboarding_details_path)
         mock_workspace_installer._question.side_effect = [
             "uc_catalog", "bronze_group", "silver_group",
             "pipeline_name", "dlt_target_schema"
@@ -2350,7 +2648,8 @@ class CliTests(unittest.TestCase):
             "bronze_dataflowspec_table": "bronze_table",
             "silver_dataflowspec_table": "silver_table",
             "bronze_dataflowspec_path": "/bronze/path",
-            "silver_dataflowspec_path": "/silver/path"
+            "silver_dataflowspec_path": "/silver/path",
+            "quality_engine_dependency": "databricks-labs-dqx>=0.14,<0.17",
         }
         mock_open_file.return_value.read.return_value = json.dumps(onboarding_data)
 
@@ -2380,6 +2679,9 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.dataflowspec_bronze_table, "bronze_table")
         self.assertEqual(result.sdp_meta_silver_schema, "test_schema")
         self.assertEqual(result.dataflowspec_silver_table, "silver_table")
+        self.assertEqual(result.quality_engine_dependency, onboarding_data["quality_engine_dependency"])
+        input_params["quality_engine_dependency"] = None
+        self.assertIsNone(sdp_meta._load_deploy_config_ui(input_params).quality_engine_dependency)
 
     @patch("os.path.isfile")
     def test_load_deploy_config_ui_without_onboarding_json(self, mock_isfile):
@@ -3009,7 +3311,7 @@ class CliCommandWiringTests(unittest.TestCase):
         )
 
 
-class OnboardBuildWheelFlagTests(unittest.TestCase):
+class OnboardBuildWheelFlagTests(OnboardingDetailsTestCase):
     """`onboard --build-and-upload-whl` uses the local wheel for the onboarding job."""
 
     def _onboard_cmd(self, **overrides):
@@ -3374,11 +3676,6 @@ class DeployBuildWheelFlagTests(unittest.TestCase):
                 "databricks.labs.sdp_meta.cli."
                 "_read_dependency_from_onboarding_json",
                 return_value=None,
-            ),
-            patch(
-                "databricks.labs.sdp_meta.cli."
-                "_read_quality_migration_layers_from_onboarding_json",
-                return_value=[],
             ),
         ):
             cli_deploy(

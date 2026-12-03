@@ -1973,7 +1973,8 @@ class OnboardDataflowspec:
                 f"Flow {flow_id} ({layer}) has expect_or_quarantine rules but "
                 "legacy quarantine target fields are missing or empty: "
                 f"{', '.join(missing_fields)}. This remains allowed for "
-                "backward compatibility; configure both fields before "
+                "backward compatibility. The pipeline skips the quarantine "
+                "output if the table name is missing; configure both fields before "
                 "switching to a v2 quality engine."
             )
 

@@ -2446,6 +2446,25 @@ class EndToEndRenderTests(unittest.TestCase):
                     "expect_or_quarantine", yaml.safe_load(rules.read_text())
                 )
 
+    def test_dqx_bundle_uses_supported_range_in_all_remote_environments(self):
+        dependency = "databricks-labs-dqx>=0.14,<=0.17.2"
+        with _tempdir() as tmp:
+            rendered = self._render(
+                self._common_answers(
+                    layer="bronze", quality_engine="dqx", managed_quality_migrations=True,
+                ),
+                tmp,
+            )
+            for name, job_key in (
+                ("sdp_meta_onboarding_job.yml", "onboarding"),
+                ("sdp_meta_pipelines.yml", "pipelines"),
+            ):
+                doc = yaml.safe_load((rendered / "resources" / name).read_text())
+                environments = doc["resources"]["jobs"][job_key]["environments"]
+                self.assertIn(dependency, environments[0]["spec"]["dependencies"])
+            notebook = (rendered / "notebooks" / "init_sdp_meta_pipeline.py").read_text()
+            self.assertIn(f'%pip install "{dependency}"', notebook)
+
     def test_managed_quality_migration_runner_is_explicit(self):
         with _tempdir() as tmp:
             rendered = self._render(
