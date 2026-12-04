@@ -28,6 +28,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 import yaml
 
 from databricks.labs.sdp_meta.bundle import (
@@ -2395,6 +2396,7 @@ class BundleValidateUnitTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("databricks"), "databricks CLI not on PATH")
+@pytest.mark.usefixtures("offline_bundle_cli_auth")
 class EndToEndRenderTests(unittest.TestCase):
     """Render the real template via `databricks bundle init` and inspect the
     output. Skipped if the databricks CLI is not installed (keeps CI/dev fast
@@ -2403,24 +2405,12 @@ class EndToEndRenderTests(unittest.TestCase):
     def _render(self, answers: dict, out: Path) -> Path:
         cfg = out / "answers.json"
         cfg.write_text(json.dumps(answers))
-        # ``bundle init`` refuses to start without default auth ("cannot
-        # configure default credentials") even though this template renders
-        # purely locally and calls no workspace API. Supply throwaway
-        # credentials so the render never depends on the developer's
-        # ``~/.databrickscfg`` -- otherwise it passes on a configured laptop
-        # and fails anywhere clean, CI included.
-        env = {
-            **os.environ,
-            "DATABRICKS_HOST": "https://sdp-meta-render-test.invalid",
-            "DATABRICKS_TOKEN": "not-a-real-token",
-        }
         proc = subprocess.run(
             [
                 "databricks", "bundle", "init", str(TEMPLATE_DIR),
                 "--output-dir", str(out),
                 "--config-file", str(cfg),
             ],
-            env=env,
             capture_output=True,
             text=True,
         )

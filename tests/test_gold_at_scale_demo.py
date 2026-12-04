@@ -40,6 +40,7 @@ def _args(out_dir):
 
 
 @pytest.mark.skipif(not shutil.which("databricks"), reason="requires Databricks CLI to render the real template")
+@pytest.mark.usefixtures("offline_bundle_cli_auth")
 def test_offline_cli_renders_real_job(tmp_path):
     result = subprocess.run(
         [sys.executable, str(DEMO / "launch_dab_template_demo.py"), *_args(tmp_path)],
@@ -82,6 +83,7 @@ def test_offline_cli_renders_real_job(tmp_path):
 
 
 @pytest.mark.skipif(not shutil.which("databricks"), reason="requires Databricks CLI to render the real template")
+@pytest.mark.usefixtures("offline_bundle_cli_auth")
 def test_offline_cli_isolates_bundles_under_same_requested_schema(tmp_path):
     observed_schemas = set()
     observed_data_paths = set()

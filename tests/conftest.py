@@ -55,6 +55,8 @@ from __future__ import annotations
 import os
 import sys
 
+import pytest
+
 # 1. App-side opt-out flag — read by cli._maybe_open_url.
 os.environ.setdefault("SDP_META_NO_BROWSER", "1")
 
@@ -88,3 +90,13 @@ os.environ.setdefault(
     "PYSPARK_SUBMIT_ARGS",
     "--driver-memory 4g --conf spark.driver.maxResultSize=1g pyspark-shell",
 )
+
+
+@pytest.fixture
+def offline_bundle_cli_auth(monkeypatch):
+    """Let the CLI initialize auth for local template renders without a workspace."""
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", os.devnull)
+    monkeypatch.setenv("DATABRICKS_AUTH_TYPE", "pat")
+    monkeypatch.setenv("DATABRICKS_HOST", "https://sdp-meta-render-test.invalid")
+    monkeypatch.setenv("DATABRICKS_TOKEN", "not-a-real-token")
