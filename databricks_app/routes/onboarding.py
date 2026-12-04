@@ -173,10 +173,12 @@ def handle_onboard_form():
     # onboarding. Fail-fast at the App boundary with a message that
     # names the actually-present suffix so the user can fix the form.
     _form_env = (request.form.get('environment') or 'demo').strip()
+    layer_choice = request.form.get('sdp_meta_layer', '1')
     try:
         _verify_env_matches_template(_parsed_onboarding, _form_env)
-        _verify_quality_configuration(
-            _parsed_onboarding, _form_env, uc_enabled=uc_enabled
+        quality_dependency = _verify_quality_configuration(
+            _parsed_onboarding, _form_env, uc_enabled=uc_enabled,
+            layer_choice=layer_choice,
         )
     except _OnboardingFileError as exc:
         if _tmp_onboarding and os.path.exists(_tmp_onboarding):
@@ -204,18 +206,17 @@ def handle_onboard_form():
         "sdp_meta_schema": request.form.get('sdp_meta_schema', '').strip(),
         "bronze_schema": request.form.get('bronze_schema', '').strip(),
         "silver_schema": request.form.get('silver_schema', '').strip(),
-        "sdp_meta_layer": request.form.get('sdp_meta_layer', '1'),
+        "sdp_meta_layer": layer_choice,
         "bronze_table": request.form.get('bronze_table', 'bronze_dataflowspec'),
         "silver_table": request.form.get('silver_table', 'silver_dataflowspec'),
         "overwrite": "1" if request.form.get('overwrite') == "1" else "0",
         "version": request.form.get('version') or 'v1',
-        "environment": request.form.get('environment') or 'demo',
+        "environment": _form_env,
         "author": request.form.get('author') or 'sdp-meta-app',
         "update_paths": "1" if request.form.get('update_paths') == "1" else "0",
         "command": "onboard_ui",
         "flags": {"log_level": "info"},
     }
-    quality_dependency = os.getenv("SDP_META_QUALITY_ENGINE_DEPENDENCY")
     if quality_dependency:
         json_data["quality_engine_dependency"] = quality_dependency
     json_string = json.dumps(json_data)
@@ -376,7 +377,8 @@ def handle_onboarding_preview():
         form_env = (request.form.get('environment') or 'demo').strip()
         try:
             _verify_quality_configuration(
-                parsed_pre, form_env, uc_enabled=uc_enabled
+                _parsed, form_env, uc_enabled=uc_enabled,
+                layer_choice=request.form.get('sdp_meta_layer', '1'),
             )
         except _OnboardingFileError as exc:
             return jsonify({'error': str(exc)}), 400

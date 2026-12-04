@@ -506,6 +506,26 @@ class DetectEnvSuffixesTests(unittest.TestCase):
 
 
 class QualityConfigurationPreflightTests(unittest.TestCase):
+    def test_combined_layer_validates_both_producers_but_skips_bronze_fanout_reference(self):
+        rows = [
+            {
+                "data_flow_id": "bronze-producer",
+                "bronze_database_demo": "c.bronze",
+                "source_details": {"source_path_demo": "/demo"},
+                "bronze_quality_engine": "unknown-bronze",
+            },
+            {
+                "data_flow_id": "silver-consumer",
+                "bronze_database_demo": "c.bronze",
+                "bronze_quality_engine": "ignored-bronze-reference",
+                "silver_database_demo": "c.silver",
+                "silver_quality_engine": "unknown-silver",
+            },
+        ]
+        with self.assertRaisesRegex(Exception, "(?s)unknown-bronze.*unknown-silver") as error:
+            app_mod._verify_quality_configuration(rows, "demo", layer_choice="1")
+        self.assertNotIn("ignored-bronze-reference", str(error.exception))
+
     def test_plugin_requires_configured_remote_dependency(self):
         with (
             mock.patch.dict(
@@ -515,7 +535,7 @@ class QualityConfigurationPreflightTests(unittest.TestCase):
             mock.patch(
                 "services.onboarding.quality_preflight."
                 "deployable_quality_engines",
-                return_value=("lakeflow", "dqx"),
+                return_value=("lakeflow",),
             ) as deployable,
         ):
             with self.assertRaisesRegex(Exception, "must be one of"):
@@ -854,6 +874,51 @@ class OnboardingPayloadKeyMappingTests(unittest.TestCase):
         # the CLI silently see both and pick the wrong one.
         self.assertNotIn("dlt_meta_schema", payload)
         self.assertNotIn("dlt_meta_layer", payload)
+
+    def test_only_effective_layers_and_environment_install_dqx(self):
+        from pathlib import Path
+
+        from databricks.labs.sdp_meta.__about__ import __version__
+
+        Path(self.template).write_text(
+            "- data_flow_id: '100'\n"
+            "  source_details: {path: /data}\n"
+            "  bronze_database_demo: cat.bronze\n"
+            "  silver_database_demo: cat.silver\n"
+            "  silver_quality_engine: dqx\n"
+            "  silver_quality_rules_path_demo: /Volumes/c/s/v/rules.yml\n"
+            "  silver_database_quarantine_demo: cat.quarantine\n"
+            "  silver_quarantine_table: invalid_rows\n"
+            "- data_flow_id: '101'\n"
+            "  silver_database_dev: cat.silver\n"
+            "  silver_quality_engine: unconfigured_other_env_plugin\n"
+        )
+        form = {
+            "unity_catalog_enabled": "1",
+            "unity_catalog_name": "my_cat",
+            "sdp_meta_schema": "my_chosen_schema",
+            "bronze_schema": "br",
+            "silver_schema": "sv",
+            "onboarding_file_path": self.template,
+        }
+        with (
+            mock.patch.dict(os.environ),
+            mock.patch("routes.onboarding._runner_module._run_cli_json_payload") as run,
+        ):
+            os.environ.pop("SDP_META_QUALITY_ENGINE_DEPENDENCY", None)
+            for layer, expected in (
+                ("0", None),
+                ("1", f"databricks-labs-sdp-meta[dqx]=={__version__}"),
+                ("2", f"databricks-labs-sdp-meta[dqx]=={__version__}"),
+            ):
+                with self.subTest(layer=layer):
+                    selected = {**form, "sdp_meta_layer": layer}
+                    preview = self.client.post("/onboarding/preview", data=selected)
+                    self.assertEqual(preview.status_code, 200, preview.get_json())
+                    submitted = self.client.post("/onboarding", data=selected)
+                    self.assertEqual(submitted.status_code, 200, submitted.get_json())
+                    payload = json.loads(run.call_args.kwargs["json_string"])
+                    self.assertEqual(payload.get("quality_engine_dependency"), expected)
 
 
 class BundledSpecsEndpointTests(unittest.TestCase):

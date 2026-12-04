@@ -44,7 +44,7 @@ To onboard DQX rules, install DQX in the remote onboarding environment:
 
 ```bash
 databricks labs sdp-meta onboard \
-  --quality-engine-dependency="databricks-labs-dqx==0.16.0"
+  --quality-engine-dependency="databricks-labs-dqx==0.17.2"
 ```
 
 The dependency is persisted in `onboarding_job_details.json` for a subsequent
@@ -75,7 +75,7 @@ dependency explicitly:
 
 ```bash
 databricks labs sdp-meta deploy \
-  --quality-engine-dependency="databricks-labs-dqx==0.16.0"
+  --quality-engine-dependency="databricks-labs-dqx==0.17.2"
 ```
 
 ## `bundle-init`

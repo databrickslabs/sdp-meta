@@ -801,6 +801,67 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
             )
             self.assertFalse(config["engine_options"]["analysis_required"])
 
+    def test_onboard_eventhub_bronze_defers_quality_analysis(self):
+        """Kafka/Event Hubs payload columns are nested at runtime.
+
+        The payload schema declares top-level ``id``/``email``, but the
+        bronze view exposes them under ``parsed_records``. Onboarding must
+        not accept the rules as analyzed against the payload schema.
+        """
+        with open(
+            "tests/resources/onboarding_quality_lakeflow.json",
+            encoding="utf-8",
+        ) as handle:
+            onboarding = json.load(handle)
+        row = onboarding[0]
+        row["source_format"] = "eventhub"
+        row["source_details"] = {
+            "source_schema_path": "tests/resources/schema/customer_schema.ddl",
+            "eventhub.accessKeyName": "iotIngestionAccessKey",
+            "eventhub.name": "iot",
+            "eventhub.accessKeySecretName": "iotIngestionAccessKey",
+            "eventhub.secretsScopeName": "eventhubs_creds",
+            "kafka.sasl.mechanism": "PLAIN",
+            "kafka.security.protocol": "SASL_SSL",
+            "kafka.bootstrap.servers": "standard.servicebus.windows.net:9093",
+        }
+        row["bronze_reader_options"] = {"startingOffsets": "latest"}
+
+        params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
+        params["bronze_dataflowspec_table"] = "bronze_eventhub_quality_spec"
+        del params["silver_dataflowspec_table"]
+        del params["silver_dataflowspec_path"]
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", encoding="utf-8"
+        ) as onboarding_file, tempfile.TemporaryDirectory() as directory:
+            json.dump(onboarding, onboarding_file)
+            onboarding_file.flush()
+            params["onboarding_file_path"] = onboarding_file.name
+            params["bronze_dataflowspec_path"] = (
+                f"{directory}/bronze_eventhub_quality_spec"
+            )
+
+            OnboardDataflowspec(self.spark, params).onboard_bronze_dataflow_spec()
+
+            spec = self.spark.read.format("delta").load(
+                params["bronze_dataflowspec_path"]
+            ).first()
+            config = json.loads(spec["qualityConfig"])
+            self.assertEqual(spec["sourceFormat"], "eventhub")
+            self.assertTrue(config["engine_options"]["analysis_required"])
+
+    def test_bronze_quality_analysis_schema_by_source_format(self):
+        helper = (
+            OnboardDataflowspec
+            ._OnboardDataflowspec__bronze_quality_analysis_schema
+        )
+        schema = object()
+        self.assertIs(helper("cloudFiles", schema), schema)
+        self.assertIs(helper("delta", schema), schema)
+        self.assertIsNone(helper("kafka", schema))
+        self.assertIsNone(helper("Kafka", schema))
+        self.assertIsNone(helper("eventhub", schema))
+
     def test_onboard_standard_bronze_stamps_dqe_contract(self):
         """Rows without any quality configuration still receive the marker."""
         with open(
@@ -999,11 +1060,11 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
                     f"{layer}_dataflow_spec_dataframe",
                 )
                 with self.subTest(layer=layer):
-                    with self.assertLogs(
-                        "databricks.labs.sdp_meta", level="WARNING"
-                    ):
+                    with self.assertLogs("databricks.labs.sdp_meta", level="WARNING") as logged:
                         rows = build_specs(onboarding_df, "dev").collect()
                     self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["dqeContract"], DQE_CONTRACT_VERSION)
+                    self.assertIn(f"{layer}_quarantine_table", "\n".join(logged.output))
 
     def test_optional_quarantine_metadata_is_preserved_without_dqe(self):
         with tempfile.TemporaryDirectory() as tmp_dir:

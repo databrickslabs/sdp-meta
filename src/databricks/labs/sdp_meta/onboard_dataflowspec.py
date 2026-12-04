@@ -1768,7 +1768,7 @@ class OnboardDataflowspec:
                 "bronze",
                 onboarding_row,
                 bronze_target_details,
-                schema,
+                self.__bronze_quality_analysis_schema(source_format, schema),
             )
             if quality_config:
                 quarantine_target_details = quality_quarantine_details
@@ -1973,7 +1973,8 @@ class OnboardDataflowspec:
                 f"Flow {flow_id} ({layer}) has expect_or_quarantine rules but "
                 "legacy quarantine target fields are missing or empty: "
                 f"{', '.join(missing_fields)}. This remains allowed for "
-                "backward compatibility; configure both fields before "
+                "backward compatibility. The pipeline skips the quarantine "
+                "output if the table name is missing; configure both fields before "
                 "switching to a v2 quality engine."
             )
 
@@ -2061,6 +2062,20 @@ class OnboardDataflowspec:
                 f"Silver select transformation schema: {err}"
             ) from err
         return json.dumps(transformed_schema.jsonValue())
+
+    @staticmethod
+    def __bronze_quality_analysis_schema(source_format, schema):
+        """Return the schema bronze quality rules can be analyzed against.
+
+        Kafka and Event Hubs readers do not expose the payload schema as
+        top-level columns: the bronze view carries the raw Kafka columns plus
+        a nested ``parsed_records`` struct. Analyzing rules against the
+        payload schema would accept rules that fail at runtime, so analysis
+        is deferred to the pipeline, which checks the real view schema.
+        """
+        if str(source_format).lower() in ("kafka", "eventhub"):
+            return None
+        return schema
 
     def __get_quality_config(
         self,

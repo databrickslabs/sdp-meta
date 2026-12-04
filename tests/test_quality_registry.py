@@ -1,9 +1,11 @@
 """Tests for the experimental quality-engine SPI and discovery."""
 
+from importlib.metadata import PackageNotFoundError
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
+from databricks.labs.sdp_meta.__about__ import __version__
 from databricks.labs.sdp_meta.quality.registry import (
     QualityEngineNotAvailable,
     _entry_points,
@@ -163,12 +165,217 @@ class QualityRegistryTests(TestCase):
 
     def test_remote_plugins_require_an_explicit_dependency(self):
         self.assertEqual(
-            deployable_quality_engines(), ("lakeflow", "dqx")
+            deployable_quality_engines(), ("lakeflow",)
         )
-        self.assertIn(
-            "synthetic",
-            deployable_quality_engines("synthetic-plugin==1.0"),
+        self.assertEqual(deployable_quality_engines(""), ("lakeflow",))
+        self.assertEqual(
+            deployable_quality_engines("databricks-labs-dqx>=0.14,<0.17"),
+            ("lakeflow", "dqx"),
         )
+        self.assertEqual(
+            deployable_quality_engines(
+                "sdp-meta-synthetic-quality-plugin==0.1.0"
+            ),
+            ("lakeflow", "synthetic"),
+        )
+
+    def test_plugin_requires_dependency_on_its_own_distribution(self):
+        for dependency in (
+            "sdp-meta-synthetic-quality-plugin",
+            "SDP_Meta.Synthetic-Quality-Plugin>=0.1",
+            "sdp-meta-synthetic-quality-plugin==0.1.0",
+            "sdp-meta-synthetic-quality-plugin>=0.1,!=0.1.1",
+            "sdp-meta-synthetic-quality-plugin>=0.1,<1",
+            "sdp-meta-synthetic-quality-plugin==0.1.*",
+            "sdp-meta-synthetic-quality-plugin~=0.1",
+            "sdp_meta_synthetic_quality_plugin-0.1.0-py3-none-any.whl",
+            "/Volumes/main/libs/sdp_meta_synthetic_quality_plugin-0.1.0-"
+            "py3-none-any.whl",
+            "https://example.com/sdp_meta_synthetic_quality_plugin-0.1.0-"
+            "py3-none-any.whl?token=x",
+            "sdp-meta-synthetic-quality-plugin @ https://example.com/"
+            "sdp_meta_synthetic_quality_plugin-0.1.0-py3-none-any.whl",
+            "sdp-meta-synthetic-quality-plugin @ "
+            "git+https://example.com/plugin.git",
+        ):
+            with self.subTest(dependency=dependency):
+                self.assertIn(
+                    "synthetic", deployable_quality_engines(dependency)
+                )
+        for dependency in (
+            "synthetic-plugin==1.0",
+            "other-quality-plugin==1.0",
+            # declared plugin name pointing at another distribution's wheel
+            "sdp-meta-synthetic-quality-plugin @ https://example.com/"
+            "other_plugin-1.0-py3-none-any.whl",
+            "sdp-meta-synthetic-quality-plugin @ file:///Volumes/main/libs/"
+            "databricks_labs_dqx-0.16.0-py3-none-any.whl",
+            # false (or any) environment marker
+            'sdp-meta-synthetic-quality-plugin==0.1.0; python_version < "3"',
+            # impossible version ranges
+            "sdp-meta-synthetic-quality-plugin==0.1,!=0.1",
+            "sdp-meta-synthetic-quality-plugin>=1,<1",
+            "sdp-meta-synthetic-quality-plugin>1,<=1",
+            "sdp-meta-synthetic-quality-plugin>=2,<1",
+            "sdp-meta-synthetic-quality-plugin==0.1.*,!=0.1.*",
+            "sdp-meta-synthetic-quality-plugin<0.2,!=0.*",
+            "databricks-labs-dqx>=0.14,<0.17",
+            "databricks-labs-sdp-meta[dqx]",
+            "/Volumes/main/libs/other_plugin-1.0-py3-none-any.whl",
+        ):
+            with self.subTest(dependency=dependency):
+                self.assertNotIn(
+                    "synthetic", deployable_quality_engines(dependency)
+                )
+
+    def test_plugin_without_distribution_metadata_is_not_deployable(self):
+        entry_point = SimpleNamespace(name="orphan", dist=None)
+        with patch(
+            "databricks.labs.sdp_meta.quality.registry._entry_points",
+            return_value=[entry_point],
+        ):
+            self.assertEqual(
+                deployable_quality_engines("orphan==1.0"), ("lakeflow",)
+            )
+
+    def test_custom_plugin_dependency_does_not_enable_dqx(self):
+        engines = deployable_quality_engines(
+            "sdp-meta-synthetic-quality-plugin==0.1.0"
+        )
+        self.assertNotIn("dqx", engines)
+        self.assertNotIn(
+            "dqx",
+            deployable_quality_engines(
+                "/Volumes/main/libs/synthetic_plugin-1.0-py3-none-any.whl"
+            ),
+        )
+        self.assertNotIn(
+            "dqx", deployable_quality_engines("databricks-labs-sdp-meta==0.2.0")
+        )
+
+    def test_supported_dqx_dependency_forms_enable_dqx(self):
+        for dependency in (
+            "databricks-labs-dqx==0.16.0",
+            "databricks-labs-dqx==0.17.0",
+            "databricks-labs-dqx==0.17.2",
+            "databricks-labs-dqx==0.14.*",
+            "databricks-labs-dqx~=0.16.0",
+            "databricks-labs-dqx>=0.14,<0.17",
+            "databricks-labs-dqx>=0.14,<=0.17.2",
+            "databricks-labs-dqx>=0.15,<0.16,!=0.15.1",
+            "databricks-labs-dqx>0.14,<=0.16.9",
+            "Databricks_Labs.DQX>=0.14,<0.17",
+            "databricks-labs-dqx @ https://example.com/"
+            "databricks_labs_dqx-0.16.0-py3-none-any.whl",
+            f"databricks-labs-sdp-meta[dqx]=={__version__}",
+            f"databricks-labs-sdp-meta[DQX]=={__version__}",
+            f"databricks-labs-sdp-meta[dqx] @ file:///Volumes/main/libs/"
+            f"databricks_labs_sdp_meta-{__version__}-py3-none-any.whl",
+            "databricks_labs_dqx-0.16.0-py3-none-any.whl",
+            "/Volumes/main/libs/databricks_labs_dqx-0.16.0-py3-none-any.whl",
+            "https://example.com/databricks_labs_dqx-0.17.2-py3-none-any"
+            ".whl?token=x",
+            "https://example.com/dl/databricks_labs_dqx-0.16.0-py3-none-any"
+            ".whl#sha256=abc",
+        ):
+            with self.subTest(dependency=dependency):
+                self.assertIn("dqx", deployable_quality_engines(dependency))
+
+    def test_unsupported_or_unbounded_dqx_versions_do_not_enable_dqx(self):
+        for dependency in (
+            "databricks-labs-dqx",
+            "databricks-labs-dqx==99.0",
+            "databricks-labs-dqx==0.13.0",
+            "databricks-labs-dqx==0.17.3",
+            "databricks-labs-dqx==0.*",
+            "databricks-labs-dqx~=0.16",
+            "databricks-labs-dqx>=0.14",
+            "databricks-labs-dqx<0.17",
+            "databricks-labs-dqx>=0.14,<0.18",
+            "databricks-labs-dqx>=0.13,<0.17",
+            "databricks-labs-dqx>=0.14,<=0.17.3",
+            "databricks-labs-dqx>=0.16,<=0.17.3rc1",
+            "databricks-labs-dqx>=0.16,<0.17.3rc1",
+            "databricks-labs-dqx!=0.15",
+            "databricks-labs-dqx @ https://example.com/dqx.whl",
+            "databricks-labs-dqx @ git+https://github.com/databrickslabs/dqx",
+            "/Volumes/main/libs/databricks_labs_dqx-99.0-py3-none-any.whl",
+            "https://example.com/databricks_labs_dqx-0.17.3-py3-none-any"
+            ".whl?token=x",
+            # contradictory or empty ranges
+            "databricks-labs-dqx==0.16,!=0.16",
+            "databricks-labs-dqx==0.16.0,!=0.16.*",
+            "databricks-labs-dqx>=0.16,<0.15",
+            "databricks-labs-dqx>0.16,<0.16",
+            "databricks-labs-dqx>=0.16,<0.16",
+            "databricks-labs-dqx>=0.16,<0.17,!=0.16.*",
+            # environment markers are evaluated remotely; pip may skip them
+            'databricks-labs-dqx==0.16.0; python_version < "3"',
+            'databricks-labs-dqx==0.16.0; python_version >= "3"',
+            # direct reference to a different distribution's wheel
+            "databricks-labs-dqx @ https://example.com/"
+            "other_pkg-0.16.0-py3-none-any.whl",
+        ):
+            with self.subTest(dependency=dependency):
+                self.assertNotIn(
+                    "dqx", deployable_quality_engines(dependency)
+                )
+
+    def test_sdp_meta_dqx_extra_must_pin_running_version(self):
+        for dependency in (
+            "databricks-labs-sdp-meta[dqx]",
+            "databricks-labs-sdp-meta[dqx]==0.1.0",
+            "databricks-labs-sdp-meta[dqx]>=0.1",
+            f"databricks-labs-sdp-meta[dqx]>={__version__}",
+            f"databricks-labs-sdp-meta[dqx]=={__version__},!={__version__}",
+            "databricks-labs-sdp-meta[dqx] @ file:///Volumes/main/libs/"
+            "databricks_labs_sdp_meta-0.1.0-py3-none-any.whl",
+            f'databricks-labs-sdp-meta[dqx]=={__version__}; '
+            f'python_version < "3"',
+        ):
+            with self.subTest(dependency=dependency):
+                self.assertNotIn(
+                    "dqx", deployable_quality_engines(dependency)
+                )
+
+    def test_bare_wheel_path_with_extras_is_rejected(self):
+        for dependency in (
+            f"/Volumes/main/libs/databricks_labs_sdp_meta-{__version__}-"
+            "py3-none-any.whl[dqx]",
+            f"/Volumes/my libs/databricks_labs_sdp_meta-{__version__}-"
+            "py3-none-any.whl[dqx]",
+            "/Volumes/main/libs/sdp_meta_synthetic_quality_plugin-0.1.0-"
+            "py3-none-any.whl[extra]",
+        ):
+            with self.subTest(dependency=dependency):
+                self.assertEqual(
+                    deployable_quality_engines(dependency), ("lakeflow",)
+                )
+
+    def test_unknown_supported_dqx_range_fails_closed(self):
+        with patch(
+            "databricks.labs.sdp_meta.quality.dqx_engine."
+            "_supported_dqx_versions",
+            side_effect=QualityEngineNotAvailable("no metadata"),
+        ):
+            self.assertNotIn(
+                "dqx",
+                deployable_quality_engines("databricks-labs-dqx==0.16.0"),
+            )
+
+    def test_non_dqx_dependency_forms_do_not_enable_dqx(self):
+        for dependency in (
+            "databricks-labs-sdp-meta[other]",
+            "databricks-labs-dqx-extras==1.0",
+            "/Volumes/main/libs/databricks_labs_sdp_meta-0.2.0-py3-none-any"
+            ".whl",
+            "/Volumes/main/libs/not-a-wheel.tar.gz",
+            "not a valid requirement",
+        ):
+            with self.subTest(dependency=dependency):
+                self.assertNotIn(
+                    "dqx", deployable_quality_engines(dependency)
+                )
 
     def test_discovers_installed_entry_point(self):
         plugin = resolve_quality_engine("synthetic", object())
@@ -196,6 +403,78 @@ class QualityRegistryTests(TestCase):
             resolve_quality_engine("dqx", object()).__class__.__name__,
             "DQXQualityEngine",
         )
+
+    def test_dqx_resolve_reports_missing_distribution_and_metadata(self):
+        for attribute, missing, message in (
+            ("version", PackageNotFoundError("databricks-labs-dqx"), r"\[dqx\]"),
+            (
+                "requires",
+                PackageNotFoundError("databricks-labs-sdp-meta"),
+                "SDP-META distribution",
+            ),
+        ):
+            with self.subTest(attribute=attribute), patch(
+                f"databricks.labs.sdp_meta.quality.dqx_engine.{attribute}",
+                side_effect=missing,
+            ):
+                with self.assertRaisesRegex(
+                    QualityEngineNotAvailable, message
+                ) as ctx:
+                    resolve_quality_engine("dqx", object())
+                self.assertIs(ctx.exception.__cause__, missing)
+
+        with patch(
+            "databricks.labs.sdp_meta.quality.dqx_engine.requires", return_value=[]
+        ):
+            with self.assertRaisesRegex(QualityEngineNotAvailable, "does not declare"):
+                resolve_quality_engine("dqx", object())
+
+    def test_dqx_resolve_reports_missing_module_but_propagates_import_bugs(self):
+        with patch.dict("sys.modules", {"databricks.labs.dqx.engine": None}):
+            with self.assertRaisesRegex(QualityEngineNotAvailable, r"\[dqx\]") as ctx:
+                resolve_quality_engine("dqx", object())
+            self.assertIsInstance(ctx.exception.__cause__, ModuleNotFoundError)
+
+        real_import = __import__
+        for bug in (
+            ImportError("bad DQX import"),
+            ModuleNotFoundError("unrelated missing module", name="other"),
+            RuntimeError("DQX startup bug"),
+        ):
+            def failing_import(name, *args, **kwargs):
+                if name == "databricks.labs.dqx.engine":
+                    raise bug
+                return real_import(name, *args, **kwargs)
+
+            with self.subTest(bug=bug), patch("builtins.__import__", failing_import):
+                with self.assertRaises(type(bug)) as ctx:
+                    resolve_quality_engine("dqx", object())
+                self.assertIs(ctx.exception, bug)
+
+    def test_dqx_snapshot_checks_installed_version_and_reports_missing_metadata(self):
+        plugin = resolve_quality_engine("dqx", object())
+        config = {
+            "spi_version": plugin.api_version,
+            "plugin_version": plugin.plugin_version,
+            "engine_version": plugin.engine_version,
+            "diagnostic_schema_fingerprint": plugin.diagnostic_schema_fingerprint,
+        }
+        with patch.object(type(plugin), "engine_version", "99.0"):
+            with self.assertRaisesRegex(
+                QualityEngineNotAvailable, r"Installed quality engine version 99\.0"
+            ):
+                validate_plugin_snapshot(plugin, config)
+            with self.assertRaisesRegex(
+                QualityEngineNotAvailable, r"Installed quality engine version 99\.0"
+            ):
+                resolve_quality_engine("dqx", object())
+        for attribute in ("version", "requires"):
+            with self.subTest(attribute=attribute), patch(
+                f"databricks.labs.sdp_meta.quality.dqx_engine.{attribute}",
+                side_effect=PackageNotFoundError("databricks-labs-sdp-meta"),
+            ):
+                with self.assertRaises(QualityEngineNotAvailable):
+                    validate_plugin_snapshot(plugin, config)
 
     def test_external_engine_lookup_is_case_insensitive(self):
         entry_point = SimpleNamespace(

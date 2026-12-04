@@ -36,6 +36,11 @@ shorter runs, debugging, and feature validation.
 - **[Silver Fanout](#silver-fanout-demo)** — produce multiple filtered Silver
   tables from one Bronze table.
 
+### Data quality
+
+- **[Standalone DQX Demo](#standalone-dqx-demo)** — run native DQX checks on
+  one Bronze feed and verify the main and quarantine outputs.
+
 ### Governance and destinations
 
 - **[Row Filter](#row-filter-demo)** — apply and validate Unity Catalog
@@ -250,6 +255,28 @@ records for retry.
 - **Notebook (interactive):** flip the `cleanup` widget to `true` and re-run the last cell, or call `_cleanup_demo_resources()` from a fresh cell. Both drop only per-run resources; the UC catalog is preserved.
 - **Launcher (headless):** pass `--cleanup true` to run final cleanup after validation. If the run fails earlier, resources may remain for diagnosis. Stage 14 attempts to clean up its own bundle if it fails with cleanup enabled.
 - **Manual:** `DROP CATALOG <name> CASCADE` if you want to nuke the catalog itself (intentionally not done by the demo).
+
+---
+
+# Standalone DQX Demo
+
+Run this from the repository root with an authenticated Databricks CLI profile
+and an existing Unity Catalog catalog:
+
+```commandline
+python demo/launch_dqx_demo.py \
+    --profile <your_profile> \
+    --uc_catalog_name <your_catalog> \
+    --onboarding_file_format yaml
+```
+
+The demo pins DQX `0.17.2` and runs onboarding, a Bronze pipeline, and a
+validation task. Validation expects six valid rows and three quarantined rows:
+two with errors and one with warnings only.
+
+The launcher prints the job link and returns after submission. Open the link
+to confirm that the run and its `validate` task succeeded. The job, pipeline,
+and per-run outputs remain available for inspection.
 
 ---
 

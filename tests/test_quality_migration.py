@@ -69,13 +69,14 @@ class ManagedQualityUpdateTests(TestCase):
         self.addCleanup(self.activate_patch.stop)
         self.addCleanup(self.restore_patch.stop)
 
-    def _workspace(self, *, direct=True, state="COMPLETED"):
+    def _workspace(self, *, direct=True, state="COMPLETED", continuous=None):
         ws = MagicMock()
         ws.pipelines.get.return_value = SimpleNamespace(
             spec=SimpleNamespace(
                 catalog="main" if direct else None,
                 schema="bronze" if direct else None,
                 target=None if direct else "bronze",
+                continuous=continuous,
             )
         )
         ws.pipelines.start_update.return_value = SimpleNamespace(
@@ -189,6 +190,55 @@ class ManagedQualityUpdateTests(TestCase):
             ],
             ["invalid_rows"],
         )
+
+    def test_continuous_pipeline_with_pending_migration_is_refused(self):
+        ws = self._workspace(continuous=True, state="RUNNING")
+        with (
+            patch(
+                "databricks.labs.sdp_meta.quality.migration."
+                "find_pending_migrations",
+                return_value=[_pending()],
+            ),
+            patch(
+                "databricks.labs.sdp_meta.quality.migration."
+                "complete_migrations"
+            ) as complete,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "continuous.*triggered.*remains pending"
+            ):
+                run_managed_quality_update(
+                    ws,
+                    MagicMock(),
+                    "pipeline-1",
+                    {"bronze": "main.meta.bronze_specs"},
+                    poll_interval_seconds=0,
+                )
+        ws.pipelines.start_update.assert_not_called()
+        self.activate.assert_not_called()
+        self.restore.assert_not_called()
+        complete.assert_not_called()
+
+    def test_continuous_pipeline_without_migration_does_not_wait(self):
+        ws = self._workspace(continuous=True, state="RUNNING")
+        with patch(
+            "databricks.labs.sdp_meta.quality.migration."
+            "find_pending_migrations",
+            return_value=[],
+        ):
+            response = run_managed_quality_update(
+                ws,
+                MagicMock(),
+                "pipeline-1",
+                {},
+                poll_interval_seconds=0,
+                timeout_seconds=0,
+            )
+        self.assertEqual(response.update_id, "update-1")
+        ws.pipelines.start_update.assert_called_once_with(
+            pipeline_id="pipeline-1"
+        )
+        ws.pipelines.get_update.assert_not_called()
 
     def test_no_pending_migration_runs_one_normal_full_graph_update(self):
         ws = self._workspace()
@@ -308,22 +358,24 @@ class ManagedQualityUpdateTests(TestCase):
                 )
         ws.pipelines.start_update.assert_not_called()
 
-    def test_normal_update_failure_reports_completed_migration(self):
+    def test_normal_update_failure_only_retries_the_normal_update(self):
         ws = self._workspace()
         ws.pipelines.get_update.side_effect = [
             SimpleNamespace(update=SimpleNamespace(state="COMPLETED")),
             SimpleNamespace(update=SimpleNamespace(state="FAILED")),
+            SimpleNamespace(update=SimpleNamespace(state="COMPLETED")),
         ]
+        pending = [_pending()]
         with (
             patch(
                 "databricks.labs.sdp_meta.quality.migration."
                 "find_pending_migrations",
-                return_value=[_pending()],
+                side_effect=[pending, []],
             ),
             patch(
                 "databricks.labs.sdp_meta.quality.migration."
                 "complete_migrations"
-            ),
+            ) as complete,
         ):
             with self.assertRaisesRegex(
                 RuntimeError, "quarantine migration completed"
@@ -335,6 +387,16 @@ class ManagedQualityUpdateTests(TestCase):
                     {},
                     poll_interval_seconds=0,
                 )
+
+            run_managed_quality_update(ws, MagicMock(), "pipeline-1", {})
+
+        complete.assert_called_once_with(ANY, pending)
+        self.restore.assert_not_called()
+        self.assertEqual(ws.pipelines.start_update.call_args_list, [
+            call(pipeline_id="pipeline-1", full_refresh_selection=["main.quality.invalid_rows"]),
+            call(pipeline_id="pipeline-1"),
+            call(pipeline_id="pipeline-1"),
+        ])
 
     def test_failed_update_does_not_clear_metadata(self):
         ws = self._workspace(state="FAILED")
@@ -393,6 +455,24 @@ class ManagedQualityUpdateTests(TestCase):
             pipeline_id="pipeline-1",
             full_refresh_selection=["main.quality.invalid_rows"],
         )
+
+    def test_unknown_selective_update_state_fails_and_restores_pending(self):
+        ws = self._workspace(state=None)
+        pending = [_pending()]
+        with (
+            patch(
+                "databricks.labs.sdp_meta.quality.migration.find_pending_migrations",
+                return_value=pending,
+            ),
+            patch(
+                "databricks.labs.sdp_meta.quality.migration.complete_migrations"
+            ) as complete,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "unknown state.*migration remains pending"):
+                run_managed_quality_update(ws, MagicMock(), "pipeline-1", {})
+        self.restore.assert_called_once_with(ANY, pending)
+        complete.assert_not_called()
+        ws.pipelines.start_update.assert_called_once()
 
     def test_compare_and_swap_must_update_exactly_one_row(self):
         spark = MagicMock()
@@ -603,7 +683,7 @@ class ManagedQualityUpdateTests(TestCase):
                         return_value="result",
                     ) as run_update,
                 ):
-                    self.assertEqual(main(argv), "result")
+                    self.assertIsNone(main(argv))
                 run_update.assert_called_once_with(
                     "workspace",
                     active_spark or "created",
@@ -612,6 +692,18 @@ class ManagedQualityUpdateTests(TestCase):
                     {"bronze": "A1"},
                     timeout_seconds=30,
                 )
+
+    def test_wheel_entrypoint_propagates_managed_failure(self):
+        with (
+            patch("databricks.sdk.WorkspaceClient"),
+            patch("pyspark.sql.SparkSession"),
+            patch(
+                "databricks.labs.sdp_meta.quality.migration.run_managed_quality_update",
+                side_effect=RuntimeError("update failed"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "update failed"):
+                main(["--pipeline_id", "pipeline-1", "--spec_tables", "{}"])
 
     def test_completed_fingerprint_is_not_rearmed(self):
         current = json.loads(_pending().original_config_json)

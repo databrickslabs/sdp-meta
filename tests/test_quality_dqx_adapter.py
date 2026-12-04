@@ -1,13 +1,15 @@
 """Contract tests for SDP-META's optional built-in DQX engine."""
 
 import json
-from importlib.metadata import PackageNotFoundError
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
+from databricks.labs.sdp_meta.quality.errors import InvalidQualityConfiguration
 from databricks.labs.sdp_meta.quality.registry import (
+    QualityEngineNotAvailable,
     resolve_quality_engine,
 )
 from databricks.labs.sdp_meta.quality.dqx_engine import (
@@ -41,6 +43,19 @@ CHECKS = [
     },
 ]
 
+DATASET_CHECKS = [
+    {
+        "name": "unique_id",
+        "check": {"function": "is_unique", "arguments": {"columns": ["id"]}},
+    },
+    {
+        "check": {
+            "function": "is_aggr_not_less_than",
+            "arguments": {"column": "id", "limit": 1},
+        },
+    },
+]
+
 
 class DQXAdapterTests(TestCase):
     def setUp(self):
@@ -50,7 +65,9 @@ class DQXAdapterTests(TestCase):
             errors=[]
         )
         self.plugin._dq_engine = self.engine
-        self.input_df = SimpleNamespace(columns=["id"], schema=object())
+        self.input_df = SimpleNamespace(
+            columns=["id"], schema=object(), isStreaming=True
+        )
 
     def test_contract_kit_and_engine_delegation(self):
         checked = SimpleNamespace(
@@ -85,7 +102,7 @@ class DQXAdapterTests(TestCase):
             "databricks-labs-sdp-meta",
         )
         self.assertEqual(self.plugin.plugin_version, "0.2.0")
-        self.assertEqual(self.plugin.engine_version, "0.16.0")
+        self.assertEqual(self.plugin.engine_version, version(DQX_DISTRIBUTION))
         self.assertEqual(
             self.plugin.reserved_columns(),
             ["_errors", "_warnings", "_dq_info"],
@@ -97,7 +114,7 @@ class DQXAdapterTests(TestCase):
             side_effect=PackageNotFoundError,
         ):
             with self.assertRaisesRegex(
-                ImportError, r"databricks-labs-sdp-meta\[dqx\]"
+                QualityEngineNotAvailable, r"databricks-labs-sdp-meta\[dqx\]"
             ):
                 _ = self.plugin.engine_version
 
@@ -116,7 +133,7 @@ class DQXAdapterTests(TestCase):
             return_value=["requests>=2"],
         ):
             with self.assertRaisesRegex(
-                RuntimeError, "does not declare its DQX optional dependency"
+                QualityEngineNotAvailable, "does not declare its DQX optional dependency"
             ):
                 _supported_dqx_versions()
 
@@ -125,7 +142,7 @@ class DQXAdapterTests(TestCase):
             side_effect=PackageNotFoundError,
         ):
             with self.assertRaisesRegex(
-                ImportError, "installed SDP-META distribution"
+                QualityEngineNotAvailable, "installed SDP-META distribution"
             ):
                 _supported_dqx_versions()
 
@@ -135,11 +152,11 @@ class DQXAdapterTests(TestCase):
             side_effect=PackageNotFoundError,
         ):
             with self.assertRaisesRegex(
-                ImportError, "databricks-labs-sdp-meta'"
+                QualityEngineNotAvailable, "databricks-labs-sdp-meta'"
             ):
                 _distribution_version(CORE_DISTRIBUTION)
             with self.assertRaisesRegex(
-                ImportError, r"databricks-labs-sdp-meta\[dqx\]"
+                QualityEngineNotAvailable, r"databricks-labs-sdp-meta\[dqx\]"
             ):
                 _distribution_version(DQX_DISTRIBUTION)
 
@@ -179,6 +196,57 @@ class DQXAdapterTests(TestCase):
 
         self.engine.validate_checks.return_value = SimpleNamespace(errors=[])
         self.assertEqual(self.plugin.validate(CHECKS, {}), (CHECKS, False))
+
+    def test_onboarding_rejects_native_dqx_dataset_checks(self):
+        from databricks.labs.dqx.engine import DQEngine
+
+        self.engine.validate_checks.side_effect = DQEngine.validate_checks
+        rules = [*CHECKS, *DATASET_CHECKS]
+        self.assertEqual(DQEngine.validate_checks(rules).errors, [])
+        with self.assertRaisesRegex(
+            InvalidQualityConfiguration,
+            r"not supported on streaming inputs.*unique_id \(is_unique\).*"
+            r"check #4 \(is_aggr_not_less_than\)",
+        ):
+            self.plugin.validate(rules, {})
+
+    def test_streaming_apply_rejects_dataset_checks_from_persisted_rules(self):
+        from databricks.labs.dqx.engine import DQEngine
+
+        self.engine.validate_checks.side_effect = DQEngine.validate_checks
+        rules = json.loads(json.dumps({"normalized_rules": DATASET_CHECKS}))
+        with self.assertRaisesRegex(InvalidQualityConfiguration, "unique_id"):
+            self.plugin.apply(self.input_df, rules["normalized_rules"], {})
+        self.engine.apply_checks_by_metadata.assert_not_called()
+
+    def test_batch_apply_still_delegates_dataset_checks(self):
+        self.input_df.isStreaming = False
+        self.plugin.apply(self.input_df, DATASET_CHECKS, {})
+        self.engine.apply_checks_by_metadata.assert_called_once_with(
+            self.input_df, DATASET_CHECKS
+        )
+
+    def test_streaming_preserves_row_check_metadata(self):
+        from databricks.labs.dqx.engine import DQEngine
+
+        self.engine.validate_checks.side_effect = DQEngine.validate_checks
+        rule = {
+            "name": "required_columns",
+            "criticality": "warn",
+            "filter": "id > 0",
+            "user_metadata": {"owner": "ops"},
+            "check": {
+                "function": "is_not_null",
+                "for_each_column": ["email", "name"],
+            },
+        }
+        rules = [rule]
+        self.assertEqual(DQEngine.validate_checks(rules).errors, [])
+        normalized, analysis_required = self.plugin.validate(rules, {})
+        self.assertIs(normalized, rules)
+        self.assertFalse(analysis_required)
+        self.plugin.apply(self.input_df, normalized, {})
+        self.assertIs(self.engine.apply_checks_by_metadata.call_args.args[1], rules)
 
     def test_apply_accepts_dqx_tuple_or_dataframe_results(self):
         checked = object()

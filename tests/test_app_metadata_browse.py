@@ -102,7 +102,7 @@ class QualitySpecEditorValidationTests(unittest.TestCase):
             ),
             patch(
                 "routes.spec_editor.deployable_quality_engines",
-                return_value=("lakeflow", "dqx"),
+                return_value=("lakeflow",),
             ) as deployable,
         ):
             body = self._parse({
@@ -112,6 +112,57 @@ class QualitySpecEditorValidationTests(unittest.TestCase):
 
         deployable.assert_called_once_with("")
         self.assertTrue(
+            any("must be one of" in error for error in body["errors"])
+        )
+
+    def test_dqx_requires_configured_remote_dependency(self):
+        row = {
+            "data_flow_id": "100",
+            "bronze_quality_engine": "dqx",
+        }
+        with patch.dict(
+            os.environ, {"SDP_META_QUALITY_ENGINE_DEPENDENCY": ""}
+        ):
+            body = self._parse(row)
+        self.assertTrue(
+            any("must be one of" in error for error in body["errors"])
+        )
+
+    def test_dqx_is_available_by_default(self):
+        with patch.dict(os.environ):
+            os.environ.pop("SDP_META_QUALITY_ENGINE_DEPENDENCY", None)
+            body = self._parse({
+                "data_flow_id": "100",
+                "bronze_quality_engine": "dqx",
+                "bronze_quality_rules_path_dev": "/rules.yml",
+                "bronze_database_quarantine_dev": "bronze",
+                "bronze_quarantine_table": "invalid_rows",
+            })
+        self.assertEqual(body["errors"], [])
+
+    def test_custom_plugin_dependency_does_not_enable_dqx(self):
+        row = {
+            "data_flow_id": "100",
+            "bronze_quality_engine": "dqx",
+        }
+        with patch.dict(
+            os.environ,
+            {"SDP_META_QUALITY_ENGINE_DEPENDENCY": "synthetic-plugin==1.0"},
+        ):
+            body = self._parse(row)
+        self.assertTrue(
+            any("must be one of" in error for error in body["errors"])
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "SDP_META_QUALITY_ENGINE_DEPENDENCY":
+                    "databricks-labs-dqx>=0.14,<0.17",
+            },
+        ):
+            body = self._parse(row)
+        self.assertFalse(
             any("must be one of" in error for error in body["errors"])
         )
 

@@ -166,10 +166,10 @@ class DQXDemoWorkflowTests(TestCase):
         )
 
     def test_launcher_pins_dqx_dependency(self):
-        self.assertEqual(self.launcher.DQX_VERSION, "0.16.0")
+        self.assertEqual(self.launcher.DQX_VERSION, "0.17.2")
         self.assertEqual(
             self.launcher.DQX_DEPENDENCY,
-            "databricks-labs-dqx==0.16.0",
+            "databricks-labs-dqx==0.17.2",
         )
 
     def test_workflow_orders_onboarding_pipeline_and_validation(self):
@@ -210,7 +210,7 @@ class DQXDemoWorkflowTests(TestCase):
 
         self.assertIn("DataflowPipeline.invoke_dlt_pipeline", init_source)
         self.assertNotIn("dqx_adapter_whl", init_source)
-        self.assertIn("databricks-labs-dqx==0.16.0", init_source)
+        self.assertIn(self.launcher.DQX_DEPENDENCY, init_source)
         self.assertFalse((RUNNERS / "apply_dqx.py").exists())
         self.assertIn("warning_only", validate_source)
         self.assertIn("raise AssertionError", validate_source)

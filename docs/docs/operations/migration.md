@@ -97,7 +97,7 @@ both remote environments (the onboarding value is persisted for deployment):
 
 ```bash
 databricks labs sdp-meta onboard \
-  --quality-engine-dependency="databricks-labs-dqx==0.16.0"
+  --quality-engine-dependency="databricks-labs-dqx==0.17.2"
 databricks labs sdp-meta deploy
 ```
 

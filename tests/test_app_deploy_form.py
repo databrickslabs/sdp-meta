@@ -23,9 +23,13 @@ import io
 import json
 import os
 import sys
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
+
+from databricks.sdk.service.sql import StatementResponse
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _APP_DIR = os.path.join(_REPO_ROOT, "databricks_app")
@@ -258,6 +262,202 @@ class DeployPayloadKeyMappingTests(unittest.TestCase):
         self.assertIsNotNone(payload)
         self.assertEqual(payload.get("serverless"), "1")
         self.assertEqual(payload.get("uc_enabled"), "1")
+
+
+class DeployQualityDependencyTests(unittest.TestCase):
+    def setUp(self):
+        self.client = app_mod.app.test_client()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.details = Path(directory.name) / "onboarding_job_details.json"
+        patches = (
+            mock.patch.dict(os.environ, {"DATABRICKS_SQL_WAREHOUSE_ID": "warehouse"}),
+            mock.patch("routes.deploy._repo_root", return_value=directory.name),
+            mock.patch("services.deploy_quality.WorkspaceClient"),
+            mock.patch("routes.deploy._runner_module._run_cli_json_payload"),
+        )
+        _, _, client, self.run = [self.enter_patch(patch) for patch in patches]
+        os.environ.pop("SDP_META_QUALITY_ENGINE_DEPENDENCY", None)
+        self.execute = client.return_value.statement_execution.execute_statement
+
+    def enter_patch(self, patch):
+        self.addCleanup(patch.stop)
+        return patch.start()
+
+    @staticmethod
+    def _result(*engines):
+        return StatementResponse.from_dict({
+            "status": {"state": "SUCCEEDED"},
+            "manifest": {"truncated": False},
+            "result": {"data_array": [[engine] for engine in engines]},
+        })
+
+    def _write_persisted(self, dependency, **extra):
+        self.details.write_text(json.dumps({
+            "uc_catalog_name": "my_catalog",
+            "sdp_meta_schema": "sdp_meta_dataflowspecs",
+            "bronze_dataflowspec_table": "bronze_dataflowspec",
+            "quality_engine_dependency": dependency,
+            **extra,
+        }))
+
+    def _post(self, **fields):
+        response = self.client.post("/deploy", data={**_VALID_DEPLOY_FORM, **fields})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        return json.loads(self.run.call_args.kwargs["json_string"])
+
+    def _assert_default_dependency(self, payload):
+        from databricks.labs.sdp_meta.__about__ import __version__
+
+        self.assertEqual(
+            payload["quality_engine_dependency"],
+            f"databricks-labs-sdp-meta[dqx]=={__version__}",
+        )
+
+    def test_legacy_or_lakeflow_rows_suppress_stale_persisted_dependency(self):
+        self._write_persisted("databricks-labs-sdp-meta[dqx]==0.1.0")
+        self.execute.return_value = self._result(None, "lakeflow")
+        payload = self._post()
+        self.assertIn("quality_engine_dependency", payload)
+        self.assertIsNone(payload["quality_engine_dependency"])
+        self.execute.assert_called_once()
+
+    def test_confirmed_lakeflow_rows_suppress_compatible_persisted_dependency(self):
+        dependency = "databricks-labs-dqx>=0.14,<0.17"
+        self._write_persisted(dependency)
+        self.execute.return_value = self._result(None, "lakeflow")
+        self.assertIsNone(self._post()["quality_engine_dependency"])
+
+    def test_malformed_engine_rows_use_unreadable_metadata_fallback(self):
+        for row in ([], None, "lakeflow", {"engine": "lakeflow"}, [12], [" "], ["lakeflow", None]):
+            with self.subTest(row=row):
+                result = self._result("lakeflow")
+                result.result.data_array.append(row)
+                self.execute.return_value = result
+                with self.assertLogs("services.deploy_quality", level="WARNING") as logs:
+                    self._assert_default_dependency(self._post())
+                self.assertIn("DataflowSpec engine query returned", logs.output[0])
+
+    def test_both_layers_use_selected_groups_and_latest_version(self):
+        from databricks.labs.sdp_meta.__about__ import __version__
+
+        self._write_persisted("databricks-labs-sdp-meta[dqx]==0.1.0")
+        self.execute.side_effect = [self._result(None), self._result("dqx")]
+        payload = self._post(
+            deploylayer="bronze_silver", onboard_bronze_group="batch's group",
+            onboard_silver_group="stream", silver_dataflowspec_table="specs_s",
+        )
+        self.assertEqual(
+            payload["quality_engine_dependency"],
+            f"databricks-labs-sdp-meta[dqx]=={__version__}",
+        )
+        bronze, silver = [call.kwargs for call in self.execute.call_args_list]
+        self.assertIn("`bronze_dataflowspec`", bronze["statement"])
+        self.assertIn("`specs_s`", silver["statement"])
+        self.assertIn("WHERE dataFlowGroup = :flow_group", bronze["statement"])
+        self.assertIn("ORDER BY version DESC", bronze["statement"])
+        self.assertNotIn("batch's group", bronze["statement"])
+        self.assertEqual(bronze["parameters"][0].value, "batch's group")
+        self.assertEqual(silver["parameters"][0].value, "stream")
+
+    def test_explicit_compatible_override_is_preserved(self):
+        self.execute.return_value = self._result("dqx")
+        with mock.patch.dict(os.environ, {
+            "SDP_META_QUALITY_ENGINE_DEPENDENCY": "databricks-labs-dqx>=0.14,<0.17"
+        }):
+            payload = self._post()
+        self.assertEqual(
+            payload["quality_engine_dependency"], "databricks-labs-dqx>=0.14,<0.17",
+        )
+
+    def test_unavailable_metadata_reuses_only_matching_onboarding_choice(self):
+        self.execute.side_effect = RuntimeError("no table access")
+        self._write_persisted("org-quality==1.0")
+        self.assertEqual(self._post()["quality_engine_dependency"], "org-quality==1.0")
+        self._assert_default_dependency(self._post(uc_catalog_name="other"))
+
+    def test_unavailable_metadata_replaces_stale_extra_pin(self):
+        self.execute.side_effect = RuntimeError("no table access")
+        self._write_persisted("databricks-labs-sdp-meta[dqx]==0.1.0")
+        self._assert_default_dependency(self._post())
+
+    def test_no_warehouse_or_onboarding_state_uses_current_release_extra(self):
+        with mock.patch("services.deploy_quality._get_warehouse_id", return_value=""):
+            self._assert_default_dependency(self._post())
+        self.execute.assert_not_called()
+
+    def test_no_warehouse_preserves_explicit_override_and_opt_out(self):
+        with mock.patch("services.deploy_quality._get_warehouse_id", return_value=""):
+            for override in ("org-quality==1.0", ""):
+                with self.subTest(override=override), mock.patch.dict(os.environ, {
+                    "SDP_META_QUALITY_ENGINE_DEPENDENCY": override,
+                }):
+                    self.assertEqual(self._post()["quality_engine_dependency"], override or None)
+        self.execute.assert_not_called()
+
+    def test_readable_lakeflow_group_still_uses_fallback_when_other_group_unknown(self):
+        self.execute.side_effect = [self._result(None, "lakeflow"), RuntimeError("no table access")]
+        self._assert_default_dependency(self._post(deploylayer="bronze_silver"))
+
+    def test_confirmed_lakeflow_does_not_install_explicit_dependency(self):
+        self.execute.return_value = self._result("lakeflow")
+        with mock.patch.dict(os.environ, {
+            "SDP_META_QUALITY_ENGINE_DEPENDENCY": "org-quality==1.0",
+        }):
+            self.assertIsNone(self._post()["quality_engine_dependency"])
+
+    def test_readable_dqx_group_uses_compatible_fallback_when_other_group_unknown(self):
+        self.execute.side_effect = [RuntimeError("no table access"), self._result("dqx")]
+        self._assert_default_dependency(self._post(deploylayer="bronze_silver"))
+
+    def test_unreadable_group_does_not_hide_incompatible_known_engine(self):
+        cases = (
+            ("unconfigured-custom", None),
+            ("dqx", "org-quality==1.0"),
+            ("dqx", ""),
+        )
+        for engine, override in cases:
+            with self.subTest(engine=engine, override=override), mock.patch.dict(os.environ):
+                if override is not None:
+                    os.environ["SDP_META_QUALITY_ENGINE_DEPENDENCY"] = override
+                self.execute.side_effect = [RuntimeError("no table access"), self._result(engine)]
+                response = self.client.post(
+                    "/deploy", data={**_VALID_DEPLOY_FORM, "deploylayer": "bronze_silver"},
+                )
+                self.assertEqual(response.status_code, 400, response.get_json())
+                self.assertIn(f"quality engine(s): {engine}", response.get_json()["error"])
+        self.run.assert_not_called()
+
+    def test_pending_migration_uses_matching_new_dependency_not_old_rows(self):
+        from databricks.labs.sdp_meta.__about__ import __version__
+
+        dependency = f"databricks-labs-sdp-meta[dqx]=={__version__}"
+        self._write_persisted("unrelated-quality==1.0", quality_migration_scope={
+            "bronze": {
+                "uc_enabled": True, "uc_catalog_name": "my_catalog",
+                "sdp_meta_schema": "sdp_meta_dataflowspecs",
+                "dataflowspec_table": "bronze_dataflowspec", "groups": ["A1"],
+                "onboarding": {"quality_engine_dependency": dependency},
+            },
+        })
+        self.execute.return_value = self._result("lakeflow")
+        self.assertEqual(self._post()["quality_engine_dependency"], dependency)
+        self.execute.assert_not_called()
+        self.assertIsNone(self._post(onboard_bronze_group="A2")["quality_engine_dependency"])
+        self.execute.assert_called_once()
+
+    def test_custom_plugin_uses_configured_distribution(self):
+        self.execute.return_value = self._result("custom")
+        with (
+            mock.patch.dict(os.environ, {
+                "SDP_META_QUALITY_ENGINE_DEPENDENCY": "org-quality==1.0",
+            }),
+            mock.patch("services.deploy_quality.deployable_quality_engines",
+                       return_value=("lakeflow", "custom")) as capabilities,
+        ):
+            payload = self._post()
+        capabilities.assert_called_once_with("org-quality==1.0")
+        self.assertEqual(payload["quality_engine_dependency"], "org-quality==1.0")
 
 
 # ── helpers ─────────────────────────────────────────────────────────────

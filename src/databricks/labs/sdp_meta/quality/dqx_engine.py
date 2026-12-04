@@ -6,6 +6,9 @@ from importlib.metadata import PackageNotFoundError, requires, version
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
+
+from databricks.labs.sdp_meta.quality.errors import InvalidQualityConfiguration
+from databricks.labs.sdp_meta.quality.registry import QualityEngineNotAvailable
 from databricks.labs.sdp_meta.quality.spi import QualityEnginePlugin
 
 
@@ -17,7 +20,7 @@ def _supported_dqx_versions():
     try:
         requirements = requires(CORE_DISTRIBUTION) or ()
     except PackageNotFoundError as err:
-        raise ImportError(
+        raise QualityEngineNotAvailable(
             "DQX support requires an installed SDP-META distribution. Install "
             "'databricks-labs-sdp-meta[dqx]'."
         ) from err
@@ -27,7 +30,7 @@ def _supported_dqx_versions():
             DQX_DISTRIBUTION
         ):
             return str(requirement.specifier)
-    raise RuntimeError(
+    raise QualityEngineNotAvailable(
         "SDP-META package metadata does not declare its DQX optional "
         "dependency; reinstall the package with the 'dqx' extra."
     )
@@ -38,10 +41,23 @@ def _distribution_version(distribution):
         return version(distribution)
     except PackageNotFoundError as err:
         extra = "[dqx]" if distribution == DQX_DISTRIBUTION else ""
-        raise ImportError(
+        raise QualityEngineNotAvailable(
             f"DQX support requires '{distribution}'. Install "
             f"'databricks-labs-sdp-meta{extra}'."
         ) from err
+
+
+def _load_dqx_engine():
+    try:
+        from databricks.labs.dqx.engine import DQEngine
+    except ModuleNotFoundError as err:
+        if err.name not in ("databricks.labs.dqx", "databricks.labs.dqx.engine"):
+            raise
+        raise QualityEngineNotAvailable(
+            "DQX support requires the optional dependency. Install "
+            "'databricks-labs-sdp-meta[dqx]'."
+        ) from err
+    return DQEngine
 
 
 class DQXQualityEngine(QualityEnginePlugin):
@@ -77,16 +93,10 @@ class DQXQualityEngine(QualityEnginePlugin):
     @property
     def dq_engine(self):
         if self._dq_engine is None:
-            try:
-                from databricks.labs.dqx.engine import DQEngine
-            except ImportError as err:
-                raise ImportError(
-                    "DQX support requires the optional dependency. Install "
-                    "'databricks-labs-sdp-meta[dqx]'."
-                ) from err
+            engine_class = _load_dqx_engine()
             from databricks.sdk import WorkspaceClient
 
-            self._dq_engine = DQEngine(
+            self._dq_engine = engine_class(
                 WorkspaceClient(), spark=self.spark
             )
         return self._dq_engine
@@ -101,9 +111,27 @@ class DQXQualityEngine(QualityEnginePlugin):
             raise ValueError(
                 "Invalid DQX quality checks: " + "; ".join(status.errors)
             )
+        # DQX resolves functions during validation, registering any optional
+        # check modules it loads. Read that same registry after validation.
+        from databricks.labs.dqx.rule import CHECK_FUNC_REGISTRY
+
+        dataset_checks = []
+        for index, rule in enumerate(document, start=1):
+            function = rule["check"]["function"]
+            if CHECK_FUNC_REGISTRY.get(function) == "dataset":
+                label = rule.get("name") or f"check #{index}"
+                dataset_checks.append(f"{label} ({function})")
+        if dataset_checks:
+            raise InvalidQualityConfiguration(
+                "DQX dataset-level checks are not supported on streaming inputs. "
+                "Use row-level checks instead: " + ", ".join(dataset_checks)
+            )
         return document, False
 
     def apply(self, input_df, rules, options):
+        if input_df.isStreaming:
+            # Older snapshots may have been accepted without the stream check.
+            self.validate(rules, options)
         checked = self.dq_engine.apply_checks_by_metadata(
             input_df, rules
         )
