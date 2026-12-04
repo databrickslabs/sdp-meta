@@ -1,11 +1,14 @@
 """Contract tests for SDP-META's optional built-in DQX engine."""
 
 import json
+import sys
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
+
+from pytest import MonkeyPatch
 
 from databricks.labs.sdp_meta.quality.errors import InvalidQualityConfiguration
 from databricks.labs.sdp_meta.quality.registry import (
@@ -68,6 +71,50 @@ class DQXAdapterTests(TestCase):
         self.input_df = SimpleNamespace(
             columns=["id"], schema=object(), isStreaming=True
         )
+
+    def test_writer_routes_annotated_and_existing_split_snapshots(self):
+        # Restore only the stub, not all of sys.modules: the writer must stay
+        # cached so subsequent graph tests patch the module used by the pipeline.
+        with MonkeyPatch.context() as monkeypatch:
+            if "pyspark.pipelines" not in sys.modules:
+                monkeypatch.setitem(sys.modules, "pyspark.pipelines", MagicMock())
+            from databricks.labs.sdp_meta.quality.writer import QualityEngineWriter
+
+        mock_dp = patch("databricks.labs.sdp_meta.quality.writer.dp")
+        dp = mock_dp.start()
+        self.addCleanup(mock_dp.stop)
+
+        pipeline = MagicMock(view_name="source")
+        pipeline._get_target_table_info.return_value = (None, "main", "main")
+        pipeline._get_quarantine_target_details.return_value = {
+            "database": "bronze", "table": "invalid",
+        }
+        checked = MagicMock()
+        dp.read_stream.return_value = checked
+        for options, annotated in (({"output_mode": "annotate"}, True), ({}, False),
+                                   ({"output_mode": "quarantine"}, False)):
+            with self.subTest(options=options):
+                dp.reset_mock()
+                self.engine.reset_mock()
+                pipeline.dataflowSpec.qualityConfig = json.dumps({
+                    "engine": "dqx", "normalized_rules": CHECKS, "engine_options": options,
+                })
+                with patch.object(QualityEngineWriter, "_resolve_plugin", return_value=self.plugin):
+                    QualityEngineWriter(pipeline).write()
+                dp.temporary_view.assert_called_once()
+                main = dp.table.call_args_list[0].args[0]()
+                if annotated:
+                    self.assertIs(main, checked)
+                    self.engine.get_valid.assert_not_called()
+                    self.assertEqual(dp.table.call_count, 1)
+                else:
+                    self.assertEqual(dp.table.call_count, 2)
+                    self.engine.get_valid.assert_called_once_with(checked)
+                    self.engine.get_valid.return_value.drop.assert_called_once_with(
+                        "_errors", "_warnings", "_dq_info"
+                    )
+                    dp.table.call_args_list[1].args[0]()
+                    self.engine.get_invalid.assert_called_once_with(checked)
 
     def test_contract_kit_and_engine_delegation(self):
         checked = SimpleNamespace(

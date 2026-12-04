@@ -600,6 +600,24 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def test_combined_onboarding_does_not_write_when_silver_transformation_is_invalid(self):
+        """A Silver preparation error must leave both spec destinations untouched."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            onboarding_path = self._stage_silver_yaml_onboarding(
+                tmp_dir, "target_table: customers\n"
+            )
+            params = dict(
+                self.onboarding_bronze_silver_params_map,
+                onboarding_file_path=onboarding_path,
+            )
+            with self.assertRaisesRegex(ValueError, "must contain a list"):
+                OnboardDataflowspec(self.spark, params).onboard_dataflow_specs()
+
+            for layer in ("bronze", "silver"):
+                self.assertFalse(os.path.exists(params[f"{layer}_dataflowspec_path"]))
+                table = f"{params['database']}.{params[f'{layer}_dataflowspec_table']}"
+                self.assertFalse(self.spark.catalog.tableExists(table))
+
     def test_load_structured_file_json(self):
         """_load_structured_file should parse JSON files."""
         onboard_dfs = OnboardDataflowspec(
@@ -1180,19 +1198,17 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
         self.assertNotIn('bronze_dataflowspec_path', onboardDataFlowSpecs.bronze_dict_obj)
         self.assertNotIn('silver_dataflowspec_path', onboardDataFlowSpecs.silver_dict_obj)
 
-    @patch.object(OnboardDataflowspec, 'onboard_bronze_dataflow_spec', new_callable=MagicMock())
-    @patch.object(OnboardDataflowspec, 'onboard_silver_dataflow_spec', new_callable=MagicMock())
-    def test_onboardDataFlowSpecs_validate_with_uc_enabled(self, mock_bronze, mock_silver):
-        """Test for onboardDataflowspec."""
-        mock_bronze.return_value = None
-        mock_silver.return_value = None
+    @patch.object(OnboardDataflowspec, '_OnboardDataflowspec__write_bronze_dataflow_spec')
+    @patch.object(OnboardDataflowspec, '_OnboardDataflowspec__write_silver_dataflow_spec')
+    def test_onboardDataFlowSpecs_validate_with_uc_enabled(self, write_silver, write_bronze):
+        """Combined UC onboarding passes both prepared specs to persistence."""
         bronze_silver_params_map = copy.deepcopy(self.onboarding_bronze_silver_params_uc_map)
         del bronze_silver_params_map["uc_enabled"]
         OnboardDataflowspec(self.spark,
                             bronze_silver_params_map,
                             uc_enabled=True).onboard_dataflow_specs()
-        assert mock_bronze.called
-        assert mock_silver.called
+        write_bronze.assert_called_once()
+        write_silver.assert_called_once()
 
     def test_onboardDataFlowSpecs_pre_validates_uc_names_and_aggregates_errors(self):
         """Pre-flight UC validation must surface every bad row at once.

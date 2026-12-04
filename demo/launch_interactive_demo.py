@@ -455,6 +455,14 @@ def main() -> int:
              "Databricks Labs DQX dependency declared by the SDP-META wheel.",
     )
     parser.add_argument(
+        "--dqx-output-mode",
+        default="annotate",
+        choices=["annotate", "quarantine"],
+        help="DQX Bronze output mode (ignored for other engines). "
+             "'annotate' requires annotation support in the installed SDP-META "
+             "build; use 'quarantine' with older DQX-capable builds.",
+    )
+    parser.add_argument(
         "--validate-counts",
         default="true",
         choices=["true", "false"],
@@ -616,6 +624,7 @@ def main() -> int:
         "data_source": args.data_source,
         "onboarding_format": args.onboarding_format,
         "quality_engine": args.quality_engine,
+        "dqx_output_mode": args.dqx_output_mode,
         "install_source": install_source,
         "whl_file_path": whl_file_path,
         "pypi_version": args.pypi_version,

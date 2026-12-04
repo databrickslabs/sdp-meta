@@ -38,8 +38,8 @@ shorter runs, debugging, and feature validation.
 
 ### Data quality
 
-- **[Standalone DQX Demo](#standalone-dqx-demo)** — run native DQX checks on
-  one Bronze feed and verify the main and quarantine outputs.
+- **[Standalone DQX Demo](#standalone-dqx-demo)** — compare annotation and
+  quarantine in two Bronze flows reading the same customers feed.
 
 ### Governance and destinations
 
@@ -124,6 +124,7 @@ The notebook is fully driven by widgets at the top — same ones the headless la
 | `data_source` | dropdown `dbdatagen` (default) / `github` | `dbdatagen` generates synthetic retail data with `dbldatagen` (no internet needed); `github` downloads fixed CSVs from the sdp-meta repo (requires outbound internet from the workspace). |
 | `onboarding_format` | dropdown `json` (default) / `yml` | Whether the rendered onboarding spec + silver-transformations files are written as JSON or YAML. The demo reads back the matching `demo/conf/<format>/sample_onboarding.<ext>` template. |
 | `quality_engine` | dropdown `legacy` (default) / `lakeflow` / `dqx` | Quality implementation for the standard customers, transactions, products, and stores Bronze feeds. `lakeflow` and `dqx` populate the new `bronze_quality_*` onboarding fields. Silver uses CDC and retains its existing legacy expectations. DQX is installed only when selected. |
+| `dqx_output_mode` | dropdown `annotate` (default) / `quarantine` | `annotate` requires an SDP-META build with annotation support and keeps diagnostics in Bronze. `quarantine` also works with older DQX-capable builds and writes flagged rows to a separate table. Start a fresh demo run when switching modes. Other engines ignore this widget. |
 | `install_source` | dropdown `git_branch` (default) / `whl_file` | Where to install SDP-META from. `git_branch` runs `pip install git+https://github.com/databrickslabs/sdp-meta.git@<git_branch>`; `whl_file` runs `pip install <whl_file_path>` against a Volume / Workspace path. Use `whl_file` when validating local changes that aren't pushed yet. |
 | `whl_file_path` | text, default empty | Path to the wheel when `install_source=whl_file`, e.g. `/Volumes/<catalog>/<schema>/<volume>/databricks_labs_sdp_meta-<version>-py3-none-any.whl`. Required when `install_source=whl_file`; ignored otherwise. |
 | `validate_counts` | dropdown `false` (default) / `true` | When `true`, the final cell turns the demo into a smoke test: it asserts deterministic row counts (`bronze.orders == 7`, `bronze.iot_events == 5`, `bronze.events_inferred == 5`, snapshot tables `>= LOAD_2 size`, multi-source CDC bronze `customers_{us,eu,apac}_cdc == 5` each, silver `customers_regional == 6`) and non-empty for every demo-produced bronze / silver / quarantine table, raising a single `AssertionError` listing every failure. Use in CI / pre-release smoke runs. |
@@ -158,6 +159,7 @@ python demo/launch_interactive_demo.py \
     --whl-file-path /Volumes/<catalog>/<schema>/<volume>/databricks_labs_sdp_meta-<version>-py3-none-any.whl \
     --data-source dbdatagen \
     --quality-engine dqx \
+    --dqx-output-mode annotate \
     --validate-counts true \
     --cleanup true \
     --timeout-minutes 25
@@ -188,6 +190,7 @@ Run `python demo/launch_interactive_demo.py --help` for the full flag surface. S
 | `--data-source` | `data_source` | `dbdatagen` (default) or `github`. |
 | `--onboarding-format` | `onboarding_format` | `json` (default) or `yml`. |
 | `--quality-engine` | `quality_engine` | `legacy` (default), `lakeflow`, or `dqx`. |
+| `--dqx-output-mode` | `dqx_output_mode` | `annotate` (default) or `quarantine`; applies only with `--quality-engine dqx`. |
 | `--validate-counts` | `validate_counts` | `true` (default for the launcher) or `false`. When `true`, the job FAILS on row-count regression. |
 | `--cleanup` | `cleanup` | `false` (default) or `true`. Set `true` for CI runs that need to leave the workspace clean. |
 | `--timeout-minutes` | n/a (driver) | Max wall-clock for the launcher to wait on the job. Default 90; for cold workspaces with all 5 pipelines, 25-35 is comfortable. |
@@ -214,9 +217,14 @@ python demo/launch_dqx_demo.py \
     --onboarding_file_format yaml
 ```
 
-The demo pins DQX `0.17.2` and runs onboarding, a Bronze pipeline, and a
-validation task. Validation expects six valid rows and three quarantined rows:
-two with errors and one with warnings only.
+The demo pins DQX `0.17.2` and applies the same checks to the same eight source
+rows in two Bronze flows. Open the `validate` notebook output to see the
+diagnostic columns and counts side by side:
+
+- `customers_annotated` retains all eight rows: five clean, two with errors,
+  and one with warnings only. There is no quarantine target for this flow.
+- `customers_valid` has six error-free rows, including the warning-only row.
+  `customers_quarantine` has three flagged rows, including that same warning-only row.
 
 The launcher prints the job link and returns after submission. Open the link
 to confirm that the run and its `validate` task succeeded. The job, pipeline,

@@ -129,6 +129,7 @@ Example:
 | `bronze_sink` | object | Declarative Pipeline Sink API configuration for writing to an external Delta table or Kafka topic — see [DLT Sink guide](../guides/dlt-sink) |
 | `bronze_data_quality_expectations_json_{env}` | string | Path to the DQE rules JSON/YAML file for bronze — see [DQ Rules](./dq-rules) |
 | `bronze_quality_engine` | string | Opt-in quality engine: built-in `lakeflow` or `dqx`, or an installed SPI entry-point name. Generated DAB and App preflight support the built-ins only. Omit it to use the legacy path. |
+| `bronze_quality_mode` | string | DQX only: `annotate` keeps all rows with diagnostics; `quarantine` splits outputs and requires a quarantine target. Omit to annotate if no quarantine target is configured. |
 | `bronze_quality_rules_path_{env}` | string | Path to the selected engine's JSON/YAML rules document; its schema is engine-specific |
 | `bronze_quality_engine_migration` | string | Set to `full_refresh` only when changing engine or diagnostic schema while reusing the quarantine table |
 | `bronze_catalog_quarantine_{env}` | string | Unity Catalog name for the quarantine table |
@@ -164,6 +165,7 @@ table name.
 | `silver_cluster_by_auto` | boolean | Enable automatic liquid clustering on the silver table |
 | `silver_data_quality_expectations_json_{env}` | string | Path to the DQE rules file for silver — see [DQ Rules](./dq-rules) |
 | `silver_quality_engine` | string | Opt-in quality engine: built-in `lakeflow` or `dqx`, or an installed SPI entry-point name. Generated DAB and App preflight support the built-ins only. Omit it to use the legacy path. |
+| `silver_quality_mode` | string | DQX only: `annotate` keeps all rows with diagnostics; `quarantine` splits outputs and requires a quarantine target. Omit to annotate if no quarantine target is configured. |
 | `silver_quality_rules_path_{env}` | string | Path to the selected engine's JSON/YAML rules document; its schema is engine-specific |
 | `silver_quality_engine_migration` | string | Set to `full_refresh` only when changing engine or diagnostic schema while reusing the quarantine table |
 | `silver_catalog_quarantine_{env}` | string | Unity Catalog name for the quarantine table |
