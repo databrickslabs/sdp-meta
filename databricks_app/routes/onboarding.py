@@ -35,6 +35,9 @@ from services.onboarding.path_resolver import (
     _preflight_parse_onboarding,
     _resolve_local_onboarding_path,
 )
+from services.onboarding.quality_preflight import (
+    _verify_quality_configuration,
+)
 from services.onboarding.required_files import (
     _check_required_files_existence,
     _extract_required_files,
@@ -170,8 +173,13 @@ def handle_onboard_form():
     # onboarding. Fail-fast at the App boundary with a message that
     # names the actually-present suffix so the user can fix the form.
     _form_env = (request.form.get('environment') or 'demo').strip()
+    layer_choice = request.form.get('sdp_meta_layer', '1')
     try:
         _verify_env_matches_template(_parsed_onboarding, _form_env)
+        quality_dependency = _verify_quality_configuration(
+            _parsed_onboarding, _form_env, uc_enabled=uc_enabled,
+            layer_choice=layer_choice,
+        )
     except _OnboardingFileError as exc:
         if _tmp_onboarding and os.path.exists(_tmp_onboarding):
             try:
@@ -198,17 +206,19 @@ def handle_onboard_form():
         "sdp_meta_schema": request.form.get('sdp_meta_schema', '').strip(),
         "bronze_schema": request.form.get('bronze_schema', '').strip(),
         "silver_schema": request.form.get('silver_schema', '').strip(),
-        "sdp_meta_layer": request.form.get('sdp_meta_layer', '1'),
+        "sdp_meta_layer": layer_choice,
         "bronze_table": request.form.get('bronze_table', 'bronze_dataflowspec'),
         "silver_table": request.form.get('silver_table', 'silver_dataflowspec'),
         "overwrite": "1" if request.form.get('overwrite') == "1" else "0",
         "version": request.form.get('version') or 'v1',
-        "environment": request.form.get('environment') or 'demo',
+        "environment": _form_env,
         "author": request.form.get('author') or 'sdp-meta-app',
         "update_paths": "1" if request.form.get('update_paths') == "1" else "0",
         "command": "onboard_ui",
         "flags": {"log_level": "info"},
     }
+    if quality_dependency:
+        json_data["quality_engine_dependency"] = quality_dependency
     json_string = json.dumps(json_data)
 
     # Spawn the CLI subprocess in a background thread so the frontend
@@ -365,6 +375,13 @@ def handle_onboarding_preview():
         # the form. The real /onboarding POST path enforces the match.
         detected_envs = _detect_env_suffixes(parsed_pre)
         form_env = (request.form.get('environment') or 'demo').strip()
+        try:
+            _verify_quality_configuration(
+                _parsed, form_env, uc_enabled=uc_enabled,
+                layer_choice=request.form.get('sdp_meta_layer', '1'),
+            )
+        except _OnboardingFileError as exc:
+            return jsonify({'error': str(exc)}), 400
         env_warning = None
         if detected_envs and form_env not in detected_envs:
             env_warning = (

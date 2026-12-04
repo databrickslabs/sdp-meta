@@ -4,14 +4,18 @@ import io
 import logging
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import uuid
 import webbrowser
 import yaml
+from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
+from typing import List
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service import jobs, pipelines, compute
 from databricks.sdk.service.pipelines import PipelineLibrary, NotebookLibrary
@@ -26,6 +30,26 @@ from databricks.labs.sdp_meta.identifiers import (
 from databricks.labs.sdp_meta.install import WorkspaceInstaller
 
 logger = logging.getLogger('databricks.labs.sdp_meta')
+
+_MANAGED_QUALITY_MIGRATION_WAITER_GRACE = timedelta(minutes=15)
+_ONBOARDING_DETAILS_PATH = Path("onboarding_job_details.json")
+
+
+def _require_successful_job_run(run, operation, run_id):
+    """The Jobs waiter accepts skipped and failed terminal runs too."""
+    state = getattr(run, "state", None)
+    if (
+        getattr(state, "life_cycle_state", None) != jobs.RunLifeCycleState.TERMINATED
+        or getattr(state, "result_state", None) != jobs.RunResultState.SUCCESS
+    ):
+        lifecycle = getattr(state, "life_cycle_state", None)
+        result = getattr(state, "result_state", None)
+        raise RuntimeError(
+            f"{operation} run_id={run_id} did not succeed "
+            f"(lifecycle={getattr(lifecycle, 'value', lifecycle) or 'UNKNOWN'}, "
+            f"result={getattr(result, 'value', result) or 'UNKNOWN'}). "
+            "Quality migration intent was retained."
+        )
 
 
 def _maybe_open_url(url: str) -> None:
@@ -133,6 +157,84 @@ def _coerce_bool(v):
     if isinstance(v, str):
         return v.strip().lower() in ("1", "true", "yes", "on")
     return bool(v)
+
+
+def _quality_migration_layers(onboarding):
+    """Return layers with an explicit full-refresh quality migration."""
+    if not isinstance(onboarding, list):
+        return []
+    return sorted({
+        layer
+        for row in onboarding
+        if isinstance(row, dict)
+        for layer in ("bronze", "silver")
+        if row.get(f"{layer}_quality_engine_migration") == "full_refresh"
+    })
+
+
+def _quality_migration_groups(onboarding):
+    """Return affected data-flow groups per full-refresh migration layer."""
+    if not isinstance(onboarding, list):
+        return {}
+    groups = {}
+    for row in onboarding:
+        if not isinstance(row, dict):
+            continue
+        group = row.get("data_flow_group")
+        if not group:
+            continue
+        for layer in ("bronze", "silver"):
+            if (
+                row.get(f"{layer}_quality_engine_migration")
+                == "full_refresh"
+            ):
+                groups.setdefault(layer, set()).add(group)
+    return {
+        layer: sorted(layer_groups)
+        for layer, layer_groups in groups.items()
+    }
+
+
+def _app_quality_migration_layers(input_params, persisted):
+    """Return only migration intent matching this App deploy target."""
+    if "quality_migration_layers" in input_params:
+        return input_params.get("quality_migration_layers") or []
+    if not isinstance(persisted, dict):
+        return []
+    layers = persisted.get("quality_migration_layers", [])
+    scope = persisted.get("quality_migration_scope")
+    if not isinstance(layers, list) or not isinstance(scope, dict):
+        return []
+
+    selected = input_params.get("layer")
+    selected_layers = (
+        ("bronze", "silver")
+        if selected == "bronze_silver"
+        else (selected,)
+    )
+    matched = []
+    for layer in selected_layers:
+        target = scope.get(layer)
+        if layer not in layers or not isinstance(target, dict):
+            continue
+        if _matches_quality_migration_target(input_params, layer, target):
+            matched.append(layer)
+    return matched
+
+
+def _matches_quality_migration_target(params, layer, target):
+    if params.get(f"onboard_{layer}_group") not in (target.get("groups") or []):
+        return False
+    uc_enabled = _coerce_bool(params.get("uc_enabled", False))
+    if uc_enabled != target.get("uc_enabled"):
+        return False
+    if not uc_enabled:
+        return params.get(f"dataflowspec_{layer}_path") == target.get("dataflowspec_path")
+    return (
+        params.get("uc_catalog_name") == target.get("uc_catalog_name")
+        and params.get(f"sdp_meta_{layer}_schema") == target.get("sdp_meta_schema")
+        and params.get(f"dataflowspec_{layer}_table") == target.get("dataflowspec_table")
+    )
 
 
 def _recover_swallowed_flag(flags: dict, bool_flag_name: str) -> None:
@@ -299,6 +401,9 @@ class OnboardCommand:
     silver_dataflowspec_path: str = None
     update_paths: bool = True
     sdp_meta_dependency: str = None
+    quality_engine_dependency: str = None
+    quality_migration_layers: List[str] = None
+    quality_migration_groups: dict = None
 
     def __post_init__(self):
         if not self.onboarding_file_path or self.onboarding_file_path == "":
@@ -388,8 +493,15 @@ class DeployCommand:
     serverless: bool = False
     dbfs_path: str = None
     sdp_meta_dependency: str = None
+    quality_engine_dependency: str = None
+    quality_migration_layers: List[str] = None
+    quality_migration_timeout_seconds: int = 10800
 
     def __post_init__(self):
+        if self.quality_migration_timeout_seconds <= 0:
+            raise ValueError(
+                "quality_migration_timeout_seconds must be greater than zero"
+            )
         if self.uc_enabled and not self.uc_catalog_name:
             raise ValueError("uc_catalog_name is required")
         if not self.serverless and not self.num_workers:
@@ -679,17 +791,37 @@ class SDPMeta:
             self.update_ws_onboarding_paths(cmd)
             self.copy_to_dbfs(cmd.onboarding_files_dir_path, cmd.dbfs_path + "/sdp_meta_conf/")
             logger.info(f"uploading to  {cmd.dbfs_path}/sdp_meta_conf complete!!!")
+        onboarded_layers = (
+            {"bronze", "silver"}
+            if cmd.onboard_layer == "bronze_silver"
+            else {cmd.onboard_layer}
+        )
+        layers = set(cmd.quality_migration_layers or []) & onboarded_layers
+        if layers:
+            # Publish the intent before dispatch. A concurrent deploy can now
+            # wait for the run, or stop safely if the run ID isn't known yet.
+            onboarding = {
+                "token": uuid.uuid4().hex,
+                "workspace_host": self._ws.config.host.rstrip("/"),
+                "run_id": None,
+                "quality_engine_dependency": cmd.quality_engine_dependency,
+            }
+            _persist_quality_migration_layers(
+                layers, onboarding_cmd=cmd, onboarding=onboarding
+            )
         created_job = self.create_onnboarding_job(cmd)
-        logger.info(f"Waiting for job to complete. job_id={created_job.job_id}")
         run = self._ws.jobs.run_now(job_id=created_job.job_id)
+        if layers:
+            _record_quality_migration_onboarding_run(layers, onboarding, run.run_id)
         msg = (
             "SDP-META Onboarding Job(job_id={}) "
-            "launched with run_id={}, Please check the job status in databricks workspace jobs tab"
+            "launched with run_id={}. Check the Databricks Jobs UI for status."
         ).format(created_job.job_id, run.run_id)
         logger.info(msg)
         job_url = f"{self._ws.config.host}/jobs/{created_job.job_id}?o={self._ws.get_workspace_id()}"
         print(
-            f"Job created successfully. job_id={created_job.job_id}, url={job_url}"
+            f"Job launched successfully. job_id={created_job.job_id}, "
+            f"run_id={run.run_id}, url={job_url}"
         )
         _maybe_open_url(f"{self._ws.config.host}/jobs/{created_job.job_id}?o={self._ws.get_workspace_id()}")
 
@@ -731,11 +863,14 @@ class SDPMeta:
         # PyPI and fails at job run time during environment install. Must
         # stay in sync with the deploy fallback in _create_sdp_meta_pipeline.
         sdp_meta_dependency = cmd.sdp_meta_dependency or f"databricks-labs-sdp-meta=={self.version}"
+        dependencies = [sdp_meta_dependency]
+        if cmd.quality_engine_dependency:
+            dependencies.append(cmd.quality_engine_dependency)
         sdp_meta_environments = [
             jobs.JobEnvironment(
                 environment_key="sdp_meta_cli_env",
                 spec=compute.Environment(client="1",
-                                         dependencies=[sdp_meta_dependency]
+                                         dependencies=dependencies
                                          )
             )
         ]
@@ -754,20 +889,26 @@ class SDPMeta:
                         entry_point="run",
                         named_parameters=named_parameters,
                     ),
-                    libraries=self._onboarding_job_libraries(sdp_meta_dependency)
+                    libraries=self._onboarding_job_libraries(*dependencies)
                     if not cmd.serverless else None,
                 ),
             ]
         )
 
-    def _onboarding_job_libraries(self, sdp_meta_dependency: str):
-        if sdp_meta_dependency.startswith("/Volumes/") or sdp_meta_dependency.endswith(".whl"):
-            return [jobs.compute.Library(whl=sdp_meta_dependency)]
-        return [
-            jobs.compute.Library(
-                pypi=compute.PythonPyPiLibrary(package=sdp_meta_dependency)
-            )
-        ]
+    def _onboarding_job_libraries(self, *dependencies: str):
+        libraries = []
+        for dependency in dependencies:
+            if dependency.startswith("/Volumes/") or dependency.endswith(
+                ".whl"
+            ):
+                libraries.append(jobs.compute.Library(whl=dependency))
+            else:
+                libraries.append(
+                    jobs.compute.Library(
+                        pypi=compute.PythonPyPiLibrary(package=dependency)
+                    )
+                )
+        return libraries
 
     def _get_onboarding_named_parameters(self, cmd: OnboardCommand):
         named_parameters = {
@@ -820,7 +961,14 @@ class SDPMeta:
         # path or any other pip-installable spec — see ``deploy()`` for the
         # resolution order (CLI flag > onboarding_job_details.json > PyPI).
         dependency = cmd.sdp_meta_dependency or f"databricks-labs-sdp-meta=={self.version}"
-        runner_notebook_py = SDP_META_RUNNER_NOTEBOOK.format(dependency=dependency).encode("utf8")
+        install_dependencies = " ".join(
+            shlex.quote(item)
+            for item in (dependency, cmd.quality_engine_dependency)
+            if item
+        )
+        runner_notebook_py = SDP_META_RUNNER_NOTEBOOK.format(
+            dependency=install_dependencies
+        ).encode("utf8")
         runner_notebook_path = f"{self._install_folder()}/init_sdp_meta_pipeline.py"
         try:
             self._ws.workspace.mkdirs(self._install_folder())
@@ -915,20 +1063,167 @@ class SDPMeta:
             raise Exception("Pipeline creation failed")
         return created.pipeline_id
 
+    def _run_managed_quality_update_job(
+        self, cmd: DeployCommand, pipeline_id: str
+    ):
+        timeout = timedelta(
+            seconds=cmd.quality_migration_timeout_seconds
+        )
+        dependency = (
+            cmd.sdp_meta_dependency
+            or f"databricks-labs-sdp-meta=={self.version}"
+        )
+        spec_tables = {}
+        groups = {}
+        if cmd.layer in ("bronze", "bronze_silver"):
+            spec_tables["bronze"] = (
+                f"{cmd.uc_catalog_name}.{cmd.sdp_meta_bronze_schema}."
+                f"{cmd.dataflowspec_bronze_table}"
+                if cmd.uc_enabled
+                else {"path": cmd.dataflowspec_bronze_path}
+            )
+            groups["bronze"] = cmd.onboard_bronze_group
+        if cmd.layer in ("silver", "bronze_silver"):
+            spec_tables["silver"] = (
+                f"{cmd.uc_catalog_name}.{cmd.sdp_meta_silver_schema}."
+                f"{cmd.dataflowspec_silver_table}"
+                if cmd.uc_enabled
+                else {"path": cmd.dataflowspec_silver_path}
+            )
+            groups["silver"] = cmd.onboard_silver_group
+        task_kwargs = {}
+        environments = None
+        if cmd.uc_enabled:
+            task_kwargs["environment_key"] = "quality_migration"
+            environments = [
+                jobs.JobEnvironment(
+                    environment_key="quality_migration",
+                    spec=compute.Environment(
+                        client="1", dependencies=[dependency]
+                    ),
+                )
+            ]
+        else:
+            node_type = self._ws.clusters.select_node_type(local_disk=True)
+            task_kwargs["new_cluster"] = compute.ClusterSpec(
+                spark_version=self._ws.clusters.select_spark_version(
+                    latest=True
+                ),
+                num_workers=1,
+                driver_node_type_id=node_type,
+                node_type_id=node_type,
+                data_security_mode=compute.DataSecurityMode.LEGACY_SINGLE_USER,
+            )
+            task_kwargs["libraries"] = self._onboarding_job_libraries(
+                dependency
+            )
+        submitted = self._ws.jobs.submit(
+            run_name=f"sdp-meta-quality-update-{pipeline_id}",
+            tasks=[
+                jobs.Task(
+                    task_key="quality_migrate",
+                    timeout_seconds=cmd.quality_migration_timeout_seconds,
+                    python_wheel_task=jobs.PythonWheelTask(
+                        package_name="databricks_labs_sdp_meta",
+                        entry_point="quality_migrate",
+                        named_parameters={
+                            "pipeline_id": pipeline_id,
+                            "spec_tables": json.dumps(spec_tables),
+                            "groups": json.dumps(groups),
+                            "timeout_seconds": str(
+                                cmd.quality_migration_timeout_seconds
+                            ),
+                        },
+                    ),
+                    **task_kwargs,
+                )
+            ],
+            environments=environments,
+        )
+        run = submitted.result(
+            timeout=timeout + _MANAGED_QUALITY_MIGRATION_WAITER_GRACE
+        )
+        _require_successful_job_run(
+            run, "Managed quality update", getattr(run, "run_id", None) or submitted.run_id
+        )
+        return run
+
+    def _await_quality_migration_onboarding(self, cmd, tracked):
+        run_ids = set()
+        for layer, onboarding in sorted(tracked.items()):
+            run_id = onboarding.get("run_id")
+            if not isinstance(run_id, int) or run_id <= 0:
+                raise RuntimeError(
+                    f"Quality migration onboarding for {layer} has no tracked run_id yet. "
+                    "Retry once onboarding has launched, or rerun onboarding if launch failed. "
+                    "Quality migration intent was retained."
+                )
+            run_ids.add(run_id)
+        for run_id in sorted(run_ids):
+            run = self._ws.jobs.wait_get_run_job_terminated_or_skipped(
+                run_id=run_id,
+                timeout=timedelta(seconds=cmd.quality_migration_timeout_seconds),
+            )
+            _require_successful_job_run(run, "Quality migration onboarding", run_id)
+
     def deploy(self, cmd: DeployCommand):
+        selected_layers = (
+            {"bronze", "silver"}
+            if cmd.layer == "bronze_silver"
+            else {cmd.layer}
+        )
+        # Read current intent after the prompts have resolved all deployment
+        # coordinates. In particular, never infer intent from a layer alone
+        # when the local file includes a target and group scope.
+        persisted = _read_onboarding_details(strict=True)
+        workspace_host = self._ws.config.host.rstrip("/")
+        local_layers, tracked = _deployment_migration_intent(
+            cmd, persisted, selected_layers, workspace_host
+        )
+        pending_migration_layers = local_layers | (
+            selected_layers & set(cmd.quality_migration_layers or [])
+        )
+        self._await_quality_migration_onboarding(cmd, tracked)
+        if not cmd.quality_engine_dependency:
+            # The App may have selected dependencies from the old spec while
+            # onboarding was pending. Use the matching onboarding selection,
+            # not the dependency from an unrelated last onboarding.
+            dependencies = {
+                onboarding["quality_engine_dependency"]
+                for onboarding in tracked.values()
+                if onboarding.get("quality_engine_dependency")
+            }
+            if len(dependencies) > 1:
+                raise ValueError("Matching migration onboardings have different quality engine dependencies; "
+                                 "deploy the layers separately or specify the dependency explicitly.")
+            if dependencies:
+                cmd.quality_engine_dependency = dependencies.pop()
         pipeline_id = self._create_sdp_meta_pipeline(cmd)
-        update_response = self._ws.pipelines.start_update(pipeline_id=pipeline_id)
+        if pending_migration_layers:
+            update_response = self._run_managed_quality_update_job(
+                cmd, pipeline_id
+            )
+            launch = f"managed quality job run_id={update_response.run_id}"
+            if local_layers:
+                _complete_quality_migrations(
+                    cmd, sorted(local_layers), expected_onboarding=tracked
+                )
+        else:
+            update_response = self._ws.pipelines.start_update(
+                pipeline_id=pipeline_id
+            )
+            launch = f"update_id={update_response.update_id}"
         msg = (
             f"sdp-meta pipeline={pipeline_id} created and launched with "
-            f"update_id={update_response.update_id}, Please check the pipeline status in "
+            f"{launch}, Please check the pipeline status in "
             "databricks workspace under workflows -> Lakeflow Spark Declarative Pipelines tab"
         )
         logger.info(msg)
+        url = f"{self._ws.config.host}/#joblist/pipelines/{pipeline_id}?o={self._ws.get_workspace_id()}/"
         print(
-            f"sdp-meta pipeline={pipeline_id} created and launched with update_id={update_response.update_id}, "
-            f"url={self._ws.config.host}/#joblist/pipelines/{pipeline_id}?o={self._ws.get_workspace_id()}/"
+            f"sdp-meta pipeline={pipeline_id} created and launched with {launch}, url={url}"
         )
-        _maybe_open_url(f"{self._ws.config.host}/#joblist/pipelines/{pipeline_id}?o={self._ws.get_workspace_id()}/")
+        _maybe_open_url(url)
 
     def _load_onboard_config(self) -> OnboardCommand:
         onboard_cmd_dict = {}
@@ -1001,16 +1296,15 @@ class SDPMeta:
         onboard_cmd_dict["update_paths"] = self._wsi._choice(
             "Update workspace/dbfs uc volume paths, unity catalog name, bronze/silver schema names in onboarding file?",
             ['True', 'False'])
-        with open("onboarding_job_details.json", "w") as oc_file:
-            json.dump(onboard_cmd_dict, oc_file, indent=4)
+        _write_onboarding_config(onboard_cmd_dict)
         cmd = OnboardCommand(**onboard_cmd_dict)
 
         return cmd
 
     def _load_deploy_config(self) -> DeployCommand:
         oc_job_details_json = None
-        if os.path.isfile("onboarding_job_details.json"):
-            with open("onboarding_job_details.json") as f:
+        if os.path.isfile(_ONBOARDING_DETAILS_PATH):
+            with open(_ONBOARDING_DETAILS_PATH) as f:
                 oc_job_details_json = f.read()
         load_from_ojd_json = False
         if oc_job_details_json:
@@ -1022,6 +1316,12 @@ class SDPMeta:
         deploy_cmd_dict = {}
         if load_from_ojd_json:
             oc_job_details_json = json.loads(oc_job_details_json)
+            deploy_cmd_dict["quality_engine_dependency"] = (
+                oc_job_details_json.get("quality_engine_dependency")
+            )
+            deploy_cmd_dict["sdp_meta_dependency"] = (
+                oc_job_details_json.get("sdp_meta_dependency")
+            )
             deploy_cmd_dict["uc_enabled"] = self._wsi._choice(
                 "Deploy SDP-META with unity catalog enabled?", ["True", "False"])
             deploy_cmd_dict["uc_enabled"] = True if deploy_cmd_dict["uc_enabled"] == "True" else False
@@ -1165,25 +1465,47 @@ class SDPMeta:
         onboard_cmd_dict["env"] = form_data.get('environment', 'prod')
         onboard_cmd_dict["import_author"] = form_data.get('author', self._wsi._short_name)
         onboard_cmd_dict["update_paths"] = True if form_data.get('update_paths') == "1" else False
+        onboard_cmd_dict["quality_engine_dependency"] = form_data.get(
+            "quality_engine_dependency"
+        )
 
         # Save to file
-        with open("onboarding_job_details.json", "w") as oc_file:
-            json.dump(onboard_cmd_dict, oc_file, indent=4)
+        _write_onboarding_config(onboard_cmd_dict)
 
         cmd = OnboardCommand(**onboard_cmd_dict)
         return cmd
 
     def _load_deploy_config_ui(self, input_params) -> DeployCommand:
         oc_job_details_json = None
-        if os.path.isfile("onboarding_job_details.json"):
-            with open("onboarding_job_details.json") as f:
-                oc_job_details_json = f.read()
+        if os.path.isfile(_ONBOARDING_DETAILS_PATH):
+            with open(_ONBOARDING_DETAILS_PATH) as f:
+                try:
+                    oc_job_details_json = json.loads(f.read())
+                except (TypeError, ValueError):
+                    oc_job_details_json = None
 
         load_from_ojd_json = _coerce_bool(input_params.get("load_from_ojd_json", False))
-        deploy_cmd_dict = {}
+        deploy_cmd_dict = {
+            "quality_engine_dependency": input_params.get(
+                "quality_engine_dependency",
+                (oc_job_details_json or {}).get("quality_engine_dependency"),
+            ),
+            "sdp_meta_dependency": input_params.get("sdp_meta_dependency")
+            or (
+                oc_job_details_json.get("sdp_meta_dependency")
+                if oc_job_details_json
+                else None
+            ),
+            # App processes share one local onboarding details file. Only
+            # inherit migration intent when its spec target and data-flow
+            # group match this deployment; otherwise one user's onboarding
+            # could force an unrelated user's pipeline through full refresh.
+            "quality_migration_layers": _app_quality_migration_layers(
+                input_params, oc_job_details_json
+            ),
+        }
 
         if load_from_ojd_json and oc_job_details_json:
-            oc_job_details_json = json.loads(oc_job_details_json)
             # The App envelope sends ``uc_enabled`` / ``serverless`` as the
             # STRINGS "1" / "0" (HTML radio button values). Python truthy-
             # checks accept both as True, but downstream ``self._ws.pipelines.
@@ -1310,7 +1632,11 @@ class SDPMeta:
             content = f.read()
 
         src_ext = os.path.splitext(cmd.onboarding_file_path)[1].lower()
-        rendered, _ = render_onboarding_template(content, src_ext, string_subs)
+        rendered, parsed = render_onboarding_template(
+            content, src_ext, string_subs
+        )
+        cmd.quality_migration_layers = _quality_migration_layers(parsed)
+        cmd.quality_migration_groups = _quality_migration_groups(parsed)
 
         if src_ext in (".yml", ".yaml"):
             rendered_basename = f"onboarding{src_ext}"
@@ -1407,6 +1733,13 @@ def onboard(sdp_meta: SDPMeta, flags: dict = None):
         if not cmd.uc_enabled:
             raise ValueError("--build-and-upload-whl requires onboarding with unity catalog enabled")
         cmd.sdp_meta_dependency = _build_and_upload_onboard_wheel(sdp_meta, cmd, flags)
+    quality_engine_dependency = _flag_value(
+        flags,
+        "quality-engine-dependency",
+        "quality_engine_dependency",
+    )
+    if quality_engine_dependency:
+        cmd.quality_engine_dependency = quality_engine_dependency
     # Only act on a real, non-empty string dependency. The isinstance() guard
     # keeps us safe in unit tests where ``cmd`` is a MagicMock (its attributes
     # auto-create truthy MagicMock values that aren't JSON-serializable).
@@ -1419,6 +1752,17 @@ def onboard(sdp_meta: SDPMeta, flags: dict = None):
         # silently fall back to `databricks-labs-sdp-meta==<version>` on PyPI
         # — exactly the failure mode that motivated this whole feature.
         _persist_dependency_to_onboarding_json(cmd.sdp_meta_dependency)
+    if (
+        isinstance(cmd.quality_engine_dependency, str)
+        and cmd.quality_engine_dependency
+    ):
+        print(
+            "Using quality-engine dependency for onboarding job: "
+            f"{cmd.quality_engine_dependency}"
+        )
+        _persist_quality_engine_dependency(
+            cmd.quality_engine_dependency
+        )
     sdp_meta.onboard(cmd)
 
 
@@ -1432,6 +1776,25 @@ def deploy(sdp_meta: SDPMeta, flags: dict = None):
     logger.info("Please answer a couple of questions to for launching SDP META deployment job")
     flags = flags or {}
     cmd = sdp_meta._load_deploy_config()
+    timeout_raw = _flag_value(
+        flags,
+        "quality-migration-timeout-seconds",
+        "quality_migration_timeout_seconds",
+    )
+    if timeout_raw is not None:
+        try:
+            timeout_seconds = int(timeout_raw)
+        except (TypeError, ValueError) as err:
+            raise ValueError(
+                "--quality-migration-timeout-seconds must be a positive "
+                "integer"
+            ) from err
+        if timeout_seconds <= 0:
+            raise ValueError(
+                "--quality-migration-timeout-seconds must be a positive "
+                "integer"
+            )
+        cmd.quality_migration_timeout_seconds = timeout_seconds
     # Resolution order for the SDP runner notebook's `%pip install` target:
     #   1. --whl-file-path=...                         (explicit override)
     #   2. --build-and-upload-whl=true                  (build+upload now)
@@ -1460,6 +1823,20 @@ def deploy(sdp_meta: SDPMeta, flags: dict = None):
         # The isinstance() check keeps unit tests with MagicMock cmd objects
         # from accidentally short-circuiting the auto-pickup path.
         cmd.sdp_meta_dependency = _read_dependency_from_onboarding_json()
+    quality_engine_dependency = _flag_value(
+        flags,
+        "quality-engine-dependency",
+        "quality_engine_dependency",
+    )
+    if quality_engine_dependency:
+        cmd.quality_engine_dependency = quality_engine_dependency
+    elif not (
+        isinstance(cmd.quality_engine_dependency, str)
+        and cmd.quality_engine_dependency
+    ):
+        cmd.quality_engine_dependency = (
+            _read_quality_engine_dependency_from_onboarding_json()
+        )
     if isinstance(cmd.sdp_meta_dependency, str) and cmd.sdp_meta_dependency:
         print(
             "Using sdp-meta dependency for SDP runner notebook "
@@ -1480,40 +1857,267 @@ def _persist_dependency_to_onboarding_json(dependency: str) -> None:
     inherits it. Silently ignored if the file is missing or unreadable —
     this is a convenience hook, not a hard contract.
     """
-    path = "onboarding_job_details.json"
-    if not os.path.isfile(path):
+    _persist_onboarding_dependency("sdp_meta_dependency", dependency)
+
+
+def _persist_quality_engine_dependency(dependency: str) -> None:
+    """Persist an optional engine package for onboarding and deployment."""
+    _persist_onboarding_dependency("quality_engine_dependency", dependency)
+
+
+def _persist_onboarding_dependency(key, dependency):
+    try:
+        with _onboarding_details_lock():
+            if not os.path.isfile(_ONBOARDING_DETAILS_PATH):
+                return
+            data = _read_onboarding_details(strict=True)
+            if data.get(key) != dependency:
+                data[key] = dependency
+                _write_onboarding_details_atomic(data)
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning("Unable to update %s with %s: %s", _ONBOARDING_DETAILS_PATH, key, exc)
+
+
+def _quality_migration_scope(onboarding_cmd, layers):
+    """Bind pending migration layers to their spec target and groups."""
+    groups = getattr(onboarding_cmd, "quality_migration_groups", {}) or {}
+    scope = {}
+    for layer in layers:
+        scope[layer] = {
+            "uc_enabled": bool(onboarding_cmd.uc_enabled),
+            "uc_catalog_name": onboarding_cmd.uc_catalog_name,
+            "sdp_meta_schema": onboarding_cmd.sdp_meta_schema,
+            "dataflowspec_table": getattr(
+                onboarding_cmd, f"{layer}_dataflowspec_table"
+            ),
+            "dataflowspec_path": getattr(
+                onboarding_cmd, f"{layer}_dataflowspec_path"
+            ),
+            "groups": groups.get(layer, []),
+        }
+    return scope
+
+
+def _persist_quality_migration_layers(layers, onboarding_cmd=None, *, onboarding=None):
+    """Persist pending migration intent scoped to its spec target."""
+    with _onboarding_details_lock():
+        data = _read_onboarding_details(strict=True)
+        normalized_layers = set(layers)
+        scope = data.get("quality_migration_scope") or {}
+        if onboarding_cmd is not None:
+            new_scope = _quality_migration_scope(onboarding_cmd, normalized_layers)
+            if onboarding is not None:
+                for target in new_scope.values():
+                    target["onboarding"] = onboarding
+                scope.update(new_scope)
+                normalized_layers.update(data.get("quality_migration_layers") or [])
+            else:
+                scope = new_scope
+        data["quality_migration_layers"] = sorted(normalized_layers)
+        if scope or "quality_migration_scope" in data:
+            data["quality_migration_scope"] = {
+                layer: target for layer, target in scope.items() if layer in normalized_layers
+            }
+        _write_onboarding_details_atomic(data)
+
+
+def _record_quality_migration_onboarding_run(layers, onboarding, run_id):
+    with _onboarding_details_lock():
+        data = _read_onboarding_details(strict=True)
+        scope = data.get("quality_migration_scope") or {}
+        changed = False
+        for layer in layers:
+            target = scope.get(layer, {})
+            if target.get("onboarding") == onboarding:
+                target["onboarding"]["run_id"] = run_id
+                changed = True
+        if changed:
+            _write_onboarding_details_atomic(data)
+
+
+def _deployment_migration_intent(cmd, data, selected_layers, workspace_host):
+    layers = selected_layers & set(data.get("quality_migration_layers") or [])
+    scope = data.get("quality_migration_scope")
+    if not isinstance(scope, dict):
+        # Older details files stored just the list of layers.
+        return layers, {}
+    matched, tracked = set(), {}
+    for layer in layers:
+        target = scope.get(layer)
+        if not isinstance(target, dict) or not _matches_quality_migration_target(
+            vars(cmd), layer, target
+        ):
+            continue
+        onboarding = target.get("onboarding")
+        if onboarding is not None:
+            if onboarding.get("workspace_host") != workspace_host:
+                continue
+            tracked[layer] = onboarding
+        matched.add(layer)
+    return matched, tracked
+
+
+def _clear_completed_quality_migration_state(
+    data, deploy_cmd, completed_layers
+):
+    """Remove only the deployed groups from persisted migration intent."""
+    layers = set(data.get("quality_migration_layers", []))
+    scope = data.get("quality_migration_scope")
+    if not isinstance(scope, dict):
+        data["quality_migration_layers"] = sorted(
+            layers - set(completed_layers)
+        )
+        return data
+
+    for layer in completed_layers:
+        target = scope.get(layer)
+        if not isinstance(target, dict):
+            layers.discard(layer)
+            continue
+        groups = target.get("groups")
+        deployed_group = getattr(
+            deploy_cmd, f"onboard_{layer}_group", None
+        )
+        if not isinstance(groups, list) or not groups:
+            layers.discard(layer)
+            scope.pop(layer, None)
+            continue
+        if deployed_group not in groups:
+            # The persisted scope belongs to a different deployment. Keep it
+            # pending instead of clearing another group's migration.
+            continue
+        remaining_groups = [
+            group for group in groups if group != deployed_group
+        ]
+        if remaining_groups:
+            target["groups"] = remaining_groups
+        else:
+            layers.discard(layer)
+            scope.pop(layer, None)
+
+    data["quality_migration_layers"] = sorted(layers)
+    data["quality_migration_scope"] = scope
+    return data
+
+
+def _complete_quality_migrations(
+    deploy_cmd, completed_layers, *, expected_onboarding=None
+) -> None:
+    """Persist completion for the groups handled by one deployment."""
+    if not completed_layers:
         return
     try:
-        with open(path) as fh:
-            data = json.load(fh)
-        if not isinstance(data, dict):
-            return
-        if data.get("sdp_meta_dependency") == dependency:
-            return
-        data["sdp_meta_dependency"] = dependency
-        with open(path, "w") as fh:
-            json.dump(data, fh, indent=4)
-    except (OSError, ValueError) as exc:
-        logger.warning("Unable to update %s with sdp_meta_dependency: %s", path, exc)
+        with _onboarding_details_lock():
+            data = _read_onboarding_details(strict=True)
+            if not data:
+                return
+            if expected_onboarding is not None:
+                # A newer onboarding may have started while this job was running.
+                scope = data.get("quality_migration_scope") or {}
+                completed_layers = [
+                    layer
+                    for layer in completed_layers
+                    if (scope.get(layer) or {}).get("onboarding")
+                    == expected_onboarding.get(layer)
+                ]
+                if not completed_layers:
+                    return
+            data = _clear_completed_quality_migration_state(
+                data, deploy_cmd, completed_layers
+            )
+            _write_onboarding_details_atomic(data)
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning(
+            "Unable to clear completed quality migrations in %s: %s",
+            _ONBOARDING_DETAILS_PATH,
+            exc,
+        )
 
 
 def _read_dependency_from_onboarding_json() -> str:
     """Return ``sdp_meta_dependency`` from local ``onboarding_job_details.json``
     if present and non-empty, else ``None``."""
-    path = "onboarding_job_details.json"
-    if not os.path.isfile(path):
-        return None
+    dep = _read_onboarding_json_value("sdp_meta_dependency")
+    return dep if isinstance(dep, str) else None
+
+
+def _read_quality_engine_dependency_from_onboarding_json() -> str:
+    """Read the persisted optional quality-engine package."""
+    return _read_onboarding_json_value("quality_engine_dependency")
+
+
+def _write_onboarding_config(config):
+    # Prompting for a new configuration is not completion of any existing
+    # migration. Keep the existing intent available to concurrent deploys.
+    with _onboarding_details_lock():
+        previous = _read_onboarding_details()
+        details = {
+            key: previous[key]
+            for key in ("quality_migration_layers", "quality_migration_scope")
+            if key in previous
+        }
+        _write_onboarding_details_atomic({**config, **details})
+
+
+def _read_onboarding_json_value(key):
+    value = _read_onboarding_details().get(key)
+    if isinstance(value, str):
+        return value if value.strip() else None
+    return value
+
+
+def _read_onboarding_details(*, strict=False):
     try:
-        with open(path) as fh:
+        with open(_ONBOARDING_DETAILS_PATH) as fh:
             data = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    dep = data.get("sdp_meta_dependency")
-    if isinstance(dep, str) and dep.strip():
-        return dep
-    return None
+        if not isinstance(data, dict):
+            raise ValueError(f"{_ONBOARDING_DETAILS_PATH} must contain a JSON object")
+        return data
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, TypeError):
+        if strict:
+            raise
+        return {}
+
+
+@contextmanager
+def _onboarding_details_lock():
+    """Serialize local read/modify/replace transactions across CLI processes."""
+    # Lock a stable sibling, never the JSON inode that replace() swaps out.
+    # Do not unlink the lockfile: another process may already be waiting on it.
+    lock_path = _ONBOARDING_DETAILS_PATH.with_suffix(".json.lock")
+    with lock_path.open("a+b") as lock_file:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            # Closing the descriptor (including on exception) releases the lock.
+            yield
+
+
+def _write_onboarding_details_atomic(data):
+    # Readers must see either the previous record or the new one; a partial
+    # JSON write could otherwise be mistaken for an absent migration.
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=_ONBOARDING_DETAILS_PATH.parent, delete=False
+    ) as fh:
+        temporary_path = Path(fh.name)
+        try:
+            json.dump(data, fh, indent=4)
+            fh.close()
+            temporary_path.replace(_ONBOARDING_DETAILS_PATH)
+        finally:
+            temporary_path.unlink(missing_ok=True)
 
 
 def _build_and_upload_wheel(sdp_meta: SDPMeta, *, uc_catalog: str,

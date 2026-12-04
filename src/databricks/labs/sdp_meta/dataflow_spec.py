@@ -13,6 +13,10 @@ from pyspark.sql.window import Window
 logger = logging.getLogger("sdp-meta")
 logger.setLevel(logging.INFO)
 
+# Persisted marker reserved for future legacy DQE policy; runtime does not
+# branch on it. Keep writing it so existing spec-table schemas stay stable.
+DQE_CONTRACT_VERSION = "v2"
+
 
 def _coerce_scd_type_to_str(payload: dict) -> dict:
     """Coerce an integer ``scd_type`` in ``payload`` to its string form.
@@ -83,6 +87,11 @@ class BronzeDataflowSpec:
     # :attr:`DataflowSpecUtils.additional_bronze_df_columns`.
     rowFilter: str
     quarantineRowFilter: str
+    # Validated, immutable quality-engine snapshot. ``None`` selects the
+    # existing legacy/standard runtime paths.
+    qualityConfig: str = None
+    # Optional marker reserved for future legacy DQE policy; not read at runtime.
+    dqeContract: str = None
 
 
 @dataclass
@@ -129,6 +138,11 @@ class SilverDataflowSpec:
     # :meth:`DataflowPipeline._get_quarantine_row_filter` helpers.
     rowFilter: str
     quarantineRowFilter: str
+    # Validated, immutable quality-engine snapshot. ``None`` selects the
+    # existing legacy/standard runtime paths.
+    qualityConfig: str = None
+    # Same reserved marker as BronzeDataflowSpec.dqeContract.
+    dqeContract: str = None
 
 
 @dataclass
@@ -324,6 +338,8 @@ class DataflowSpecUtils:
         # legacy dataflowspec rows.
         "rowFilter",
         "quarantineRowFilter",
+        "qualityConfig",
+        "dqeContract",
     ]
     additional_silver_df_columns = [
         "dataQualityExpectations",
@@ -342,6 +358,8 @@ class DataflowSpecUtils:
         # UC row-level security (issue #303). See bronze entry above.
         "rowFilter",
         "quarantineRowFilter",
+        "qualityConfig",
+        "dqeContract",
     ]
     additional_cdc_apply_changes_columns = ["flow_name", "once"]
     apply_changes_from_snapshot_api_attributes = [

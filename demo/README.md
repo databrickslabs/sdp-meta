@@ -36,6 +36,11 @@ shorter runs, debugging, and feature validation.
 - **[Silver Fanout](#silver-fanout-demo)** — produce multiple filtered Silver
   tables from one Bronze table.
 
+### Data quality
+
+- **[Standalone DQX Demo](#standalone-dqx-demo)** — run native DQX checks on
+  one Bronze feed and verify the main and quarantine outputs.
+
 ### Governance and destinations
 
 - **[Row Filter](#row-filter-demo)** — apply and validate Unity Catalog
@@ -67,7 +72,7 @@ end-to-end with no CLI setup required.
 
 | Stage | Feature |
 |-------|---------|
-| 1 | Setup — UC catalog, schemas, volume, **row-filter UDF**, config files, synthetic data |
+| 1 | Setup — UC catalog, schemas, volume, **row-filter UDF**, selected quality-engine rules, synthetic data |
 | 2 | Onboarding — JSON → DataflowSpec tables (`bronze_dataflowspec`, `silver_dataflowspec`) |
 | 3 | Pipeline creation and first run (fully automated via Databricks SDK) |
 | 4 | Validate initial Bronze + Silver tables, quarantine tables, SCD Type 2 history |
@@ -87,6 +92,8 @@ end-to-end with no CLI setup required.
 - CloudFiles (Auto Loader) ingestion with schema enforcement
 - Auto Loader schema inference, hints, additive evolution, and rescued data
 - Data quality rules: `expect_or_drop` and `expect_or_quarantine`
+- Selectable Bronze quality implementation: legacy DQE, built-in Lakeflow, or Databricks Labs DQX
+- DQX error/warning diagnostic columns and compatible dependency installation when DQX is selected
 - Quarantine tables for bad records
 - CDC with `apply_changes` (SCD Type 2)
 - Liquid clustering (`cluster_by_auto`)
@@ -116,6 +123,7 @@ The notebook is fully driven by widgets at the top — same ones the headless la
 | `uc_schema_name` | text, default `retail_data` | Schema within the catalog. Same identifier rules as above. The demo creates `<schema>_bronze`, `<schema>_silver`, `<schema>_pipeline_default` underneath. |
 | `data_source` | dropdown `dbdatagen` (default) / `github` | `dbdatagen` generates synthetic retail data with `dbldatagen` (no internet needed); `github` downloads fixed CSVs from the sdp-meta repo (requires outbound internet from the workspace). |
 | `onboarding_format` | dropdown `json` (default) / `yml` | Whether the rendered onboarding spec + silver-transformations files are written as JSON or YAML. The demo reads back the matching `demo/conf/<format>/sample_onboarding.<ext>` template. |
+| `quality_engine` | dropdown `legacy` (default) / `lakeflow` / `dqx` | Quality implementation for the standard customers, transactions, products, and stores Bronze feeds. `lakeflow` and `dqx` populate the new `bronze_quality_*` onboarding fields. Silver uses CDC and retains its existing legacy expectations. DQX is installed only when selected. |
 | `install_source` | dropdown `git_branch` (default) / `whl_file` | Where to install SDP-META from. `git_branch` runs `pip install git+https://github.com/databrickslabs/sdp-meta.git@<git_branch>`; `whl_file` runs `pip install <whl_file_path>` against a Volume / Workspace path. Use `whl_file` when validating local changes that aren't pushed yet. |
 | `whl_file_path` | text, default empty | Path to the wheel when `install_source=whl_file`, e.g. `/Volumes/<catalog>/<schema>/<volume>/databricks_labs_sdp_meta-<version>-py3-none-any.whl`. Required when `install_source=whl_file`; ignored otherwise. |
 | `validate_counts` | dropdown `false` (default) / `true` | When `true`, the final cell turns the demo into a smoke test: it asserts deterministic row counts (`bronze.orders == 7`, `bronze.iot_events == 5`, `bronze.events_inferred == 5`, snapshot tables `>= LOAD_2 size`, multi-source CDC bronze `customers_{us,eu,apac}_cdc == 5` each, silver `customers_regional == 6`) and non-empty for every demo-produced bronze / silver / quarantine table, raising a single `AssertionError` listing every failure. Use in CI / pre-release smoke runs. |
@@ -149,6 +157,7 @@ python demo/launch_interactive_demo.py \
     --install-source whl_file \
     --whl-file-path /Volumes/<catalog>/<schema>/<volume>/databricks_labs_sdp_meta-<version>-py3-none-any.whl \
     --data-source dbdatagen \
+    --quality-engine dqx \
     --validate-counts true \
     --cleanup true \
     --timeout-minutes 25
@@ -178,6 +187,7 @@ Run `python demo/launch_interactive_demo.py --help` for the full flag surface. S
 | `--build-and-upload-whl` | sets `install_source=whl_file` + `whl_file_path=<uploaded path>` | Builds the local sdp-meta wheel via `bundle_prepare_wheel` and uploads it to `/Volumes/<catalog>/<uc-schema-name>/<uc-volume-name>/`. Requires `--uc-schema-name` and `--uc-volume-name`. |
 | `--data-source` | `data_source` | `dbdatagen` (default) or `github`. |
 | `--onboarding-format` | `onboarding_format` | `json` (default) or `yml`. |
+| `--quality-engine` | `quality_engine` | `legacy` (default), `lakeflow`, or `dqx`. |
 | `--validate-counts` | `validate_counts` | `true` (default for the launcher) or `false`. When `true`, the job FAILS on row-count regression. |
 | `--cleanup` | `cleanup` | `false` (default) or `true`. Set `true` for CI runs that need to leave the workspace clean. |
 | `--timeout-minutes` | n/a (driver) | Max wall-clock for the launcher to wait on the job. Default 90; for cold workspaces with all 5 pipelines, 25-35 is comfortable. |
@@ -189,6 +199,28 @@ Each launch gets a unique, scannable name in the workspace **Job Runs** UI of th
 - **Notebook (interactive):** flip the `cleanup` widget to `true` and re-run the last cell, or call `_cleanup_demo_resources()` from a fresh cell. Both drop only per-run resources; the UC catalog is preserved.
 - **Launcher (headless):** pass `--cleanup true`. The cleanup runs as the very last cell of the demo, so it only fires on a successful end-to-end run; failed runs deliberately leave artifacts in place for debugging.
 - **Manual:** `DROP CATALOG <name> CASCADE` if you want to nuke the catalog itself (intentionally not done by the demo).
+
+---
+
+# Standalone DQX Demo
+
+Run this from the repository root with an authenticated Databricks CLI profile
+and an existing Unity Catalog catalog:
+
+```commandline
+python demo/launch_dqx_demo.py \
+    --profile <your_profile> \
+    --uc_catalog_name <your_catalog> \
+    --onboarding_file_format yaml
+```
+
+The demo pins DQX `0.17.2` and runs onboarding, a Bronze pipeline, and a
+validation task. Validation expects six valid rows and three quarantined rows:
+two with errors and one with warnings only.
+
+The launcher prints the job link and returns after submission. Open the link
+to confirm that the run and its `validate` task succeeded. The job, pipeline,
+and per-run outputs remain available for inspection.
 
 ---
 

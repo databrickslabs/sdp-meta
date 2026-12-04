@@ -187,6 +187,7 @@ integration_tests/conf/json/backward_compat_onboarding_*.json
 integration_test_output*.csv
 backward_compat_phase*.csv
 onboarding_job_details.json
+onboarding_job_details.json.lock
 
 # Local stash folder for screenshots that get copied into
 # docs/static/img/sdp-meta-app/ (see databricks_app/USER_GUIDE.md and
