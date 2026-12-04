@@ -956,6 +956,105 @@ class SanityChecksTests(unittest.TestCase):
                 errors,
             )
 
+    def test_quality_preflight_follows_resolved_bundle_target(self):
+        with _tempdir() as tmp, patch.dict(os.environ, {}, clear=True):
+            self._make_bundle(tmp, layer="bronze", with_silver=False)
+            self._write(
+                tmp / "databricks.yml",
+                "bundle: {name: t}\ntargets:\n  dev: {default: true}\n  prod: {}\n",
+            )
+            self._write(
+                tmp / "conf" / "onboarding.yml",
+                yaml.safe_dump([{
+                    "data_flow_id": "1",
+                    "data_flow_group": "g",
+                    "bronze_quality_engine": "dqx",
+                    "bronze_quality_mode": "annotate",
+                    "bronze_quality_rules_path_dev": "rules.yml",
+                    "bronze_data_quality_expectations_json_prod": "legacy.json",
+                }]),
+            )
+
+            self.assertEqual(_sdp_meta_sanity_checks(tmp), [])
+            prod_errors = _sdp_meta_sanity_checks(tmp, target="prod")
+            self.assertEqual(len(prod_errors), 2, prod_errors)
+            self.assertIn("bronze_quality_rules_path_prod", prod_errors[0])
+            self.assertIn("cannot combine with legacy quality expectations", prod_errors[1])
+
+            with patch.dict(os.environ, {"DATABRICKS_BUNDLE_ENV": "prod"}):
+                self.assertEqual(_sdp_meta_sanity_checks(tmp), prod_errors)
+                self.assertEqual(_sdp_meta_sanity_checks(tmp, target="dev"), [])
+            with patch.dict(os.environ, {"DATABRICKS_BUNDLE_TARGET": "prod"}):
+                self.assertEqual(_sdp_meta_sanity_checks(tmp), prod_errors)
+
+            self._write(
+                tmp / "databricks.yml",
+                "bundle: {name: t}\ntargets:\n  prod: {}\n",
+            )
+            self.assertEqual(_sdp_meta_sanity_checks(tmp), prod_errors)
+
+    def test_quality_preflight_checks_unselected_targets_with_their_own_files(self):
+        with _tempdir() as tmp, patch.dict(os.environ, {}, clear=True):
+            self._make_bundle(tmp, layer="bronze", with_silver=False)
+            self._write(
+                tmp / "databricks.yml",
+                yaml.safe_dump({
+                    "bundle": {"name": "t"},
+                    "targets": {
+                        "dev": {},
+                        "prod": {"variables": {"onboarding_file_name": "prod.json"}},
+                    },
+                }),
+            )
+            flow = {
+                "data_flow_id": "1",
+                "data_flow_group": "g",
+                "bronze_quality_engine": "lakeflow",
+                "bronze_quarantine_table": "quarantine",
+            }
+            self._write(
+                tmp / "conf" / "onboarding.yml",
+                yaml.safe_dump([dict(
+                    flow,
+                    bronze_quality_rules_path_dev="dev.yml",
+                    bronze_database_quarantine_dev="catalog.quarantine",
+                )]),
+            )
+            self._write(
+                tmp / "conf" / "prod.json",
+                json.dumps([dict(flow, bronze_quality_rules_path_prod="prod.json")]),
+            )
+
+            errors = _sdp_meta_sanity_checks(tmp)
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("conf/prod.json (env='prod')", errors[0])
+            self.assertIn("bronze_database_quarantine_prod", errors[0])
+            self.assertEqual(_sdp_meta_sanity_checks(tmp, target="dev"), [])
+
+    def test_quality_preflight_validates_inferred_environments_separately(self):
+        with _tempdir() as tmp, patch.dict(os.environ, {}, clear=True):
+            self._make_bundle(tmp, layer="bronze", with_silver=False)
+            flow = {
+                "data_flow_id": "1",
+                "data_flow_group": "g",
+                "bronze_quality_engine": "lakeflow",
+                "bronze_quality_rules_path_dev": "dev.yml",
+                "bronze_database_quarantine_prod_us": "catalog.quarantine",
+                "bronze_quarantine_table": "quarantine",
+            }
+            path = tmp / "conf" / "onboarding.yml"
+            self._write(path, yaml.safe_dump([flow]))
+
+            errors = _sdp_meta_sanity_checks(tmp)
+            self.assertEqual(len(errors), 2, errors)
+            self.assertIn("bronze_database_quarantine_dev", errors[0])
+            self.assertIn("bronze_quality_rules_path_prod_us", errors[1])
+
+            flow["bronze_database_quarantine_dev"] = "catalog.quarantine"
+            flow["bronze_quality_rules_path_prod_us"] = "prod.yml"
+            self._write(path, yaml.safe_dump([flow]))
+            self.assertEqual(_sdp_meta_sanity_checks(tmp), [])
+
     def test_malformed_targets_return_clean_errors(self):
         malformed_cases = (
             (

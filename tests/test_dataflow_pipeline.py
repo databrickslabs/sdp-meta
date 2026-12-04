@@ -1751,6 +1751,40 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
 
         mock_quality_writer.assert_called_once_with()
 
+    def test_quality_preflight_allows_annotation_without_quarantine(self):
+        from databricks.labs.sdp_meta.quality.validation import build_plugin_quality_config
+
+        spec_values = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_values.update(
+            dataQualityExpectations=None, cdcApplyChanges=None, quarantineTargetDetails={}
+        )
+        plugin = MagicMock()
+        plugin.plugin_package = "databricks-labs-sdp-meta"
+        plugin.plugin_version = "0.2.0"
+        plugin.engine_version = "0.17.2"
+        plugin.diagnostic_schema_fingerprint = None
+        plugin.reserved_columns.return_value = ["_errors", "_warnings", "_dq_info"]
+        config = build_plugin_quality_config(
+            engine="dqx",
+            plugin=plugin,
+            rules_path="/Volumes/config/customers.yml",
+            raw_text="[]",
+            document=[],
+            normalized_rules=[],
+            analysis_required=False,
+            target_details=spec_values["targetDetails"],
+            quarantine_target_details={},
+            engine_options={"output_mode": "annotate"},
+        )
+        spec_values["qualityConfig"] = json.dumps(config)
+        pipeline = DataflowPipeline(self.spark, BronzeDataflowSpec(**spec_values), "customers_input")
+        pipeline._validate_quality_preflight()
+
+        config["engine_options"]["output_mode"] = "quarantine"
+        pipeline.dataflowSpec.qualityConfig = json.dumps(config)
+        with self.assertRaisesRegex(ValueError, "requires complete quarantineTargetDetails"):
+            pipeline._validate_quality_preflight()
+
     @patch("databricks.labs.sdp_meta.dataflow_pipeline.DLTSinkWriter")
     def test_quality_preflight_rejects_mixed_config_before_sinks(
         self, mock_sink_writer

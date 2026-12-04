@@ -515,5 +515,42 @@ class TestV010DataflowPipelineRuntimeCompatibility(SDPFrameworkTestCase):
         mock_dp.create_auto_cdc_flow.assert_called_once()
 
 
+class TestV011DataflowSpecCompatibility(SDPFrameworkTestCase):
+    def test_existing_v011_specs_keep_legacy_quality_dispatch(self):
+        """Only qualityConfig and dqeContract are new to the v0.1.1 row shape."""
+        for layer, fixture, spec_type, added, columns in (
+            ("bronze", V0_0_10_BRONZE_ROW, BronzeDataflowSpec,
+             NEW_BRONZE_FIELDS_AT_READ, DataflowSpecUtils.additional_bronze_df_columns),
+            ("silver", V0_0_10_SILVER_ROW, SilverDataflowSpec,
+             NEW_SILVER_FIELDS_AT_READ, DataflowSpecUtils.additional_silver_df_columns),
+        ):
+            with self.subTest(layer=layer):
+                row = copy.deepcopy(fixture)
+                row.update(dict.fromkeys(set(added) - {"qualityConfig", "dqeContract"}))
+                row["rowFilter"] = "ROW FILTER main.security.region ON (region)"
+                row["quarantineRowFilter"] = "ROW FILTER main.security.audit ON (region)"
+                row["dataQualityExpectations"] = json.dumps({
+                    "expect_or_quarantine": {"required_id": "id IS NOT NULL"},
+                })
+                row["quarantineTargetDetails"] = {
+                    "database": layer, "table": "customers_quarantine",
+                }
+                original = copy.deepcopy(row)
+                spec = spec_type(**DataflowSpecUtils.populate_additional_df_cols(row, columns))
+                self.assertIsNone(spec.qualityConfig)
+                self.assertIsNone(spec.dqeContract)
+                for field in ("rowFilter", "quarantineRowFilter", "dataQualityExpectations",
+                              "quarantineTargetDetails"):
+                    self.assertEqual(getattr(spec, field), original[field])
+
+                pipeline = DataflowPipeline(self.spark, spec, "customers_input")
+                with patch.object(pipeline, "write_layer_with_dqe") as legacy, patch.object(
+                    pipeline, "write_layer_with_quality_engine"
+                ) as quality_engine:
+                    pipeline.write()
+                legacy.assert_called_once_with()
+                quality_engine.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

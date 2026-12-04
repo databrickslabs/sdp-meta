@@ -5,8 +5,8 @@ pipeline:
 
     onboarding -> SDP-META bronze pipeline (DQX adapter) -> validation
 
-The pipeline applies native DQX metadata checks and writes
-``customers_valid`` plus ``customers_quarantine``.
+The pipeline applies the same native DQX checks in two flows and writes
+``customers_annotated`` alongside ``customers_valid`` and ``customers_quarantine``.
 
 Usage:
     python demo/launch_dqx_demo.py \
@@ -169,7 +169,7 @@ class SDPMETADQXDemo(SDPMETARunner):
                 jobs.Task(
                     task_key="sdp_meta_pipeline",
                     description=(
-                        "Apply DQX and materialize valid/quarantine tables."
+                        "Apply DQX in annotation and quarantine modes."
                     ),
                     depends_on=[
                         jobs.TaskDependency(task_key="onboarding_job")
@@ -180,7 +180,7 @@ class SDPMETADQXDemo(SDPMETARunner):
                 ),
                 jobs.Task(
                     task_key="validate",
-                    description="Assert DQX routing and result counts.",
+                    description="Compare and display DQX annotation and quarantine results.",
                     depends_on=[
                         jobs.TaskDependency(task_key="sdp_meta_pipeline")
                     ],

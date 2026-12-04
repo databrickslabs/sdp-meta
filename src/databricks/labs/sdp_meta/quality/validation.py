@@ -9,8 +9,11 @@ import pyspark
 from pyspark.sql.types import BooleanType, StructType
 
 from databricks.labs.sdp_meta.quality.fields import (
+    DQX_MODES,
+    DQX_QUARANTINE,
     QUALITY_CONFIG_KEYS,
     SUPPORTED_LAKEFLOW_GROUPS,
+    annotates_dqx,
 )
 from databricks.labs.sdp_meta.quality.errors import InvalidQualityConfiguration
 from databricks.labs.sdp_meta.quality.migration import migration_fingerprint
@@ -278,6 +281,19 @@ def validate_runtime_quality_config(config):
             "qualityConfig.output_targets is missing: "
             f"{', '.join(sorted(missing_targets))}"
         )
+    if config["engine"] == "dqx":
+        mode = config["engine_options"].get("output_mode", DQX_QUARANTINE)
+        if mode not in DQX_MODES:
+            raise InvalidQualityConfiguration(
+                "DQX qualityConfig.engine_options.output_mode must be "
+                "'annotate' or 'quarantine'"
+            )
+        if annotates_dqx(config) and (
+            config["output_targets"]["quarantine"] or config["migration"] is not None
+        ):
+            raise InvalidQualityConfiguration(
+                "DQX annotation cannot configure a quarantine target or migration"
+            )
     if config["migration"] not in (
         None,
         "full_refresh",

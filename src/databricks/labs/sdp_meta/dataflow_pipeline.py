@@ -434,6 +434,8 @@ class DataflowPipeline:
         from databricks.labs.sdp_meta.quality.validation import (
             validate_runtime_quality_config,
         )
+        from databricks.labs.sdp_meta.quality.fields import annotates_dqx
+
         validate_runtime_quality_config(quality_config)
         if quality_config.get("migration") == "full_refresh":
             raise ValueError(
@@ -462,17 +464,17 @@ class DataflowPipeline:
             )
 
         quarantine_target = self._get_quarantine_target_details()
-        missing = [
-            field for field in ("database", "table")
-            if not str(quarantine_target.get(field, "")).strip()
-        ]
-        if not self.uc_enabled and not str(quarantine_target.get("path", "")).strip():
-            missing.append("path")
-        if missing:
-            raise ValueError(
-                f"Flow {self.dataflowSpec.dataFlowId} quality engine requires complete "
-                f"quarantineTargetDetails; missing: {', '.join(missing)}"
-            )
+        if not annotates_dqx(quality_config):
+            required = ("database", "table") if self.uc_enabled else ("database", "table", "path")
+            missing = [
+                field for field in required
+                if not str(quarantine_target.get(field) or "").strip()
+            ]
+            if missing:
+                raise ValueError(
+                    f"Flow {self.dataflowSpec.dataFlowId} quality engine requires complete "
+                    f"quarantineTargetDetails; missing: {', '.join(missing)}"
+                )
         configured_targets = {
             "main": self._get_target_details(),
             "quarantine": quarantine_target,

@@ -10,6 +10,8 @@ from unittest.mock import MagicMock
 
 import yaml
 
+from databricks.labs.sdp_meta.quality.onboarding_preflight import resolve_dqx_output_mode
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEMO_ROOT = REPO_ROOT / "demo"
 JSON_ONBOARDING = DEMO_ROOT / "conf" / "json" / "dqx-onboarding.template"
@@ -70,19 +72,23 @@ class DQXDemoConfigurationTests(TestCase):
         yaml_config = yaml.safe_load(YAML_ONBOARDING.read_text())
 
         rules_field = "bronze_quality_rules_path_demo"
-        self.assertTrue(
-            json_config[0].pop(rules_field).endswith(
-                "customers_checks.json"
-            )
-        )
-        self.assertTrue(
-            yaml_config[0].pop(rules_field).endswith(
-                "customers_checks.yml"
-            )
-        )
+        for json_flow, yaml_flow in zip(json_config, yaml_config, strict=True):
+            self.assertTrue(json_flow.pop(rules_field).endswith("customers_checks.json"))
+            self.assertTrue(yaml_flow.pop(rules_field).endswith("customers_checks.yml"))
         self.assertEqual(json_config, yaml_config)
         self.assertEqual(json_config[0]["source_format"], "cloudFiles")
         self.assertEqual(json_config[0]["bronze_table"], "customers_valid")
+
+    def test_demo_compares_modes_using_the_same_seed_and_rules(self):
+        split, annotated = json.loads(JSON_ONBOARDING.read_text())
+        self.assertEqual(split["source_details"], annotated["source_details"])
+        rules = "bronze_quality_rules_path_demo"
+        self.assertEqual(split[rules], annotated[rules])
+        self.assertEqual(resolve_dqx_output_mode(split, "bronze", "demo", "dqx"), "quarantine")
+        self.assertEqual(resolve_dqx_output_mode(annotated, "bronze", "demo", "dqx"), "annotate")
+        self.assertNotIn("bronze_quality_mode", annotated)
+        self.assertTrue(all("quarantine" not in key for key in annotated))
+        self.assertEqual(annotated["bronze_table"], "customers_annotated")
 
     def test_onboarding_uses_dqx_instead_of_legacy_dqe(self):
         flow = json.loads(JSON_ONBOARDING.read_text())[0]

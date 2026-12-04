@@ -4,6 +4,9 @@ QUALITY_CONFIG_FIELD = "qualityConfig"
 QUALITY_ENGINE_SUFFIX = "quality_engine"
 QUALITY_RULES_PATH_SUFFIX = "quality_rules_path"
 QUALITY_ENGINE_MIGRATION_SUFFIX = "quality_engine_migration"
+DQX_ANNOTATE = "annotate"
+DQX_QUARANTINE = "quarantine"
+DQX_MODES = (DQX_ANNOTATE, DQX_QUARANTINE)
 
 SUPPORTED_LAKEFLOW_GROUPS = (
     "expect",
@@ -42,3 +45,19 @@ def quality_rules_path_field(layer, env):
 
 def quality_migration_field(layer):
     return f"{layer}_{QUALITY_ENGINE_MIGRATION_SUFFIX}"
+
+
+def quality_mode_field(layer):
+    return f"{layer}_quality_mode"
+
+
+def annotates_dqx(config):
+    """Old snapshots without a mode retain their split output contract."""
+    if not config or config.get("engine") != "dqx":
+        return False
+    options = config.get("engine_options", {})
+    if not isinstance(options, dict):
+        from databricks.labs.sdp_meta.quality.errors import InvalidQualityConfiguration
+
+        raise InvalidQualityConfiguration("DQX qualityConfig.engine_options must be a JSON object")
+    return options.get("output_mode") == DQX_ANNOTATE

@@ -53,6 +53,7 @@ def validate_quality_configs():
     for row in rows:
         config = json.loads(row["qualityConfig"])
         assert_equal(config["engine"], "dqx")
+        assert_equal(config["engine_options"]["output_mode"], "quarantine")
         assert_equal(
             config["plugin_package"], "databricks-labs-sdp-meta"
         )
@@ -198,6 +199,36 @@ FEEDS = {
         },
     },
 }
+
+
+def validate_annotation():
+    flow_id = "release_b_dqx_customers_annotated"
+    rows = spark.table(spec_table).where(
+        f"dataFlowId = '{flow_id}'"
+    ).select("qualityConfig", "quarantineTargetDetails").collect()
+    assert_equal(len(rows), 1)
+    config = json.loads(rows[0]["qualityConfig"])
+    assert_equal(config["engine"], "dqx")
+    assert_equal(config["engine_options"]["output_mode"], "annotate")
+    assert_equal(config["output_targets"]["quarantine"], {})
+    assert not rows[0]["quarantineTargetDetails"]
+
+    table = f"{uc_catalog_name}.{bronze_schema}.quality_customers_annotated"
+    expected = FEEDS["customers"]
+    keys = expected["main"] | expected["diagnostics"].keys()
+    assert_equal(spark.table(table).count(), len(keys))
+    assert_equal(
+        rows_and_diagnostics(table),
+        {
+            key: expected["diagnostics"].get(key, {"errors": [], "warnings": []})
+            for key in keys
+        },
+    )
+    assert not spark.catalog.tableExists(f"{table}_quarantine")
+    return f"all {len(keys)} rows retained with diagnostics and no quarantine output"
+
+
+check("DQX annotation is the default without a quarantine target", validate_annotation)
 
 for feed, expected in FEEDS.items():
     check(
