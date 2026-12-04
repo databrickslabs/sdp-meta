@@ -118,6 +118,7 @@ _GOLD_AT_SCALE_TABLES = ("customers", "transactions", "products", "stores")
 # Scenario registry
 # ---------------------------------------------------------------------------
 
+
 @dataclass(frozen=True)
 class Scenario:
     name: str

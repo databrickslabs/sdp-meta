@@ -4349,7 +4349,8 @@ class BundleAddPipelineTests(unittest.TestCase):
                 self.assertEqual(snapshot(), before)
                 self.assertEqual(add_producer("returns", output=output), 0, output.getvalue())
                 self.assertEqual(gold_path.read_bytes(), before[gold_path])
-                merged_task_fragments = yaml.safe_load(pipeline_path.read_text())["resources"]["jobs"]["pipelines"]["tasks"]
+                merged_pipeline = yaml.safe_load(pipeline_path.read_text())
+                merged_task_fragments = merged_pipeline["resources"]["jobs"]["pipelines"]["tasks"]
                 fragment = next(task for task in merged_task_fragments if task["task_key"] == "gold")
                 self.assertEqual(fragment, {"task_key": "gold", "depends_on": [{"task_key": "returns_silver"}]})
                 self.assertEqual(_sdp_meta_sanity_checks(tmp), [])

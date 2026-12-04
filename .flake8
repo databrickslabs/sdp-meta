@@ -1,7 +1,8 @@
 [flake8]
 ignore = BLK100,E402,W503
-exclude = .git,__pycache__,docs/source/conf.py,old,build,dist,dist,.eggs,integration_tests/notebooks/*/*.py,demo/notebooks/*/*.py,demo/dabs/notebooks/*.py,demo/SDP_META_INTERACTIVE_DEMO.py,.venv,.databricks
-builtins = dlt,dbutils,spark,display,log_integration_test,pyspark.dbutils
+exclude = .git,__pycache__,docs/source/conf.py,old,build,dist,dist,.eggs,integration_tests/notebooks/*/*.py,demo/notebooks/*/*.py,demo/dabs/notebooks/*.py,demo/SDP_META_INTERACTIVE_DEMO.py,.venv,.venv-*,.databricks
+extend-exclude = demo_runs,node_modules
+builtins = dlt,dbutils,spark,display,displayHTML,log_integration_test,pyspark.dbutils
 max-line-length = 120
 per-file-ignores =
     integration-tests/run-integration-test.py:E501

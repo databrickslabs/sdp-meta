@@ -1494,7 +1494,9 @@ def _gold_errors_across_targets(bundle_dir, pipes, tasks, variables, doc, target
 
             def setting(key):
                 value = resolve(key)
-                return expand_gold_variables(value, resolve, (key,), bundle_target=name) if isinstance(value, str) else value
+                if isinstance(value, str):
+                    return expand_gold_variables(value, resolve, (key,), bundle_target=name)
+                return value
 
             settings = tuple(setting(key) for key in ("gold_models_path", "gold_target_schema", "uc_catalog_name"))
             rules = gold_sync_rules(bundle_dir.resolve(), doc, target_doc, resolve_variable=resolve, bundle_target=name)

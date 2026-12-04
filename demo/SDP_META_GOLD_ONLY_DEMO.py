@@ -49,15 +49,15 @@ dbutils.library.restartPython()
 # COMMAND ----------
 
 import json
-import os
+import os  # noqa: F401 (used by the shared %run helpers)
 from contextlib import contextmanager
 from hashlib import sha256
 from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4  # noqa: F401 (UUID is used by the shared %run helpers)
 
-import yaml
+import yaml  # noqa: F401 (used by the shared %run helpers)
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import NotFound
 from databricks.sdk.service.workspace import ExportFormat, ImportFormat
@@ -119,7 +119,7 @@ def _cleanup_gold_only(*, cli=None, bundle=None):
     if not isinstance(record, dict):
         raise RuntimeError(f"No verified Gold-only ownership record for {namespace} at {evidence}")
     schema_id = record.get("schema_id")
-    _verify_standalone_gold_record(record, namespace, schema_id)
+    _verify_standalone_gold_record(record, namespace, schema_id)  # noqa: F821
     _gold_only_schema(schema_id)
     deployment = _gold_only_deploy_marker(record)
     receipt_path = f"{evidence}.{record['owner']}.cleanup.json"
@@ -132,7 +132,7 @@ def _cleanup_gold_only(*, cli=None, bundle=None):
             raise RuntimeError("Invalid Gold-only deploy marker")
 
         def destroy(cli, bundle):
-            _destroy_standalone_gold_bundle(
+            _destroy_standalone_gold_bundle(  # noqa: F821
                 record, cli, bundle, receipt=receipt,
                 save_receipt=lambda data: _write_gold_only_evidence(receipt_path, data),
                 verify_schema=lambda: _gold_only_schema(schema_id),
@@ -143,11 +143,11 @@ def _cleanup_gold_only(*, cli=None, bundle=None):
         else:
             with TemporaryDirectory() as temp_dir:
                 root = Path(temp_dir)
-                retry_bundle = _prepare_standalone_gold_bundle(root, record, show_files=False)
-                destroy(_install_standalone_gold_cli(root), retry_bundle)
+                retry_bundle = _prepare_standalone_gold_bundle(root, record, show_files=False)  # noqa: F821
+                destroy(_install_standalone_gold_cli(root), retry_bundle)  # noqa: F821
 
     if _gold_only_schema(schema_id) is not None:
-        if _verify_standalone_gold_input(input_table, record["owner"]) is not None:
+        if _verify_standalone_gold_input(input_table, record["owner"]) is not None:  # noqa: F821
             try:
                 w.tables.delete(input_table)
             except NotFound:
@@ -209,7 +209,7 @@ def _create_gold_only_run():
         "principal_id": principal.id,
         "principal_name": principal.user_name,
     }
-    if not _is_demo_uuid(schema.schema_id):
+    if not _is_demo_uuid(schema.schema_id):  # noqa: F821
         raise RuntimeError(f"No valid schema ID returned for {namespace}; no fixture or bundle was created.")
     try:
         _write_gold_only_evidence(evidence, record)
@@ -230,9 +230,9 @@ if dbutils.widgets.get("cleanup_only") == "true":
 
 record = _create_gold_only_run()
 with _gold_only_stage():
-    _verify_standalone_gold_input(input_table, record["owner"])
-    _seed_standalone_gold(input_table, owner=record["owner"])
-    _verify_standalone_gold_input(input_table, record["owner"])
+    _verify_standalone_gold_input(input_table, record["owner"])  # noqa: F821
+    _seed_standalone_gold(input_table, owner=record["owner"])  # noqa: F821
+    _verify_standalone_gold_input(input_table, record["owner"])  # noqa: F821
     print(f"Input table: {input_table}")
     display(spark.table(input_table).orderBy("transaction_id"))
 
@@ -248,6 +248,7 @@ with _gold_only_stage():
 
 # COMMAND ----------
 
+
 def show_artifact(path):
     content = (bundle / path).read_text(encoding="utf-8")
     displayHTML(f"<h4>{escape(path)}</h4><pre>{escape(content)}</pre>")
@@ -257,7 +258,7 @@ with _gold_only_stage():
     artifacts = TemporaryDirectory()
 with _gold_only_stage(artifacts=artifacts):
     root = Path(artifacts.name)
-    bundle = _prepare_standalone_gold_bundle(root, record, show_files=False)
+    bundle = _prepare_standalone_gold_bundle(root, record, show_files=False)  # noqa: F821
     show_artifact("gold/specs/customer_sales.yml")
 
 # COMMAND ----------
@@ -288,13 +289,13 @@ with _gold_only_stage(artifacts=artifacts):
 # COMMAND ----------
 
 with _gold_only_stage(bundle=bundle, artifacts=artifacts):
-    cli = _install_standalone_gold_cli(root)
+    cli = _install_standalone_gold_cli(root)  # noqa: F821
 with _gold_only_stage(cli=cli, bundle=bundle, artifacts=artifacts):
     for action, options in (("validate", ()), ("deploy", ("--auto-approve",)), ("run", ("pipelines",))):
         if action == "deploy":
             _write_gold_only_evidence(_gold_only_deploy_marker(record), {"owner": record["owner"]})
         print(f"Running: databricks bundle {action} --target dev {' '.join(options)}")
-        _standalone_gold_bundle_command(cli, bundle, action, *options)
+        _standalone_gold_bundle_command(cli, bundle, action, *options)  # noqa: F821
         print(f"Completed: {action}")
 
 # COMMAND ----------
@@ -311,7 +312,7 @@ with _gold_only_stage(cli=cli, bundle=bundle, artifacts=artifacts):
 
 with _gold_only_stage(cli=cli, bundle=bundle, artifacts=artifacts):
     print(f"Gold materialized view: {output_table}")
-    _verify_standalone_gold(output_table)
+    _verify_standalone_gold(output_table)  # noqa: F821
     view = w.tables.get(output_table)
     pipeline_id = (view.properties or {}).get("pipelines.pipelineId")
     if pipeline_id:

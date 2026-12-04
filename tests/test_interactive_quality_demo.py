@@ -578,7 +578,9 @@ class InteractiveDemoOwnershipTests(TestCase):
             )
             if self.interrupt_deploy:
                 raise RuntimeError("interrupted deploy after creating pipeline")
-            self.job = SimpleNamespace(job_id=int(self.job_id), settings=SimpleNamespace(name=job_name, tags=job["tags"]))
+            self.job = SimpleNamespace(
+                job_id=int(self.job_id), settings=SimpleNamespace(name=job_name, tags=job["tags"]),
+            )
         elif action == "run":
             self.tables[self.output] = TableInfo(
                 full_name=self.output, table_type=TableType.MATERIALIZED_VIEW,
@@ -629,7 +631,10 @@ class InteractiveDemoOwnershipTests(TestCase):
     def test_stage14_partial_destroy_preserves_schemas_and_retries(self):
         self._stage14()
         self.fail_destroy = True
-        with redirect_stdout(StringIO()) as output, self.assertRaisesRegex(RuntimeError, "interrupted after deleting job"):
+        with (
+            redirect_stdout(StringIO()) as output,
+            self.assertRaisesRegex(RuntimeError, "interrupted after deleting job"),
+        ):
             self.env["_cleanup_demo_resources"]()
         self.assertNotIn("Cleanup complete", output.getvalue())
         self.assertIsNone(self.job)
