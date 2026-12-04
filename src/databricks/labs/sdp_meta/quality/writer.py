@@ -14,14 +14,16 @@ from databricks.labs.sdp_meta.quality.registry import (
     validate_plugin_snapshot,
 )
 from databricks.labs.sdp_meta.quality.errors import InvalidQualityConfiguration
+from databricks.labs.sdp_meta.quality.fields import annotates_dqx
 
 
 class QualityEngineWriter:
-    """Declare one checked view and the engine's two output tables."""
+    """Declare one checked view and the configured quality output tables."""
 
     def __init__(self, pipeline):
         self.pipeline = pipeline
         self.config = json.loads(pipeline.dataflowSpec.qualityConfig)
+        self.annotate = annotates_dqx(self.config)
         self.plugin = self._resolve_plugin()
         self.checked_view_name = f"{pipeline.view_name}_quality_checked"
 
@@ -88,6 +90,8 @@ class QualityEngineWriter:
 
         def main_table():
             checked = dp.read_stream(self.checked_view_name)
+            if self.annotate:
+                return checked
             main_input = self.plugin.get_main_input(checked)
             return main_input.drop(*self.plugin.reserved_columns())
 
@@ -159,7 +163,8 @@ class QualityEngineWriter:
         )
 
     def write(self):
-        """Declare the checked view before both consuming tables."""
+        """Declare the checked view before its consuming tables."""
         self._checked_view()
         self._main_table()
-        self._quarantine_table()
+        if not self.annotate:
+            self._quarantine_table()

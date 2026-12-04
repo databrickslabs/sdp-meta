@@ -38,8 +38,8 @@ shorter runs, debugging, and feature validation.
 
 ### Data quality
 
-- **[Standalone DQX Demo](#standalone-dqx-demo)** — run native DQX checks on
-  one Bronze feed and verify the main and quarantine outputs.
+- **[Standalone DQX Demo](#standalone-dqx-demo)** — compare annotation and
+  quarantine in two Bronze flows reading the same customers feed.
 
 ### Governance and destinations
 
@@ -105,6 +105,7 @@ end-to-end with no CLI setup required.
 - `dp.create_sink` — write to external Delta destinations
 - **Multi-source AUTO CDC** — N `dp.create_auto_cdc_flow` calls against one streaming silver target, with per-flow `source_format` / `source_details` / `select_exp` normalizing each region's raw column shape before the merge (Stage 11)
 - `bronze_row_filter` / `silver_row_filter` — UC Row-Level Security via `ROW FILTER` (Stage 12)
+- Native SDP SQL Gold — no Gold DataflowSpec; a separate SQL pipeline reads published Silver and derives Gold-to-Gold ordering (Stage 13)
 - All Lakeflow Spark Declarative Pipelines created with `serverless=True`
 
 ## Prerequisites
@@ -124,10 +125,11 @@ The notebook is fully driven by widgets at the top — same ones the headless la
 | `data_source` | dropdown `dbdatagen` (default) / `github` | `dbdatagen` generates synthetic retail data with `dbldatagen` (no internet needed); `github` downloads fixed CSVs from the sdp-meta repo (requires outbound internet from the workspace). |
 | `onboarding_format` | dropdown `json` (default) / `yml` | Whether the rendered onboarding spec + silver-transformations files are written as JSON or YAML. The demo reads back the matching `demo/conf/<format>/sample_onboarding.<ext>` template. |
 | `quality_engine` | dropdown `legacy` (default) / `lakeflow` / `dqx` | Quality implementation for the standard customers, transactions, products, and stores Bronze feeds. `lakeflow` and `dqx` populate the new `bronze_quality_*` onboarding fields. Silver uses CDC and retains its existing legacy expectations. DQX is installed only when selected. |
+| `dqx_output_mode` | dropdown `annotate` (default) / `quarantine` | `annotate` requires an SDP-META build with annotation support and keeps diagnostics in Bronze. `quarantine` also works with older DQX-capable builds and writes flagged rows to a separate table. Start a fresh demo run when switching modes. Other engines ignore this widget. |
 | `install_source` | dropdown `git_branch` (default) / `whl_file` | Where to install SDP-META from. `git_branch` runs `pip install git+https://github.com/databrickslabs/sdp-meta.git@<git_branch>`; `whl_file` runs `pip install <whl_file_path>` against a Volume / Workspace path. Use `whl_file` when validating local changes that aren't pushed yet. |
 | `whl_file_path` | text, default empty | Path to the wheel when `install_source=whl_file`, e.g. `/Volumes/<catalog>/<schema>/<volume>/databricks_labs_sdp_meta-<version>-py3-none-any.whl`. Required when `install_source=whl_file`; ignored otherwise. |
 | `validate_counts` | dropdown `false` (default) / `true` | When `true`, the final cell turns the demo into a smoke test: it asserts deterministic row counts (`bronze.orders == 7`, `bronze.iot_events == 5`, `bronze.events_inferred == 5`, snapshot tables `>= LOAD_2 size`, multi-source CDC bronze `customers_{us,eu,apac}_cdc == 5` each, silver `customers_regional == 6`) and non-empty for every demo-produced bronze / silver / quarantine table, raising a single `AssertionError` listing every failure. Use in CI / pre-release smoke runs. |
-| `cleanup` | dropdown `false` (default) / `true` | When `true`, the cleanup cell at the bottom drops every per-run resource the demo created: pipelines (main / snapshot / sink / multi-source CDC / schema inference), runner notebooks (`runner_notebook_path`, `snapshot_runner_path`), and per-run schemas (`<schema>_bronze`, `<schema>_silver`, `<schema>_pipeline_default`, `<schema>` itself — including its config volume). The user-supplied UC catalog is **intentionally preserved** because it's shared across runs. |
+| `cleanup` | dropdown `false` (default) / `true` | When `true`, the cleanup cell verifies recorded schema and pipeline ownership before removing per-run resources. Gold has separate ownership checks and its schema is dropped only when empty. The user-supplied UC catalog is always preserved. |
 
 ## Option A — Run interactively in the workspace
 
@@ -147,7 +149,50 @@ The notebook is fully driven by widgets at the top — same ones the headless la
 
 ## Option B — Run headless via the launcher (CI-friendly)
 
-`demo/launch_interactive_demo.py` uploads the demo notebook (and the sibling `demo/conf/<fmt>/sample_onboarding.<ext>` files, so the workspace-co-located lookup always works), submits a one-time serverless job that runs it, prints + opens the run-page URL in your browser immediately so you can watch it live, and waits for completion. On failure it still surfaces the run URL in the summary — no traceback hunting required.
+`demo/launch_interactive_demo.py` uploads the demo notebook, sibling
+`demo/conf/` files, and shared `demo/gold/models/*.sql`, submits a one-time
+serverless job, opens its run page, and waits for completion. The same Gold SQL
+files are used by the DAB Gold scenario, preventing the two demos from drifting.
+
+With `gold_enabled=true`, Stage 14 runs a second, standalone Gold pipeline.
+It seeds four transactions in a Unity Catalog table in the run's config schema,
+scaffolds a Gold-only bundle, and shows the YAML brief and checked-in reviewed
+SQL. The notebook downloads a pinned Databricks CLI release from GitHub,
+deploys and runs the generated bundle as the notebook identity, and verifies
+the exact `customer_sales` rows: `C001 → 2`, `C002 → 1`, `C003 → 1`. This stage
+does not consume any SDP-META Bronze or Silver outputs or call an LLM.
+With cleanup on, it destroys the standalone bundle after verification; otherwise
+the result stays available in the run's config schema.
+
+For a customer walkthrough that skips the full demo, add `--gold-only`:
+
+```commandline
+python demo/launch_interactive_demo.py --profile <your_profile> --gold-only \
+    --uc-catalog-name <your_catalog> --build-and-upload-whl \
+    --uc-schema-name <wheel_volume_schema> --uc-volume-name sdp_meta_wheels
+```
+
+The Gold-only notebook shows the four source rows, the YAML brief, reviewed
+SQL, bundle resources, deployment progress, and the verified materialized
+view in separate steps. It needs no Bronze or Silver setup. You can also
+reuse a wheel with `--install-source whl_file --whl-file-path <volume_path>`.
+For guidance on organizing, testing, and refreshing multiple models, see
+[Run Gold at scale](../docs/docs/guides/gold-at-scale.md).
+
+With `--cleanup true`, Gold-only attempts cleanup even if deployment, refresh,
+or verification fails. To clean up a retained run or retry incomplete cleanup,
+use the original workspace identity, catalog, resolved demo schema, and wheel:
+
+```commandline
+python demo/launch_interactive_demo.py --gold-only --cleanup-only \
+    --profile <your_profile> --uc-catalog-name <your_catalog> \
+    --uc-schema-name <original_demo_schema> \
+    --install-source whl_file --whl-file-path <original_wheel_path>
+```
+
+For runs launched with `--build-and-upload-whl`, use the demo schema and wheel
+path printed by the launcher, not the wheel staging schema. Cleanup never
+adopts a schema without a matching ownership record.
 
 ```commandline
 # CI smoke run — assert row counts and tear down every per-run resource
@@ -158,6 +203,7 @@ python demo/launch_interactive_demo.py \
     --whl-file-path /Volumes/<catalog>/<schema>/<volume>/databricks_labs_sdp_meta-<version>-py3-none-any.whl \
     --data-source dbdatagen \
     --quality-engine dqx \
+    --dqx-output-mode annotate \
     --validate-counts true \
     --cleanup true \
     --timeout-minutes 25
@@ -188,6 +234,8 @@ Run `python demo/launch_interactive_demo.py --help` for the full flag surface. S
 | `--data-source` | `data_source` | `dbdatagen` (default) or `github`. |
 | `--onboarding-format` | `onboarding_format` | `json` (default) or `yml`. |
 | `--quality-engine` | `quality_engine` | `legacy` (default), `lakeflow`, or `dqx`. |
+| `--dqx-output-mode` | `dqx_output_mode` | `annotate` (default) or `quarantine`; applies only with `--quality-engine dqx`. |
+| `--gold-enabled` | `gold_enabled` | `true` (default) runs integrated and standalone Gold; `false` skips both. |
 | `--validate-counts` | `validate_counts` | `true` (default for the launcher) or `false`. When `true`, the job FAILS on row-count regression. |
 | `--cleanup` | `cleanup` | `false` (default) or `true`. Set `true` for CI runs that need to leave the workspace clean. |
 | `--timeout-minutes` | n/a (driver) | Max wall-clock for the launcher to wait on the job. Default 90; for cold workspaces with all 5 pipelines, 25-35 is comfortable. |
@@ -196,8 +244,19 @@ Each launch gets a unique, scannable name in the workspace **Job Runs** UI of th
 
 ## Cleanup
 
+Choose a fresh `uc_schema_name` for a new interactive run. The notebook only reuses existing schemas when their Unity Catalog IDs match the run's ownership record in the config volume. A name already used by another run's Gold schema (for example, `retail_gold` for `retail`) is not available as a new run name. Legacy or incomplete runs without a verified record are left for manual review.
+
+For each non-Gold pipeline, the notebook verifies the recorded ID, role, workspace, target, and ownership token. It never uses a name-only match or a legacy bare pipeline ID. If cleanup cannot verify or delete a recorded non-Gold pipeline, it keeps the config volume and its ownership records for review or retry.
+
+For integrated Gold, cleanup removes only verified demo materialized views
+and does not force-drop the Gold schema. For the standalone bundle in
+Stage 14, cleanup uses the deployment record to destroy the Gold job and
+pipeline before removing the demo schemas. If verification or destruction
+fails, the notebook reports cleanup as failed and preserves the ownership
+records for retry.
+
 - **Notebook (interactive):** flip the `cleanup` widget to `true` and re-run the last cell, or call `_cleanup_demo_resources()` from a fresh cell. Both drop only per-run resources; the UC catalog is preserved.
-- **Launcher (headless):** pass `--cleanup true`. The cleanup runs as the very last cell of the demo, so it only fires on a successful end-to-end run; failed runs deliberately leave artifacts in place for debugging.
+- **Launcher (headless):** pass `--cleanup true` to run final cleanup after validation. If the run fails earlier, resources may remain for diagnosis. Stage 14 attempts to clean up its own bundle if it fails with cleanup enabled.
 - **Manual:** `DROP CATALOG <name> CASCADE` if you want to nuke the catalog itself (intentionally not done by the demo).
 
 ---
@@ -214,9 +273,14 @@ python demo/launch_dqx_demo.py \
     --onboarding_file_format yaml
 ```
 
-The demo pins DQX `0.17.2` and runs onboarding, a Bronze pipeline, and a
-validation task. Validation expects six valid rows and three quarantined rows:
-two with errors and one with warnings only.
+The demo pins DQX `0.17.2` and applies the same checks to the same eight source
+rows in two Bronze flows. Open the `validate` notebook output to see the
+diagnostic columns and counts side by side:
+
+- `customers_annotated` retains all eight rows: five clean, two with errors,
+  and one with warnings only. There is no quarantine target for this flow.
+- `customers_valid` has six error-free rows, including the warning-only row.
+  `customers_quarantine` has three flagged rows, including that same warning-only row.
 
 The launcher prints the job link and returns after submission. Open the link
 to confirm that the run and its `validate` task succeeded. The job, pipeline,
@@ -817,16 +881,18 @@ End-to-end demo for the new `databricks labs sdp-meta bundle-*` CLI commands. On
 
 > For the full CLI reference (every prompt, every variable, every recipe, the full flag surface, and how to extend the runner notebook for snapshot / CDC / custom transforms), see [`DAB_README.md`](../DAB_README.md) at the repo root. This demo section is the *runnable* walkthrough; `DAB_README.md` is the *reference*.
 
-The demo supports six scenarios via `--scenario`:
+Select a demo with `--scenario`:
 
 | Scenario | Source | Pipeline mode |
 | --- | --- | --- |
 | `cloudfiles` | UC volume CSVs (Customers / Transactions / Products / Stores) | `split` (separate bronze + silver SDP Pipelines) |
 | `cloudfiles_combined` | Same data, same recipe | `combined` (bronze + silver in **one** SDP Pipeline) |
-| `kafka` | Kafka topic list at `demo/dab_template_demo/topics/kafka_topics.txt` | `split` |
-| `eventhub` | Event Hub namespace + topic list | `split` |
+| `gold` | UC volume Customers + Transactions | split Bronze/Silver followed by native SDP SQL Gold |
+| `gold_at_scale` | Distributed, deterministic retail Parquet fixtures | one SDP-META Bronze/Silver task followed by a separate native SQL Gold task |
+| `kafka` | Kafka topic list at `demo/dab_template_demo/topics/kafka_topics.txt` | bronze-only |
+| `eventhub` | Event Hub namespace + topic list | `combined` |
 | `delta` | Existing UC delta tables | `split` |
-| `all` | Runs all of the above sequentially into separate `demo_runs/<scenario>/` dirs | varies |
+| `all` | Scaffolds scenarios sequentially; select `gold_at_scale` explicitly for live deployment | varies |
 
 ### Prerequisites
 
@@ -835,6 +901,48 @@ The demo supports six scenarios via `--scenario`:
 - Python 3.10+ with `pip install "PyYAML>=6.0" setuptools databricks-sdk wheel`.
 
 > No PySpark or Delta Spark install is needed — STAGES 1-5 are pure Python and shell out to the `databricks` CLI; STAGE 6 runs the actual workload on Databricks compute.
+
+### Run Bronze/Silver → Gold at scale
+
+The setup job writes the Bronze and Silver DataflowSpecs. A single Lakeflow
+Job then runs four dependent tasks:
+`generate_inputs` → `bronze_silver` → `gold` → `verify_outputs`.
+The combined `bronze_silver` task uses SDP-META; `gold` runs a separate
+native SQL pipeline only after Bronze/Silver succeeds. Serverless Spark
+generates the inputs in Unity Catalog without uploading data from your laptop.
+The final task verifies Bronze/Silver counts, the per-key counts in all four
+Gold models, and revenue totals.
+
+```commandline
+python demo/launch_dab_template_demo.py --scenario gold_at_scale \
+    --profile <your_profile> --uc-catalog-name <your_catalog> \
+    --uc-schema gold_scale_demo --uc-volume demo_files \
+    --transaction-rows 1000000 --fixture-partitions 32 \
+    --apply-prepare-wheel --apply-deploy
+```
+
+Omit both `--apply-*` flags to inspect the generated bundle offline, or
+replace `--apply-prepare-wheel` with `--staged-wheel <volume-wheel-path>` to
+reuse a compatible wheel. Use a dedicated demo schema: rerunning the same
+bundle in that schema overwrites its fixtures and fully refreshes both
+pipelines.
+
+For side-by-side runs, pass a different `--bundle-name-suffix` for each
+deployment, or use `--unique-bundle-name` for a fresh deployment each time.
+You can keep the same `--uc-schema` and `--uc-volume` arguments: the launcher
+derives a separate Unity Catalog schema for each new bundle name, with its own
+DataflowSpecs and volume for fixtures and staged config, plus separate Bronze,
+Silver, and Gold schemas. Stage 1 prints the resolved names. If different
+users or workspaces share a catalog, use distinct suffixes or base schemas.
+
+This demo exercises distributed processing and task orchestration; it does
+not benchmark incremental refresh or establish production throughput.
+
+The launcher leaves the job and outputs available for inspection. To remove
+the deployment, run `databricks bundle destroy --target dev --profile <your_profile>`
+from the generated bundle directory. Unity Catalog schemas, volumes, and
+retained tables created for the demo are separate from the bundle; remove
+those only if they were dedicated to this run.
 
 ### Steps
 

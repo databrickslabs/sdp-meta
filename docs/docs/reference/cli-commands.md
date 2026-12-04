@@ -24,6 +24,10 @@ All SDP-META operations are available through the Databricks Labs CLI extension.
 | `bundle-add-flow` | Add a new flow to an existing bundle from UC, Volumes, Kafka topics, or CSV inventory |
 | `bundle-add-pipeline` | Add an independently configured pipeline topology and job wiring |
 | `bundle-validate` | Validate bundle configuration (enforces `sdp_meta_dependency` is set) |
+| `bundle-init-gold` | Scaffold a standalone Gold bundle for existing Unity Catalog inputs |
+| `bundle-add-gold` | Add Gold to an existing SDP-META bundle and wait for its Silver producers |
+| `gold-init` | Scaffold a Gold model YAML contract locally without credentials |
+| `gold-validate` | Validate a Gold model YAML contract locally without credentials |
 | `mcp` | Start the MCP server (stdio transport) |
 
 ## `onboard`
@@ -134,6 +138,59 @@ ownership conflict must be repaired before another pipeline can be added.
 Dry-run performs the same preflight checks without writing files; it returns a
 non-zero result when the requested group has no onboarding rows or the merged
 topology would be invalid.
+
+## `bundle-init-gold` and `bundle-add-gold`
+
+Use `bundle-init-gold --name <bundle> --catalog <output-catalog> --schema
+<output-schema>` for an independent Gold pipeline over existing tables. The
+bundle contains no Bronze, Silver, onboarding job, or SDP-META runtime wheel.
+Use `bundle-add-gold --bundle-dir <path>` to wire Gold after Silver producers
+already managed in an SDP-META bundle. Both scaffold locally without credentials.
+See the [standalone quickstart](../guides/gold-standalone.md) or
+[Gold after SDP-META Silver](../guides/gold-integrated.md) for a complete example.
+
+## `gold-init`
+
+Create `gold/specs/<name>.yml` from input names, the output grain, and
+plain-language business logic. Run from your bundle directory or pass
+`--bundle-dir <path>`.
+
+```bash
+databricks labs sdp-meta gold-init \
+  --name customer_profitability \
+  --silver-inputs customers,transactions,refunds \
+  --grain customer_id \
+  --description "For each customer, sum settled sales less posted refunds; keep customers with no sales."
+```
+
+Use `--gold-inputs <upstream_model>[,...]` to declare existing Gold models
+as inputs instead of, or alongside, Silver tables. Use `--uc-inputs
+<catalog.schema.table>[,...]` for fully qualified Unity Catalog sources.
+If the bundle uses a non-default `gold_models_path`, pass the same
+bundle-relative path to `gold-init` and `gold-validate` with `--model-dir`.
+For a hand-written SQL
+model, pass `--mode bring_your_own`; the description is then optional.
+The command refuses to overwrite an existing spec and does not create SQL or
+modify bundle configuration.
+
+## `gold-validate`
+
+Validate a Gold YAML contract before authoring a model. After authoring,
+add `--require-model=true` to also check that the declared native SQL file
+exists under the bundle root.
+
+```bash
+databricks labs sdp-meta gold-validate \
+  --spec gold/specs/customer_profitability.yml \
+  --bundle-dir . \
+  --require-model=true
+```
+
+`--spec` is relative to the current directory unless absolute. `--bundle-dir`
+defaults to the current directory. Invalid specs or missing required model
+files exit with status 2. This command does not parse the model SQL, execute
+tests, or validate the bundle's pipeline and job wiring. Use `bundle-validate`
+for bundle checks. Existing Gold SQL bundles do not need a YAML spec.
 
 ## `bundle-validate`
 
