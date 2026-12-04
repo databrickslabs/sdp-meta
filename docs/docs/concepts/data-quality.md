@@ -15,8 +15,9 @@ SDP-META has three quality paths:
 - the optional built-in DQX engine, with additional external engines
   discoverable through the quality-engine SPI.
 
-New flows should use the opt-in path. It uses valid-rule semantics, emits
-structured diagnostics, and produces disjoint main and quarantine outputs.
+For new flows, use the Lakeflow engine for SQL expectations or DQX for
+native DQX checks. Lakeflow quarantine produces disjoint main and quarantine
+outputs; DQX can instead keep diagnostics in the main table.
 
 ## Opt-in Lakeflow engine
 
@@ -101,52 +102,12 @@ file; the default `none` retains the legacy example.
 
 ## DQX adapter
 
-Install SDP-META with its optional DQX dependency:
+Use DQX to keep all checked rows and diagnostics in one main table
+(`annotate`, the default for new flows without quarantine settings), or
+write flagged rows to a separate table (`quarantine`).
 
-```text
-pip install "databricks-labs-sdp-meta[dqx]"
-```
-
-Then configure `<layer>_quality_engine: dqx` and reference a native DQX
-JSON/YAML list of checks. The adapter applies checks once through
-`apply_checks_by_metadata`, sends rows without errors to the main output, and
-sends rows with errors or warnings to quarantine. Warning-only rows therefore
-appear in both outputs. The main table drops DQX-owned `_errors`, `_warnings`,
-and `_dq_info` columns when present. Quarantine always retains `_errors` and
-`_warnings`; `_dq_info` is check-dependent and appears only for checks that
-produce supplemental information.
-
-SDP-META applies DQX to streaming inputs, so use row-level checks such as
-`is_not_null`. Dataset-level checks such as `is_unique`, `is_aggr_*`,
-`foreign_key`, and `compare_datasets` are rejected at onboarding and when
-applying previously onboarded rules to a stream. Run dataset-level checks
-separately on batch data.
-
-The DAB template installs DQX and scaffolds DQX-native rules when
-`quality_engine=dqx`.
-
-The Databricks App defaults to the running SDP-META release's `dqx` extra,
-which provides a supported DQX version and pandas. The App skips the extra
-for confirmed Lakeflow-only deployments, but uses it as a fallback if it
-cannot inspect all selected DataflowSpecs and has no override or saved
-dependency. To override the default and still use DQX, set
-`SDP_META_QUALITY_ENGINE_DEPENDENCY` to one of these values:
-
-- a `databricks-labs-dqx` requirement bounded inside the supported range,
-  such as `databricks-labs-dqx>=0.14,<=0.17.2` or an exact pin like
-  `databricks-labs-dqx==0.17.2`;
-- a `databricks_labs_dqx-<version>-*.whl` path or URL (query strings such as
-  signed-URL tokens are allowed) whose version is in the supported range;
-- the `databricks-labs-sdp-meta[dqx]` extra pinned to the App's own SDP-META
-  version, such as
-  `databricks-labs-sdp-meta[dqx]==0.2.0` or
-  `databricks-labs-sdp-meta[dqx] @ file:///Volumes/.../databricks_labs_sdp_meta-0.2.0-py3-none-any.whl`.
-
-Unpinned, open-ended, or contradictory DQX requirements (such as
-`==0.16,!=0.16`), versions outside the range, requirements with environment
-markers, direct references whose wheel belongs to a different package, bare
-wheel paths with an `[extras]` suffix, and any other value leave `dqx`
-unavailable in the App.
+- [Configure DQX](./data-quality/dqx.md)
+- [Deploy DQX with bundles or the Databricks App](./data-quality/dqx-deployment.md)
 
 ## External quality-engine plugins
 
@@ -208,8 +169,8 @@ pipeline logs an error naming the missing field, skips the quarantine output,
 and keeps the main output. This applies to both pre-upgrade and re-onboarded
 rows. To enable quarantine, set the table name and re-onboard.
 
-This compatibility behavior applies to legacy expectations only. Explicit
-quality-engine configurations still require a valid quarantine target.
+This compatibility behavior applies to legacy expectations only. Quality
+engine configurations that use quarantine require a valid target.
 Onboarding writes `v2` to the nullable `dqeContract` spec-table column to
 reserve a marker for future legacy DQE policy. Runtime does not read it, so
 it does not change the missing-table behavior for legacy expectations.

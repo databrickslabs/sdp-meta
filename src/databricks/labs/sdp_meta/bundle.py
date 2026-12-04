@@ -41,6 +41,7 @@ from databricks.labs.sdp_meta.identifiers import (
     validate_source_format,
     validate_uc_identifier,
 )
+from databricks.labs.sdp_meta.quality.fields import quality_rules_path_field
 from databricks.labs.sdp_meta.quality.onboarding_preflight import (
     collect_quality_configuration_errors,
 )
@@ -1536,6 +1537,35 @@ def _gold_enabled_or_standalone(variables):
     return _var_default(variables, "gold_enabled") is True or _var_default(variables, "layer") == "gold"
 
 
+def _onboarding_quality_environments(rows: List[Dict[str, Any]]) -> List[str]:
+    """Find explicit environment suffixes when the bundle has no target names."""
+    prefixes = tuple(
+        prefix
+        for layer in ("bronze", "silver")
+        for prefix in (
+            quality_rules_path_field(layer, ""),
+            f"{layer}_data_quality_expectations_json_",
+            f"{layer}_database_quarantine_",
+            f"{layer}_catalog_quarantine_",
+            f"{layer}_quarantine_table_path_",
+            f"{layer}_database_",
+        )
+    )
+    environments = set()
+    for row in rows:
+        for field_name in row:
+            if not isinstance(field_name, str):
+                continue
+            for prefix in prefixes:
+                # The quarantine database prefix must match before the main one.
+                if field_name.startswith(prefix):
+                    suffix = field_name[len(prefix):]
+                    if suffix:
+                        environments.add(suffix)
+                    break
+    return sorted(environments)
+
+
 def _sdp_meta_sanity_checks(
     bundle_dir: Path,
     target: Optional[str] = None,
@@ -1694,98 +1724,97 @@ def _sdp_meta_sanity_checks(
         except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
             return errors + [f"Invalid standalone Gold resources: {exc}"]
 
-    onboarding_file_name = _default("onboarding_file_name")
-    groups_in_file = set()
-    onboarding_flows: List[Dict[str, Any]] = []
-    if not onboarding_file_name:
-        errors.append("variables.yml: `onboarding_file_name` has no default value")
-    else:
-        onboarding_path = conf_dir / onboarding_file_name
+    onboarding_by_file: Dict[Optional[str], List[Dict[str, Any]]] = {}
+
+    def _onboarding_flows(file_name: Optional[str]) -> List[Dict[str, Any]]:
+        if file_name in onboarding_by_file:
+            return onboarding_by_file[file_name]
+        flows: List[Dict[str, Any]] = []
+        onboarding_by_file[file_name] = flows
+        if not file_name:
+            errors.append("variables.yml: `onboarding_file_name` has no default value")
+            return flows
+
+        onboarding_path = conf_dir / file_name
+        rel = onboarding_path.relative_to(bundle_dir)
         if not onboarding_path.is_file():
             errors.append(
-                f"Onboarding file {onboarding_path.relative_to(bundle_dir)} "
-                f"referenced by variables.yml is missing"
+                f"Onboarding file {rel} referenced by variables.yml is missing"
             )
-        else:
-            try:
-                onboarding_doc = _load_yaml_or_json(onboarding_path)
-            except (yaml.YAMLError, json.JSONDecodeError) as exc:
-                errors.append(
-                    f"{onboarding_path.relative_to(bundle_dir)}: invalid "
-                    f"{onboarding_path.suffix} ({exc})"
-                )
-                onboarding_doc = None
+            return flows
+        try:
+            onboarding_doc = _load_yaml_or_json(onboarding_path)
+        except (yaml.YAMLError, json.JSONDecodeError) as exc:
+            errors.append(f"{rel}: invalid {onboarding_path.suffix} ({exc})")
+            return flows
+        if onboarding_doc is None:
+            return flows
+        if not isinstance(onboarding_doc, list):
+            errors.append(f"{rel}: expected a list of flow dicts at the top level")
+            return flows
 
-            if onboarding_doc is not None:
-                if not isinstance(onboarding_doc, list):
-                    errors.append(
-                        f"{onboarding_path.relative_to(bundle_dir)}: expected a list "
-                        "of flow dicts at the top level"
-                    )
-                else:
-                    onboarding_flows = [
-                        flow for flow in onboarding_doc
-                        if isinstance(flow, dict)
-                    ]
-                    groups_in_file = {
-                        flow.get("data_flow_group")
-                        for flow in onboarding_flows
-                    }
-                    placeholder_hits = _find_edit_me_placeholders(onboarding_doc)
-                    rel = onboarding_path.relative_to(bundle_dir)
-                    for flow_id, dotted_field, value in placeholder_hits:
-                        errors.append(
-                            f"{rel}: flow data_flow_id={flow_id!r} field "
-                            f"`{dotted_field}` is still the placeholder "
-                            f"{value!r}. Replace it with a real value before "
-                            "deploying."
-                        )
-                    quality_errors = collect_quality_configuration_errors(
-                        onboarding_doc,
-                        env=None,
-                        uc_enabled=True,
-                        supported_engines=available_quality_engines(),
-                    )
-                    errors.extend(
-                        f"{rel}: {message}" for message in quality_errors
-                    )
+        flows.extend(flow for flow in onboarding_doc if isinstance(flow, dict))
+        for flow_id, dotted_field, value in _find_edit_me_placeholders(onboarding_doc):
+            errors.append(
+                f"{rel}: flow data_flow_id={flow_id!r} field "
+                f"`{dotted_field}` is still the placeholder "
+                f"{value!r}. Replace it with a real value before deploying."
+            )
+        return flows
 
-                    if _default("gold_enabled") is True:
-                        expected_silver_database = (
-                            f"{_default('uc_catalog_name')}."
-                            f"{_default('silver_target_schema')}"
-                        )
-                        for flow in onboarding_doc:
-                            if not isinstance(flow, dict):
-                                continue
-                            flow_id = flow.get("data_flow_id")
-                            for key, value in flow.items():
-                                match = re.match(
-                                    r"^silver_database_(?!quarantine_)(.+)$", key
-                                )
-                                if not match or not value:
-                                    continue
-                                environment = match.group(1)
-                                sibling_catalog = flow.get(
-                                    f"silver_catalog_{environment}"
-                                )
-                                actual_silver_database = str(value)
-                                if (
-                                    sibling_catalog
-                                    and "." not in actual_silver_database
-                                ):
-                                    actual_silver_database = (
-                                        f"{sibling_catalog}.{actual_silver_database}"
-                                    )
-                                if actual_silver_database != expected_silver_database:
-                                    warning_messages.append(
-                                        f"{rel}: flow data_flow_id={flow_id!r} field "
-                                        f"`{key}` resolves to "
-                                        f"{actual_silver_database!r}, but the Gold pipeline "
-                                        f"reads Silver from {expected_silver_database!r}. "
-                                        "Gold may not see the table written by onboarding "
-                                        "(compared against variables.yml defaults)."
-                                    )
+    onboarding_file_name = _default("onboarding_file_name")
+    onboarding_flows = _onboarding_flows(onboarding_file_name)
+    groups_in_file = {flow.get("data_flow_group") for flow in onboarding_flows}
+
+    # The generated onboarding job uses ${bundle.target} as its env. With no
+    # resolved target, check each declared target's own file, or infer explicit
+    # envs from the onboarding fields if there are no declared targets.
+    quality_envs: List[Optional[str]]
+    if target is not None:
+        quality_envs = [target]
+    elif targets:
+        quality_envs = [
+            name for name, spec in targets.items()
+            if isinstance(name, str) and isinstance(spec, dict)
+        ]
+    else:
+        # None is safe only when there are no scoped fields to mix.
+        quality_envs = _onboarding_quality_environments(onboarding_flows) or [None]
+
+    supported_engines = available_quality_engines()
+    for env in quality_envs:
+        file_name = _resolved_variable(variables, db_yml_doc, "onboarding_file_name", env)
+        flows = _onboarding_flows(file_name)
+        if not flows:
+            continue
+        location = f"conf/{file_name}" + (f" (env={env!r})" if env is not None else "")
+        errors.extend(
+            f"{location}: {message}"
+            for message in collect_quality_configuration_errors(
+                flows, env=env, uc_enabled=True, supported_engines=supported_engines
+            )
+        )
+
+    if gold_enabled is True:
+        expected_silver_database = f"{_default('uc_catalog_name')}.{_default('silver_target_schema')}"
+        for flow in onboarding_flows:
+            flow_id = flow.get("data_flow_id")
+            for key, value in flow.items():
+                match = re.match(r"^silver_database_(?!quarantine_)(.+)$", key)
+                if not match or not value:
+                    continue
+                sibling_catalog = flow.get(f"silver_catalog_{match.group(1)}")
+                actual_silver_database = str(value)
+                if sibling_catalog and "." not in actual_silver_database:
+                    actual_silver_database = f"{sibling_catalog}.{actual_silver_database}"
+                if actual_silver_database != expected_silver_database:
+                    warning_messages.append(
+                        f"conf/{onboarding_file_name}: flow data_flow_id={flow_id!r} field "
+                        f"`{key}` resolves to {actual_silver_database!r}, but the Gold pipeline "
+                        f"reads Silver from {expected_silver_database!r}. "
+                        "Gold may not see the table written by onboarding "
+                        "(compared against variables.yml defaults)."
+                    )
 
     sdp_meta_dep = _default("sdp_meta_dependency")
     wheel_source = _default("wheel_source")

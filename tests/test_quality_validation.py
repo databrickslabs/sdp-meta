@@ -377,6 +377,37 @@ class QualityValidationTests(SDPFrameworkTestCase):
                         field: None,
                     })
 
+    def test_dqx_annotation_snapshot_for_both_layers(self):
+        onboarder = OnboardDataflowspec(self.spark, self.onboarding_bronze_silver_params_map)
+        validate = onboarder._OnboardDataflowspec__get_quality_config
+        plugin = resolve_quality_engine("dqx", self.spark)
+        rules_path = "integration_tests/conf/json/quality_dqx/rules.json"
+        with patch.object(plugin, "validate", return_value=([], False)), patch(
+            "databricks.labs.sdp_meta.onboard_dataflowspec.resolve_quality_engine",
+            return_value=plugin,
+        ):
+            for layer in ("bronze", "silver"):
+                with self.subTest(layer=layer):
+                    raw, quarantine, properties = validate(
+                        "dev", layer, {
+                            f"{layer}_quality_engine": "dqx",
+                            f"{layer}_quality_rules_path_dev": rules_path,
+                        }, {"database": layer, "table": "customers"},
+                    )
+                    config = json.loads(raw)
+                    self.assertEqual(config["engine_options"]["output_mode"], "annotate")
+                    self.assertEqual(config["output_targets"]["quarantine"], {})
+                    self.assertEqual((quarantine, properties), ({}, {}))
+                    validate_runtime_quality_config(config)
+                    for overrides, message in (
+                        ({"engine_options": {"output_mode": "unknown"}}, "output_mode"),
+                        ({"migration": "full_refresh"}, "cannot configure"),
+                        ({"output_targets": {"main": {}, "quarantine": {"table": "q"}}},
+                         "cannot configure"),
+                    ):
+                        with self.assertRaisesRegex(InvalidQualityConfiguration, message):
+                            validate_runtime_quality_config({**config, **overrides})
+
     def test_bronze_onboarding_builds_quality_config(self):
         onboarder = OnboardDataflowspec(
             self.spark, self.onboarding_bronze_silver_params_map
@@ -885,7 +916,7 @@ class QualityValidationTests(SDPFrameworkTestCase):
                 "bronze",
             )
 
-    def test_engine_switch_skips_existing_table_without_current_quality(self):
+    def test_engine_switch_skips_legacy_table_without_quality_column(self):
         onboarder = OnboardDataflowspec(
             self.spark, self.onboarding_bronze_silver_params_map
         )
@@ -900,7 +931,8 @@ class QualityValidationTests(SDPFrameworkTestCase):
         read_existing = (
             "_OnboardDataflowspec__read_existing_dataflow_specs"
         )
-        with patch.object(onboarder, read_existing) as existing:
+        legacy_table = MagicMock(columns=["dataFlowId", "targetDetails"])
+        with patch.object(onboarder, read_existing, return_value=legacy_table) as existing:
             result = (
                 onboarder
                 ._OnboardDataflowspec__validate_quality_engine_switch(
@@ -911,8 +943,84 @@ class QualityValidationTests(SDPFrameworkTestCase):
             )
 
         self.assertIs(result, new_specs)
-        existing.assert_not_called()
+        existing.assert_called_once()
+        legacy_table.filter.assert_not_called()
         new_specs.select.return_value.collect.assert_called_once()
+
+    def test_dqx_annotation_cannot_change_existing_main_output_contract(self):
+        onboarder = OnboardDataflowspec(self.spark, self.onboarding_bronze_silver_params_map)
+        onboarder.uc_enabled = True
+        validate_switch = onboarder._OnboardDataflowspec__validate_quality_engine_switch
+        read_existing = "_OnboardDataflowspec__read_existing_dataflow_specs"
+        schema = (
+            "dataFlowId string, targetDetails map<string,string>, qualityConfig string, "
+            "dataQualityExpectations string, quarantineTargetDetails map<string,string>"
+        )
+        split = json.dumps({"engine": "dqx", "engine_options": {}})
+        annotate = json.dumps(
+            {"engine": "dqx", "engine_options": {"output_mode": "annotate"}}
+        )
+        target = {"catalog": "main", "database": "bronze", "table": "customers \t"}
+        same_target = {"database": "Main.Bronze", "table": "Customers"}
+        new_target = {"database": "main.bronze", "table": "new_customers"}
+        for before, after in ((split, annotate), (annotate, split), (annotate, None)):
+            with self.subTest(before=before, after=after):
+                existing = self.spark.createDataFrame(
+                    [("old-id", target, before, None, None)], schema
+                )
+                with patch.object(onboarder, read_existing, return_value=existing):
+                    same = self.spark.createDataFrame(
+                        [("renamed-id", same_target, after, None, None)], schema
+                    )
+                    with self.assertRaisesRegex(InvalidQualityConfiguration, "new main table"):
+                        validate_switch(same, self.onboarding_bronze_silver_params_map, "bronze")
+                    separate = self.spark.createDataFrame(
+                        [("old-id", new_target, after, None, None)], schema
+                    )
+                    validate_switch(separate, self.onboarding_bronze_silver_params_map, "bronze")
+
+    def test_selects_legacy_targets_by_bare_name_and_rejects_batch_conflicts(self):
+        onboarder = OnboardDataflowspec(self.spark, self.onboarding_bronze_silver_params_map)
+        validate_switch = onboarder._OnboardDataflowspec__validate_quality_engine_switch
+        read_existing = "_OnboardDataflowspec__read_existing_dataflow_specs"
+        schema = (
+            "dataFlowId string, targetDetails map<string,string>, qualityConfig string, "
+            "dataQualityExpectations string, quarantineTargetDetails map<string,string>"
+        )
+        annotate = json.dumps({"engine": "dqx", "engine_options": {"output_mode": "annotate"}})
+        old = ("old", {"database": "bronze", "table": "customers"}, annotate, None, None)
+        incoming = ("new", {"database": "different", "table": "customers"}, None, None, None)
+        batch = self.spark.createDataFrame([old, incoming], schema)
+        with (
+            patch.object(onboarder, read_existing, return_value=None) as existing,
+            patch.object(type(self.spark.conf), "get", side_effect=ValueError("[CONFIG_NOT_AVAILABLE]")),
+        ):
+            with self.assertRaisesRegex(InvalidQualityConfiguration, "conflicting DQX annotation"):
+                validate_switch(batch, self.onboarding_bronze_silver_params_map, "bronze")
+            existing.assert_not_called()
+
+        with patch.object(onboarder, read_existing, return_value=self.spark.createDataFrame([old], schema)):
+            moved = ("old", {"database": "bronze", "table": "customers_v2"}, annotate, None, None)
+            batch = self.spark.createDataFrame([moved, incoming], schema)
+            with self.assertRaisesRegex(InvalidQualityConfiguration, "new main table"):
+                validate_switch(batch, self.onboarding_bronze_silver_params_map, "bronze")
+
+    def test_switch_reports_null_engine_options_with_persisted_flow_id(self):
+        onboarder = OnboardDataflowspec(self.spark, self.onboarding_bronze_silver_params_map)
+        schema = (
+            "dataFlowId string, targetDetails map<string,string>, qualityConfig string, "
+            "dataQualityExpectations string, quarantineTargetDetails map<string,string>"
+        )
+        target = {"database": "bronze", "table": "customers"}
+        prior = json.dumps({"engine": "dqx", "engine_options": None})
+        current = json.dumps({"engine": "dqx", "engine_options": {"output_mode": "annotate"}})
+        old = self.spark.createDataFrame([("persisted", target, prior, None, None)], schema)
+        new = self.spark.createDataFrame([("incoming", target, current, None, None)], schema)
+        with patch.object(onboarder, "_OnboardDataflowspec__read_existing_dataflow_specs", return_value=old):
+            with self.assertRaisesRegex(InvalidQualityConfiguration, "Persisted flow persisted:.*engine_options"):
+                onboarder._OnboardDataflowspec__validate_quality_engine_switch(
+                    new, self.onboarding_bronze_silver_params_map, "bronze"
+                )
 
     def test_switch_from_engine_to_legacy_requires_new_quarantine_target(self):
         onboarder = OnboardDataflowspec(

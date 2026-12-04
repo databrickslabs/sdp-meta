@@ -63,6 +63,14 @@ const sidebars = {
             'guides/gold-at-scale',
           ],
         },
+        {
+          type: 'category',
+          label: 'DQX',
+          items: [
+            'concepts/data-quality/dqx',
+            'concepts/data-quality/dqx-deployment',
+          ],
+        },
       ],
     },
     {

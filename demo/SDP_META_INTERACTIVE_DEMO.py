@@ -53,6 +53,7 @@
 # MAGIC | **UC Schema Name** | Schema within the catalog |
 # MAGIC | **Data Source** | `dbdatagen` (generate synthetic data) or `github` (download from repo) |
 # MAGIC | **Bronze Quality Engine** | `legacy` (existing DQE expectations), `lakeflow` (built-in quality engine), or `dqx` (Databricks Labs DQX with row diagnostics) |
+# MAGIC | **DQX Output Mode** | When using DQX, `annotate` (default) keeps all Bronze rows with diagnostics and requires an SDP-META build that supports annotation. Use `quarantine` to split flagged rows into a separate table, including with older DQX-capable builds. |
 # MAGIC | **Install Source** | `git_branch` (default — installs SDP-META from the GitHub branch above), `pypi` (installs `databricks-labs-sdp-meta` from PyPI — preferred for published releases), or `whl_file` (installs from a pre-built wheel — preferred when validating a local build) |
 # MAGIC | **Wheel File Path** | Required only when `Install Source = whl_file`. Path to the SDP-META wheel on a Volume / Workspace, e.g. `/Volumes/<catalog>/<schema>/<volume>/sdp_meta-<version>-py3-none-any.whl` |
 # MAGIC | **PyPI Version** | Optional version pin when `Install Source = pypi` (e.g. `0.2.0`). Leave blank to install the latest published `databricks-labs-sdp-meta` |
@@ -91,6 +92,12 @@ dbutils.widgets.dropdown(
     defaultValue="legacy",
     choices=["legacy", "lakeflow", "dqx"],
     label="Bronze Quality Engine"
+)
+dbutils.widgets.dropdown(
+    name="dqx_output_mode",
+    defaultValue="annotate",
+    choices=["annotate", "quarantine"],
+    label="DQX Output Mode"
 )
 dbutils.widgets.dropdown(
     name="gold_enabled",
@@ -369,6 +376,8 @@ uc_schema_name = dbutils.widgets.get("uc_schema_name")
 data_source = dbutils.widgets.get("data_source")
 onboarding_format = dbutils.widgets.get("onboarding_format")
 quality_engine = dbutils.widgets.get("quality_engine")
+dqx_output_mode = dbutils.widgets.get("dqx_output_mode")
+dqx_annotates = quality_engine == "dqx" and dqx_output_mode == "annotate"
 gold_enabled = dbutils.widgets.get("gold_enabled").lower() == "true"
 install_source = dbutils.widgets.get("install_source")
 whl_file_path = dbutils.widgets.get("whl_file_path").strip()
@@ -399,6 +408,36 @@ else:
         f"git+https://github.com/databrickslabs/"
         f"sdp-meta.git@{git_branch}"
     )
+
+def _check_dqx_output_mode_support(quality_engine, output_mode, install_target):
+    """Check the installed onboarding code, regardless of the install source."""
+    if quality_engine != "dqx":
+        return False
+
+    from importlib import import_module
+
+    module_name = "databricks.labs.sdp_meta.quality.onboarding_preflight"
+    try:
+        preflight = import_module(module_name)
+    except ModuleNotFoundError as err:
+        if err.name not in (module_name, "databricks.labs.sdp_meta.quality"):
+            raise
+        supports_output_mode = False
+    else:
+        supports_output_mode = callable(getattr(preflight, "resolve_dqx_output_mode", None))
+
+    if output_mode == "annotate" and not supports_output_mode:
+        raise RuntimeError(
+            f"Installed SDP-META ({install_target}) does not support DQX annotation. "
+            "Install an SDP-META build with DQX annotation support, or select "
+            "dqx_output_mode=quarantine (--dqx-output-mode quarantine in the launcher)."
+        )
+    return supports_output_mode
+
+
+dqx_supports_output_mode = _check_dqx_output_mode_support(
+    quality_engine, dqx_output_mode, sdp_meta_install_target
+)
 
 # Resolve the DQX dependency from this installed wheel's optional-extra
 # metadata. Pipeline runner notebooks use this exact compatible requirement.
@@ -1092,9 +1131,8 @@ bronze_dqe = {
     },
 }
 
-# New quality-engine rules use valid-row semantics. Lakeflow routes a row to
-# quarantine when any ``expect_or_quarantine`` predicate is false. DQX routes
-# error-level check failures to quarantine and keeps its diagnostic columns.
+# Lakeflow routes a row to quarantine when an ``expect_or_quarantine``
+# predicate is false. DQX annotates the Bronze table or splits flagged rows.
 lakeflow_quality = {
     "customers": {
         "expect_or_drop": {
@@ -1217,6 +1255,14 @@ def _configure_bronze_quality(feed, basename):
     feed["bronze_quality_rules_path_prod"] = (
         f"{quality_path}/{basename}.{conf_ext}"
     )
+    # Older DQX builds use the quarantine target alone to produce split output.
+    if quality_engine == "dqx" and dqx_supports_output_mode:
+        feed["bronze_quality_mode"] = dqx_output_mode
+    if dqx_annotates:
+        for key in list(feed):
+            if key.startswith(("bronze_quarantine_", "bronze_catalog_quarantine_",
+                               "bronze_database_quarantine_")):
+                del feed[key]
     return feed
 
 # COMMAND ----------
@@ -2323,35 +2369,32 @@ display(
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### 4.3 Quarantine Tables — Bad Records
+# MAGIC ### 4.3 Where Quality Findings Appear
 # MAGIC
-# MAGIC Records with NULL primary keys or malformed data are routed
-# MAGIC here by the selected Bronze quality implementation. Lakeflow adds
-# MAGIC structured `_errors`; DQX adds `_errors`, `_warnings`, and check-dependent
-# MAGIC supplemental columns such as `_dq_info`; legacy mode preserves the
-# MAGIC original schema.
+# MAGIC **DQX annotation** keeps every row in Bronze and displays flagged
+# MAGIC rows directly from that table. There is no quarantine output.
+# MAGIC **DQX quarantine** writes flagged rows with diagnostics to a separate
+# MAGIC table; warning-only rows are still kept in the main table.
+# MAGIC Legacy and Lakeflow continue to display their quarantine tables.
 
 # COMMAND ----------
 
-# DBTITLE 1,Customers Quarantine
-display(
-    spark.sql(
-        f"SELECT * FROM {uc_catalog_name}.{bronze_schema}"
-        ".customers_quarantine LIMIT 20"
-    )
-)
+# DBTITLE 1,Customers and Transactions Quality Findings
+def _show_bronze_quality_findings(*domains):
+    for domain in domains:
+        bronze_fqn = f"{uc_catalog_name}.{bronze_schema}.{domain}"
+        if dqx_annotates:
+            print(f"{domain}: flagged rows in {bronze_fqn} (no quarantine table)")
+            findings = spark.table(bronze_fqn).where(
+                "COALESCE(size(_errors), 0) > 0 OR COALESCE(size(_warnings), 0) > 0"
+            )
+        else:
+            print(f"{domain}: flagged rows in {bronze_fqn}_quarantine")
+            findings = spark.table(f"{bronze_fqn}_quarantine")
+        display(findings.limit(20))
 
-# COMMAND ----------
 
-# DBTITLE 1,Transactions Quarantine
-display(
-    spark.sql(
-        f"SELECT * FROM {uc_catalog_name}.{bronze_schema}"
-        ".transactions_quarantine LIMIT 20"
-    )
-)
-
-print(f"Displayed quarantine diagnostics for quality_engine={quality_engine}")
+_show_bronze_quality_findings("customers", "transactions")
 
 # COMMAND ----------
 
@@ -2359,7 +2402,8 @@ print(f"Displayed quarantine diagnostics for quality_engine={quality_engine}")
 # MAGIC ### 4.4 Silver Tables — CDC / SCD Type 2
 # MAGIC
 # MAGIC Silver tables use `apply_changes` for CDC processing.
-# MAGIC Only clean records (passed DQE) flow to Silver.
+# MAGIC Silver applies its own expectations before CDC, including when
+# MAGIC Bronze keeps flagged rows in DQX annotation mode.
 
 # COMMAND ----------
 
@@ -2651,23 +2695,8 @@ display(
 
 # COMMAND ----------
 
-# DBTITLE 1,Products Quarantine
-display(
-    spark.sql(
-        f"SELECT * FROM {uc_catalog_name}.{bronze_schema}"
-        ".products_quarantine LIMIT 20"
-    )
-)
-
-# COMMAND ----------
-
-# DBTITLE 1,Stores Quarantine
-display(
-    spark.sql(
-        f"SELECT * FROM {uc_catalog_name}.{bronze_schema}"
-        ".stores_quarantine LIMIT 20"
-    )
-)
+# DBTITLE 1,Products and Stores Quality Findings
+_show_bronze_quality_findings("products", "stores")
 
 # COMMAND ----------
 
@@ -5665,16 +5694,18 @@ else:
         f"{uc_catalog_name}.{silver_schema}.snap_stores", 2
     )
 
-    # 4. Quarantine — for each domain we wrote 2 hardcoded bad rows
-    # (lines ~963-983). Some may be DQE-dropped vs quarantined
-    # depending on the DQE rules in ``demo/conf/json/dqe/``, so we
-    # only assert ``>= 1``. An empty quarantine table after we
-    # explicitly seeded bad data means quarantine routing is broken.
+    # 4. Seeded bad records must appear in quarantine, or in Bronze
+    # with diagnostics when annotation is selected.
     for domain in ("customers", "transactions", "products", "stores"):
-        _expect_nonempty(
-            f"{uc_catalog_name}.{bronze_schema}"
-            f".{domain}_quarantine"
-        )
+        bronze_fqn = f"{uc_catalog_name}.{bronze_schema}.{domain}"
+        quarantine_fqn = f"{bronze_fqn}_quarantine"
+        if dqx_annotates:
+            if spark.catalog.tableExists(quarantine_fqn):
+                failures.append(f"{quarantine_fqn}: unexpected in DQX annotation mode")
+            if not spark.table(bronze_fqn).where("COALESCE(size(_errors), 0) > 0").take(1):
+                failures.append(f"{bronze_fqn}: no annotated rows with errors")
+        else:
+            _expect_nonempty(quarantine_fqn)
 
     # 5. Silver DQE without quarantine metadata — both flows contain
     # drop rules but no quarantine rules or targets. Onboarding must
@@ -5774,12 +5805,21 @@ else:
                 f"{table}: missing qualityConfig for {quality_engine}"
             )
             continue
-        persisted_engine = json.loads(raw_config).get("engine")
+        persisted = json.loads(raw_config)
+        persisted_engine = persisted.get("engine")
         if persisted_engine != quality_engine:
             failures.append(
                 f"{table}: qualityConfig engine={persisted_engine!r}, "
                 f"expected {quality_engine!r}"
             )
+        if quality_engine == "dqx":
+            # DQX snapshots predating annotation always used split output.
+            persisted_mode = persisted["engine_options"].get("output_mode", "quarantine")
+            if persisted_mode != dqx_output_mode:
+                failures.append(
+                    f"{table}: qualityConfig output mode={persisted_mode!r}, "
+                    f"expected {dqx_output_mode!r}"
+                )
 
     if quality_engine in ("lakeflow", "dqx"):
         expected_diagnostics = (
@@ -5788,14 +5828,14 @@ else:
             else {"_errors", "_warnings"}
         )
         for domain in main_domains:
-            quarantine_fqn = (
-                f"{uc_catalog_name}.{bronze_schema}.{domain}_quarantine"
-            )
-            actual_columns = set(spark.table(quarantine_fqn).columns)
+            table_fqn = f"{uc_catalog_name}.{bronze_schema}.{domain}"
+            if not dqx_annotates:
+                table_fqn += "_quarantine"
+            actual_columns = set(spark.table(table_fqn).columns)
             missing_diagnostics = expected_diagnostics - actual_columns
             if missing_diagnostics:
                 failures.append(
-                    f"{quarantine_fqn}: missing {quality_engine} diagnostic "
+                    f"{table_fqn}: missing {quality_engine} diagnostic "
                     f"columns {sorted(missing_diagnostics)}"
                 )
     # 7. Multi-source AUTO CDC (Stage 11) — every region seeds the

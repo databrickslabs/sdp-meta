@@ -45,6 +45,12 @@ class name, `dlt_meta` Python wheel task package, and
 workspace keys remain readable through a narrow configuration migration path;
 they are not runtime package or import shims.
 
+Existing v0.1.1 Bronze and Silver dataflowspec tables are read as-is. The
+runtime supplies defaults for the new quality fields in memory and keeps
+legacy expectation behavior. Do not re-onboard or reset checkpoints just
+to upgrade the wheel. If a pipeline already uses the canonical SDP-META
+runner and keys, keep them and update its wheel dependency in place.
+
 :::warning
 Uninstall `dlt-meta` before installing v0.2.0. Older releases installed a
 `dlt_meta.pth` startup hook; leaving the old distribution installed can execute
@@ -56,12 +62,9 @@ can downgrade a newer installation. Remove `dlt-meta` from requirements and
 install `databricks-labs-sdp-meta>=0.2.0` directly.
 :::
 
-:::warning
-Before re-onboarding, add a complete quarantine target to every legacy flow
-that uses `expect_or_quarantine`: set the layer's `*_quarantine_table` and
-`*_database_quarantine_<env>`. Version 0.2.0 rejects missing targets instead
-of preserving the earlier warning-only behavior.
-:::
+Legacy flows using `expect_or_quarantine` without a quarantine table
+continue to write the main output and log that quarantine was skipped. To
+enable quarantine for those flows, configure the target and re-onboard.
 
 ## Step-by-step migration
 

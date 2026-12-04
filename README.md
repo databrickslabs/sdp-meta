@@ -40,13 +40,14 @@ and the [Gold Builder worked example](skills/sdp-meta-gold-builder/references/wo
 #### Metadata Interface
 
 - **Onboarding file** (JSON or YAML) — sources, targets, CDC config, DQE rules. Examples: [`demo/conf/json/onboarding.template`](https://github.com/databrickslabs/sdp-meta/blob/main/demo/conf/json/onboarding.template) · [`demo/conf/yml/onboarding.template.yml`](https://github.com/databrickslabs/sdp-meta/blob/main/demo/conf/yml/onboarding.template.yml)
-- **Data quality engines** — legacy expectations, the built-in Lakeflow engine,
-  and optional Databricks Labs DQX support. Install DQX with
+- **Data quality engines** — Lakeflow SQL expectations and optional Databricks
+  Labs DQX checks. Install DQX with
   `pip install "databricks-labs-sdp-meta[dqx]"`. See the
   [data-quality guide](https://databrickslabs.github.io/sdp-meta/docs/concepts/data-quality)
   and the new-engine [`examples/json/quality/`](examples/json/quality/) /
   [`examples/yml/quality/`](examples/yml/quality/) rules. Files under
-  [`demo/conf/json/dqe/`](demo/conf/json/dqe/) use legacy predicate semantics.
+  [`demo/conf/json/dqe/`](demo/conf/json/dqe/) use the
+  [original expectation semantics](https://databrickslabs.github.io/sdp-meta/docs/concepts/data-quality#legacy-expectations).
 - **Silver transformation file** — SQL `select_exp` and `where_clause` definitions. Examples: [`demo/conf/json/silver_transformations.json`](https://github.com/databrickslabs/sdp-meta/blob/main/demo/conf/json/silver_transformations.json) · [`demo/conf/yml/silver_transformations.yml`](https://github.com/databrickslabs/sdp-meta/blob/main/demo/conf/yml/silver_transformations.yml)
 
 #### Generic Lakeflow Spark Declarative Pipeline
@@ -69,7 +70,8 @@ and the [Gold Builder worked example](skills/sdp-meta-gold-builder/references/wo
 | Medallion architecture | Bronze → Silver |
 | Bronze ↔ Silver pipeline chaining (`layer=bronze_silver`) | Both |
 | Custom transformation functions | Bronze, Silver |
-| Metadata-driven quality — legacy expectations, Lakeflow, optional DQX | Bronze, Silver |
+| Metadata-driven data quality with Lakeflow SQL expectations | Bronze, Silver |
+| [Databricks Labs DQX](https://databrickslabs.github.io/sdp-meta/docs/concepts/data-quality/dqx) (optional) — native row-level checks that annotate every row in the main table by default, or route flagged rows to a separate quarantine table | Bronze, Silver (standard streaming flows) |
 | Quarantine table | Bronze, Silver |
 | Liquid clustering | Bronze, Bronze Quarantine, Silver |
 | [`create_auto_cdc_flow`](https://docs.databricks.com/aws/en/ldp/developer/ldp-python-ref-apply-changes) — CDC via `bronze_cdc_apply_changes` | Bronze, Silver |

@@ -18,3 +18,5 @@ sidebar_position: 1
 | Multiple source paths (e.g. US, EU, APAC) → single target table | [Multi-Source CDC](./multi-source-cdc) |
 | Filter rows at pipeline time by column value | [Row Filters](./row-filters) |
 | Build native SDP SQL business models over published Silver tables | [Native SQL Gold Layer](./gold) |
+| Run native DQX checks on Bronze or Silver and choose how to write diagnostics | [Configure DQX](../concepts/data-quality/dqx.md) |
+| Set up DQX dependencies in a bundle or the Databricks App | [Deploy DQX](../concepts/data-quality/dqx-deployment.md) |
