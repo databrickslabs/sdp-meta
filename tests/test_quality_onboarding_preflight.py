@@ -40,6 +40,9 @@ class QualityOnboardingPreflightTests(unittest.TestCase):
                         f"{layer}_quality_engine": "dqx",
                         f"{layer}_quality_mode": mode,
                         f"{layer}_quality_rules_path_dev": "rules.yml",
+                        f"{layer}_quarantine_table_properties": {},
+                        f"{layer}_quarantine_table_cluster_by": [],
+                        f"{layer}_quarantine_table_cluster_by_auto": False,
                     }
                     self.assertEqual(self._errors(row, uc_enabled=False), [])
                     self.assertEqual(
@@ -71,7 +74,7 @@ class QualityOnboardingPreflightTests(unittest.TestCase):
             ("quarantine_table_properties", {"key": "value"}),
             ("quarantine_table_partitions", "id"),
             ("quarantine_row_filter", "ROW FILTER main.audit.allowed ON (id)"),
-            ("quarantine_table_cluster_by_auto", False),
+            ("quarantine_table_cluster_by_auto", True),
         ):
             with self.subTest(field=field):
                 row = {

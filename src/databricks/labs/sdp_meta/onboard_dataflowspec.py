@@ -299,8 +299,43 @@ class OnboardDataflowspec:
         self.__pre_validate_onboarding_uc_names()
         bronze_spec = self.__prepare_bronze_dataflow_spec()
         silver_spec = self.__prepare_silver_dataflow_spec()
+        self.__validate_annotated_bronze_consumers(bronze_spec, silver_spec)
         self.__write_bronze_dataflow_spec(bronze_spec)
         self.__write_silver_dataflow_spec(silver_spec)
+
+    def __validate_annotated_bronze_consumers(self, bronze_spec, silver_spec):
+        """Check passthrough Silver projections before new Bronze tables exist."""
+        def source_key(details):
+            catalog, database, table, path = target_identity(details, include_path=True)
+            if self.uc_enabled and table:
+                return ".".join(part.lower() for part in (catalog, database, table) if part)
+            return path.rstrip("/") if path and not self.uc_enabled else None
+
+        annotated = {
+            key for row in bronze_spec.where(
+                (f.get_json_object("qualityConfig", "$.engine") == "dqx")
+                & (f.get_json_object("qualityConfig", "$.engine_options.output_mode") == DQX_ANNOTATE)
+            ).select("targetDetails").collect()
+            if (key := source_key(row.targetDetails))
+        }
+        if not annotated:
+            return
+        for row in silver_spec.where(f.col("qualityConfig").isNotNull()).select(
+            "dataFlowId", "sourceDetails", "selectExp", "qualityConfig",
+        ).collect():
+            if source_key(row.sourceDetails) not in annotated:
+                continue
+            if row.selectExp and not any(expr and expr.strip() == "*" for expr in row.selectExp):
+                continue
+            engine = json.loads(row.qualityConfig)["engine"].casefold()
+            plugin = self._quality_engine_cache[engine]
+            conflicts = sorted({"_errors", "_warnings"}.intersection(plugin.reserved_columns()))
+            if conflicts:
+                raise InvalidQualityConfiguration(
+                    f"Silver flow {row.dataFlowId} reads annotated Bronze with a wildcard or missing "
+                    f"select_exp that passes through reserved quality columns: {', '.join(conflicts)}. "
+                    "Use an explicit Silver projection that omits or renames the Bronze diagnostics."
+                )
 
     def __read_existing_dataflow_specs(self, dict_obj, layer):
         """Return existing specs, or None for a flow's first onboarding."""
@@ -331,6 +366,7 @@ class OnboardDataflowspec:
             row.asDict(recursive=True)
             for row in new_specs.select(
                 "dataFlowId",
+                "dataFlowGroup",
                 "targetDetails",
                 "qualityConfig",
                 "dataQualityExpectations",
@@ -356,11 +392,12 @@ class OnboardDataflowspec:
             keys = set()
             if table:
                 # Onboarding jobs typically cannot see a pipeline's publishing
-                # mode. Unless DPM is known, also guard the legacy bare name.
+                # mode. Legacy bare names can collide inside a pipeline group.
                 name = ".".join(part.lower() for part in (catalog, database, table) if part)
                 keys.add(("table", name))
-                if not default_publishing_mode:
-                    keys.add(("legacy_table", table.lower()))
+                group = row.get("dataFlowGroup")
+                if not default_publishing_mode and group:
+                    keys.add(("legacy_table", group, table.lower()))
             if not self.uc_enabled and path:
                 keys.add(("path", path.rstrip("/")))
             return keys
@@ -411,6 +448,7 @@ class OnboardDataflowspec:
             column
             for column in (
                 "dataFlowId",
+                "dataFlowGroup",
                 "targetDetails",
                 "qualityConfig",
                 "dataQualityExpectations",
@@ -451,10 +489,12 @@ class OnboardDataflowspec:
                             ) == DQX_ANNOTATE)
                         )
                     selection |= target_match
-        existing_rows = [
-            row.asDict(recursive=True)
-            for row in existing.filter(selection).select(*existing_columns).collect()
-        ]
+        incoming_keys = set().union(*(table_or_path_keys(row) for row in current_rows))
+        existing_rows = []
+        for spec in existing.filter(selection).select(*existing_columns).collect():
+            row = spec.asDict(recursive=True)
+            if row["dataFlowId"] in incoming_ids or incoming_keys.intersection(table_or_path_keys(row)):
+                existing_rows.append(row)
         previous_rows = {row["dataFlowId"]: row for row in existing_rows}
         previous_configs = {
             flow_id: json.loads(row["qualityConfig"]) if row.get("qualityConfig") else None

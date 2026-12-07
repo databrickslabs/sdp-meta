@@ -5,12 +5,17 @@
 # to filter, and `partition_columns` to override partitions.
 - target_table: example_table
   select_exp:
+    {{- if and (eq .quality_engine "dqx") (eq .layer "bronze_silver")}}
+    # Project business columns so Silver does not inherit Bronze diagnostics.
+    - id
+    {{- else}}
     - "*"
+    {{- end}}
 {{- else}}
 [
   {
     "target_table": "example_table",
-    "select_exp": ["*"]
+    "select_exp": [{{if and (eq .quality_engine "dqx") (eq .layer "bronze_silver")}}"id"{{else}}"*"{{end}}]
   }
 ]
 {{- end}}

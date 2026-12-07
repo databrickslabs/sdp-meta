@@ -60,8 +60,10 @@ in variables.yml).
   {{- if ne .quality_engine "none"}}
   bronze_quality_engine: "{{.quality_engine}}"
   bronze_quality_rules_path_dev: "${workspace.file_path}/conf/quality/example_table/bronze_rules.yml"
+  {{- if eq .quality_engine "lakeflow"}}
   bronze_database_quarantine_dev: "{{.uc_catalog_name}}.{{.bronze_target_schema}}"
   bronze_quarantine_table: "example_table_quarantine"
+  {{- end}}
   {{- else}}
   # The onboarding engine accesses these fields whenever legacy DQE is configured.
   # Keep quarantine disabled by default while preserving a complete Row schema.
@@ -83,8 +85,10 @@ in variables.yml).
   {{- if ne .quality_engine "none"}}
   silver_quality_engine: "{{.quality_engine}}"
   silver_quality_rules_path_dev: "${workspace.file_path}/conf/quality/example_table/silver_rules.yml"
+  {{- if eq .quality_engine "lakeflow"}}
   silver_database_quarantine_dev: "{{.uc_catalog_name}}.{{.silver_target_schema}}"
   silver_quarantine_table: "example_table_quarantine"
+  {{- end}}
   {{- end}}
   {{- end}}
 {{- else}}
@@ -136,9 +140,11 @@ in variables.yml).
     "bronze_partition_columns": "",
     {{- if ne .quality_engine "none"}}
     "bronze_quality_engine": "{{.quality_engine}}",
-    "bronze_quality_rules_path_dev": "${workspace.file_path}/conf/quality/example_table/bronze_rules.json",
+    "bronze_quality_rules_path_dev": "${workspace.file_path}/conf/quality/example_table/bronze_rules.json"
+    {{- if eq .quality_engine "lakeflow"}},
     "bronze_database_quarantine_dev": "{{.uc_catalog_name}}.{{.bronze_target_schema}}",
     "bronze_quarantine_table": "example_table_quarantine"
+    {{- end}}
     {{- else}}
     "bronze_database_quarantine_dev": "{{.uc_catalog_name}}.{{.bronze_target_schema}}",
     "bronze_quarantine_table": "",
@@ -157,9 +163,11 @@ in variables.yml).
     "silver_transformation_json_dev": "${workspace.file_path}/conf/silver_transformations.json"
     {{- if ne .quality_engine "none"}},
     "silver_quality_engine": "{{.quality_engine}}",
-    "silver_quality_rules_path_dev": "${workspace.file_path}/conf/quality/example_table/silver_rules.json",
+    "silver_quality_rules_path_dev": "${workspace.file_path}/conf/quality/example_table/silver_rules.json"
+    {{- if eq .quality_engine "lakeflow"}},
     "silver_database_quarantine_dev": "{{.uc_catalog_name}}.{{.silver_target_schema}}",
     "silver_quarantine_table": "example_table_quarantine"
+    {{- end}}
     {{- end}}
     {{- end}}
   }

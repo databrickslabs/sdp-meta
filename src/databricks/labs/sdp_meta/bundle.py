@@ -1189,9 +1189,8 @@ def _sdp_meta_sanity_checks(
         quality_envs = [target]
     elif targets:
         quality_envs = [
-            name for name, spec in targets.items()
-            if isinstance(name, str) and isinstance(spec, dict)
-        ]
+            name for name in targets if isinstance(name, str)
+        ] or _onboarding_quality_environments(onboarding_flows) or [None]
     else:
         # None is safe only when there are no scoped fields to mix.
         quality_envs = _onboarding_quality_environments(onboarding_flows) or [None]

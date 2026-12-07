@@ -10,8 +10,12 @@ For manual installation and flow examples, see
 ## Databricks Asset Bundles
 
 Select `quality_engine=dqx` when generating a bundle. The template installs
-DQX and scaffolds a quarantine example. To use annotation, set the layer's
-`quality_mode` to `annotate` and remove the seeded quarantine settings.
+DQX and scaffolds annotation without a quarantine target. For a bundle
+with both Bronze and Silver, the example Silver projection selects `id`
+without carrying over the Bronze diagnostics. Add the business columns
+you need to that projection. To opt into quarantine, set the layer's
+`quality_mode` to `quarantine` and
+[configure a quarantine target](./dqx.md#quarantine).
 
 ## Databricks App
 

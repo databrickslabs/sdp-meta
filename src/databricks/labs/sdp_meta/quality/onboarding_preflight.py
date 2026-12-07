@@ -34,6 +34,14 @@ def _matching_value(
     )
 
 
+def _has_quarantine_option(value):
+    # Spark may expand an empty properties object into a struct of null
+    # fields when another row defines properties.
+    if isinstance(value, Mapping):
+        return any(item is not None for item in value.values())
+    return bool(value)
+
+
 def resolve_dqx_output_mode(row, layer, env, engine):
     """Resolve the onboarding default without changing old split files."""
     field = quality_mode_field(layer)
@@ -47,7 +55,7 @@ def resolve_dqx_output_mode(row, layer, env, engine):
 
     has_target = (
         any(
-            _value(row, f"{layer}_{suffix}") is not None
+            _has_quarantine_option(_value(row, f"{layer}_{suffix}"))
             for suffix in (
                 "quarantine_table", "quarantine_table_properties",
                 "quarantine_table_partitions", "quarantine_table_cluster_by",

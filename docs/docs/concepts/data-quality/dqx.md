@@ -60,13 +60,17 @@ To switch an existing flow into or out of annotation, use a new main table
 and plan the downstream cutover. Moving a flow in the same onboarding batch
 doesn't reset its old table or checkpoint. The quarantine-only `full_refresh`
 migration neither changes the main table's schema nor replays its rows.
-Use distinct table names for different modes when the publishing mode is
-unknown: legacy publishing uses the bare table name even if schemas differ.
+Within a pipeline group, use distinct table names for different modes when
+the publishing mode is unknown: legacy publishing uses the bare table name
+even if schemas differ.
 
 ## Run Silver checks on annotated Bronze
 
 Use an explicit Silver projection instead of `select_exp: ['*']` if the next
-quality engine reserves the same diagnostic names. For example, to keep
+quality engine reserves the same diagnostic names. Combined Bronze/Silver
+onboarding rejects a missing projection or `*` for those flows when the
+annotated Bronze producer is in the same batch, even on the first run.
+For example, to keep
 Bronze diagnostics alongside Silver's own:
 
 ```yaml

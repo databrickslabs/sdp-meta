@@ -1031,6 +1031,22 @@ class SanityChecksTests(unittest.TestCase):
             self.assertIn("bronze_database_quarantine_prod", errors[0])
             self.assertEqual(_sdp_meta_sanity_checks(tmp, target="dev"), [])
 
+    def test_quality_preflight_still_validates_null_target_bodies(self):
+        with _tempdir() as tmp, patch.dict(os.environ, {}, clear=True):
+            self._make_bundle(tmp, layer="bronze", with_silver=False)
+            self._write(tmp / "databricks.yml", "targets:\n  dev:\n  prod:\n")
+            self._write(tmp / "conf" / "onboarding.yml", yaml.safe_dump([{
+                "data_flow_id": "1",
+                "data_flow_group": "g",
+                "bronze_quality_engine": "lakeflow",
+                "bronze_quality_rules_path_dev": "rules.yml",
+                "bronze_database_quarantine_dev": "catalog.quarantine",
+                "bronze_quarantine_table": "quarantine",
+            }]))
+            errors = _sdp_meta_sanity_checks(tmp)
+            self.assertTrue(any("bronze_quality_rules_path_prod" in error for error in errors), errors)
+            self.assertFalse(any("bronze_quality_rules_path_dev" in error for error in errors), errors)
+
     def test_quality_preflight_validates_inferred_environments_separately(self):
         with _tempdir() as tmp, patch.dict(os.environ, {}, clear=True):
             self._make_bundle(tmp, layer="bronze", with_silver=False)
@@ -2544,6 +2560,24 @@ class EndToEndRenderTests(unittest.TestCase):
                 self.assertIn(
                     "expect_or_quarantine", yaml.safe_load(rules.read_text())
                 )
+
+    def test_dqx_bundle_defaults_to_annotation_in_yaml_and_json(self):
+        from databricks.labs.sdp_meta.quality.onboarding_preflight import resolve_dqx_output_mode
+
+        for file_format, extension in (("yaml", "yml"), ("json", "json")):
+            with self.subTest(file_format=file_format), _tempdir() as tmp:
+                rendered = self._render(self._common_answers(
+                    quality_engine="dqx", layer="bronze_silver", onboarding_file_format=file_format,
+                ), tmp)
+                flow, = yaml.safe_load((rendered / "conf" / f"onboarding.{extension}").read_text())
+                for layer in ("bronze", "silver"):
+                    self.assertEqual(flow[f"{layer}_quality_engine"], "dqx")
+                    self.assertFalse(any("quarantine" in field for field in flow))
+                    self.assertEqual(resolve_dqx_output_mode(flow, layer, "dev", "dqx"), "annotate")
+                transformation, = yaml.safe_load(
+                    (rendered / "conf" / f"silver_transformations.{extension}").read_text()
+                )
+                self.assertEqual(transformation["select_exp"], ["id"])
 
     def test_dqx_bundle_uses_supported_range_in_all_remote_environments(self):
         dependency = "databricks-labs-dqx>=0.14,<=0.17.2"
