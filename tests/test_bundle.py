@@ -1047,6 +1047,27 @@ class SanityChecksTests(unittest.TestCase):
             self.assertTrue(any("bronze_quality_rules_path_prod" in error for error in errors), errors)
             self.assertFalse(any("bronze_quality_rules_path_dev" in error for error in errors), errors)
 
+    def test_quality_preflight_handles_unreadable_or_empty_target_onboarding(self):
+        cases = (
+            ("broken.yml", "flows: [", "conf/broken.yml: invalid .yml"),
+            ("broken.json", "[", "conf/broken.json: invalid .json"),
+            ("mapping.yml", "flows: []", "conf/mapping.yml: expected a list of flow dicts"),
+            ("empty.yml", "", None),
+        )
+        for filename, contents, expected in cases:
+            with self.subTest(filename=filename), _tempdir() as tmp, patch.dict(os.environ, {}, clear=True):
+                self._make_bundle(tmp, layer="bronze", with_silver=False)
+                self._write(tmp / "databricks.yml", yaml.safe_dump({
+                    "targets": {"dev": {}, "prod": {"variables": {"onboarding_file_name": filename}}},
+                }))
+                self._write(tmp / "conf" / filename, contents)
+                errors = _sdp_meta_sanity_checks(tmp)
+                if expected is None:
+                    self.assertEqual(errors, [])
+                else:
+                    self.assertEqual(len(errors), 1, errors)
+                    self.assertIn(expected, errors[0])
+
     def test_quality_preflight_validates_inferred_environments_separately(self):
         with _tempdir() as tmp, patch.dict(os.environ, {}, clear=True):
             self._make_bundle(tmp, layer="bronze", with_silver=False)

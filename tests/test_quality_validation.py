@@ -1042,6 +1042,28 @@ class QualityValidationTests(SDPFrameworkTestCase):
                 else:
                     validate(bronze, silver)
 
+    def test_annotated_bronze_consumer_matches_delta_paths_and_engine_reserved_columns(self):
+        onboarder = OnboardDataflowspec(self.spark, self.onboarding_bronze_silver_params_map)
+        onboarder.uc_enabled = False
+        plugin = MagicMock()
+        onboarder._quality_engine_cache["testengine"] = plugin
+        annotate = json.dumps({"engine": "dqx", "engine_options": {"output_mode": "annotate"}})
+        bronze = self.spark.createDataFrame(
+            [({"path": "/bronze/customers/"}, annotate), ({"table": "no_path"}, annotate)],
+            "targetDetails map<string,string>, qualityConfig string",
+        )
+        silver = self.spark.createDataFrame(
+            [("silver-1", {"path": "/bronze/customers"}, ["*"], '{"engine":"testengine"}')],
+            "dataFlowId string, sourceDetails map<string,string>, selectExp array<string>, qualityConfig string",
+        )
+        validate = onboarder._OnboardDataflowspec__validate_annotated_bronze_consumers
+        plugin.reserved_columns.return_value = ["_test_diagnostics"]
+        validate(bronze, silver)
+        plugin.reserved_columns.assert_called_once_with()
+        plugin.reserved_columns.return_value = ["_warnings"]
+        with self.assertRaisesRegex(InvalidQualityConfiguration, "reserved quality columns: _warnings"):
+            validate(bronze, silver)
+
     def test_switch_reports_null_engine_options_with_persisted_flow_id(self):
         onboarder = OnboardDataflowspec(self.spark, self.onboarding_bronze_silver_params_map)
         schema = (
