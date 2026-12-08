@@ -27,6 +27,9 @@ See [Deploy DQX](./dqx-deployment.md) for bundle and Databricks App setup.
 The [standalone DQX demo](https://github.com/databrickslabs/sdp-meta/tree/main/demo#standalone-dqx-demo)
 shows both modes by running two flows on the same input. Its annotated table
 is the main output of the annotation flow, not a third output of the split flow.
+Configured Lakeflow sinks read all rows from the annotated main table, but
+SDP-META removes the DQX diagnostic columns before applying the sink's
+projection and filters. Query the main table to inspect diagnostics.
 
 ### Annotate
 
@@ -60,18 +63,25 @@ To switch an existing flow into or out of annotation, use a new main table
 and plan the downstream cutover. Moving a flow in the same onboarding batch
 doesn't reset its old table or checkpoint. The quarantine-only `full_refresh`
 migration neither changes the main table's schema nor replays its rows.
-Within a pipeline group, use distinct table names for different modes when
-the publishing mode is unknown: legacy publishing uses the bare table name
-even if schemas differ.
+With legacy publishing, use distinct table names for different modes within a
+pipeline group: legacy publishing uses the bare table name even if schemas
+differ. When onboarding cannot determine the publishing mode, it checks
+qualified targets and does not assume a bare-name collision.
 
 ## Run Silver checks on annotated Bronze
 
-Use an explicit Silver projection instead of `select_exp: ['*']` if the next
-quality engine reserves the same diagnostic names. Combined Bronze/Silver
-onboarding rejects a missing projection or `*` for those flows when the
-annotated Bronze producer is in the same batch, even on the first run.
-For example, to keep
-Bronze diagnostics alongside Silver's own:
+Use an explicit Silver projection if the next quality engine reserves the
+same diagnostic names. Generated combined DQX bundles use
+`select_exp: ["* EXCEPT (_errors, _warnings, _dq_info)"]` to keep all business
+columns. This projection also works when Bronze does not emit `_dq_info`.
+Onboarding checks wildcard projections against annotated Bronze specs when
+they are available, even before Bronze runs. For a Silver-only bundle, set
+`bronze_dataflowspec_table` to the upstream metadata table name if it is in
+the same `sdp_meta_schema` and uses a non-default name. If onboarding cannot
+find the Bronze spec, the runtime schema check still rejects reserved columns
+that reach Silver's quality engine.
+
+To keep Bronze diagnostics alongside Silver's own, rename them:
 
 ```yaml
 - target_table: customers

@@ -54,6 +54,15 @@ class TestSDPSinkWriter(SDPFrameworkTestCase):
         sink_writer.read_input_view()
         mock_spark.readStream.table.assert_called_once_with("test_view")
 
+    def test_sink_strips_diagnostics_before_projection(self):
+        source = self.spark.createDataFrame([(1, "Alice", "warning")], ["id", "name", "_warnings"])
+        mock_spark = MagicMock()
+        mock_spark.readStream.table.return_value = source
+        sink = DLTSink(name="test_sink", format="delta", options={}, select_exp=["*"], where_clause="id > 0")
+        writer = DLTSinkWriter(mock_spark, sink, "checked", drop_columns=("_errors", "_warnings", "_dq_info"))
+        rows = [row.asDict() for row in writer.read_input_view().collect()]
+        self.assertEqual(rows, [{"id": 1, "name": "Alice"}])
+
     @patch('databricks.labs.sdp_meta.pipeline_writers.dp')
     def test_write_to_sink(self, mock_dp):
         dlt_sink = DLTSink(

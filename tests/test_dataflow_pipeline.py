@@ -1839,6 +1839,29 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
         )
         mock_sink_writer.return_value.write_to_sink.assert_called_once_with()
 
+    @patch("databricks.labs.sdp_meta.dataflow_pipeline.DLTSinkWriter")
+    @patch.object(DataflowPipeline, "write_bronze")
+    def test_dqx_annotation_sinks_consume_main_without_diagnostics(self, mock_write_bronze, mock_sink_writer):
+        spec_values = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_values.update(
+            dataQualityExpectations=None,
+            cdcApplyChanges=None,
+            qualityConfig=json.dumps({"engine": "dqx", "engine_options": {"output_mode": "annotate"}}),
+            sinks=json.dumps([{"name": "audit"}]),
+        )
+        pipeline = DataflowPipeline(self.spark, BronzeDataflowSpec(**spec_values), "input_view")
+        sink = MagicMock()
+        with (
+            patch.object(pipeline, "_validate_quality_preflight"),
+            patch.object(DataflowSpecUtils, "get_sinks", return_value=[sink]),
+        ):
+            pipeline.write()
+        mock_write_bronze.assert_called_once_with()
+        mock_sink_writer.assert_called_once_with(
+            self.spark, sink, pipeline._get_target_table_info()[1],
+            drop_columns=("_errors", "_warnings", "_dq_info"),
+        )
+
     def test_quality_preflight_rejects_unsupported_topologies(self):
         """Persisted new-engine rows cannot bypass source-mode restrictions."""
         scenarios = {

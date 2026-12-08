@@ -947,8 +947,12 @@ class SDPMeta:
                 named_parameters["bronze_dataflowspec_path"] = cmd.bronze_dataflowspec_path
         elif cmd.onboard_layer == "silver":
             named_parameters["silver_dataflowspec_table"] = cmd.silver_dataflowspec_table
+            if cmd.uc_enabled and cmd.bronze_dataflowspec_table:
+                named_parameters["bronze_dataflowspec_table"] = cmd.bronze_dataflowspec_table
             if not cmd.uc_enabled:
                 named_parameters["silver_dataflowspec_path"] = cmd.silver_dataflowspec_path
+                if cmd.bronze_dataflowspec_path:
+                    named_parameters["bronze_dataflowspec_path"] = cmd.bronze_dataflowspec_path
         return named_parameters
 
     def _install_folder(self):

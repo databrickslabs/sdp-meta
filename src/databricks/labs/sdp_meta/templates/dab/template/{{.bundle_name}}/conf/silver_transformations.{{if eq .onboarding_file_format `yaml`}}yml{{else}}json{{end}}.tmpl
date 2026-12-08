@@ -7,7 +7,7 @@
   select_exp:
     {{- if and (eq .quality_engine "dqx") (eq .layer "bronze_silver")}}
     # Project business columns so Silver does not inherit Bronze diagnostics.
-    - id
+    - "* EXCEPT (_errors, _warnings, _dq_info)"
     {{- else}}
     - "*"
     {{- end}}
@@ -15,7 +15,7 @@
 [
   {
     "target_table": "example_table",
-    "select_exp": [{{if and (eq .quality_engine "dqx") (eq .layer "bronze_silver")}}"id"{{else}}"*"{{end}}]
+    "select_exp": [{{if and (eq .quality_engine "dqx") (eq .layer "bronze_silver")}}"* EXCEPT (_errors, _warnings, _dq_info)"{{else}}"*"{{end}}]
   }
 ]
 {{- end}}

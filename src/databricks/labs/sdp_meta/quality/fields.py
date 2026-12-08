@@ -7,6 +7,7 @@ QUALITY_ENGINE_MIGRATION_SUFFIX = "quality_engine_migration"
 DQX_ANNOTATE = "annotate"
 DQX_QUARANTINE = "quarantine"
 DQX_MODES = (DQX_ANNOTATE, DQX_QUARANTINE)
+DQX_DIAGNOSTIC_COLUMNS = ("_errors", "_warnings", "_dq_info")
 
 SUPPORTED_LAKEFLOW_GROUPS = (
     "expect",

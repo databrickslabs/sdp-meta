@@ -34,6 +34,7 @@ from databricks.labs.sdp_meta.identifiers import (
 from databricks.labs.sdp_meta.metastore_ops import DeltaPipelinesInternalTableOps, DeltaPipelinesMetaStoreOps
 from databricks.labs.sdp_meta.quality.fields import (
     DQX_ANNOTATE,
+    DQX_DIAGNOSTIC_COLUMNS,
     annotates_dqx,
     quality_engine_field,
     quality_migration_field,
@@ -52,6 +53,7 @@ from databricks.labs.sdp_meta.quality.spi import (
 )
 from databricks.labs.sdp_meta.quality.registry import resolve_quality_engine
 from databricks.labs.sdp_meta.quality.errors import InvalidQualityConfiguration
+from databricks.labs.sdp_meta.quality.projection import select_silver_columns, wildcard_exclusions
 from databricks.labs.sdp_meta.quality.targets import target_identity
 from databricks.labs.sdp_meta.quality.validation import (
     build_lakeflow_quality_config,
@@ -304,32 +306,57 @@ class OnboardDataflowspec:
         self.__write_silver_dataflow_spec(silver_spec)
 
     def __validate_annotated_bronze_consumers(self, bronze_spec, silver_spec):
-        """Check passthrough Silver projections before new Bronze tables exist."""
+        """Check passthrough Silver projections before Bronze tables exist."""
+        metadata_key = "bronze_dataflowspec_table" if self.uc_enabled else "bronze_dataflowspec_path"
+        read_saved = self.bronze_dict_obj.get(metadata_key) and (
+            bronze_spec is None or self.bronze_dict_obj["overwrite"] != "True"
+        )
+        if bronze_spec is None and not read_saved:
+            return
+
         def source_key(details):
             catalog, database, table, path = target_identity(details, include_path=True)
             if self.uc_enabled and table:
                 return ".".join(part.lower() for part in (catalog, database, table) if part)
             return path.rstrip("/") if path and not self.uc_enabled else None
 
-        annotated = {
-            key for row in bronze_spec.where(
+        def annotated_targets(specs):
+            return specs.where(
                 (f.get_json_object("qualityConfig", "$.engine") == "dqx")
                 & (f.get_json_object("qualityConfig", "$.engine_options.output_mode") == DQX_ANNOTATE)
-            ).select("targetDetails").collect()
-            if (key := source_key(row.targetDetails))
-        }
-        if not annotated:
-            return
+            ).select("targetDetails")
+
+        consumers = []
         for row in silver_spec.where(f.col("qualityConfig").isNotNull()).select(
             "dataFlowId", "sourceDetails", "selectExp", "qualityConfig",
         ).collect():
+            wildcards = [
+                exclusions for expr in (row.selectExp or ["*"])
+                if (exclusions := wildcard_exclusions(expr)) is not None
+            ]
+            if wildcards:
+                consumers.append((row, wildcards))
+        if not consumers:
+            return
+        annotated = set()
+        if bronze_spec is not None:
+            annotated.update(source_key(row.targetDetails) for row in annotated_targets(bronze_spec).collect())
+        if read_saved:
+            saved = self.__read_existing_dataflow_specs(self.bronze_dict_obj, "bronze")
+            if saved is not None and "qualityConfig" in saved.columns:
+                if bronze_spec is not None:
+                    saved = saved.join(bronze_spec.select("dataFlowId"), "dataFlowId", "left_anti")
+                annotated.update(source_key(row.targetDetails) for row in annotated_targets(saved).collect())
+        annotated.discard(None)
+        if not annotated:
+            return
+        for row, wildcards in consumers:
             if source_key(row.sourceDetails) not in annotated:
-                continue
-            if row.selectExp and not any(expr and expr.strip() == "*" for expr in row.selectExp):
                 continue
             engine = json.loads(row.qualityConfig)["engine"].casefold()
             plugin = self._quality_engine_cache[engine]
-            conflicts = sorted({"_errors", "_warnings"}.intersection(plugin.reserved_columns()))
+            reserved = set(DQX_DIAGNOSTIC_COLUMNS).intersection(plugin.reserved_columns())
+            conflicts = sorted(set().union(*(reserved - exclusions for exclusions in wildcards)))
             if conflicts:
                 raise InvalidQualityConfiguration(
                     f"Silver flow {row.dataFlowId} reads annotated Bronze with a wildcard or missing "
@@ -386,30 +413,34 @@ class OnboardDataflowspec:
         if not current_rows:
             return new_specs
 
+        legacy_publishing = None
+
+        def uses_legacy_publishing():
+            nonlocal legacy_publishing
+            if legacy_publishing is None:
+                try:
+                    legacy_publishing = bool(self.spark.conf.get("pipelines.target", "").strip()) and not bool(
+                        self.spark.conf.get("pipelines.schema", "").strip()
+                    )
+                except Exception:
+                    # Publishing mode is unknown outside the Lakeflow pipeline.
+                    legacy_publishing = False
+            return legacy_publishing
+
         def table_or_path_keys(row):
             details = row.get("targetDetails")
             catalog, database, table, path = target_identity(details, include_path=True)
             keys = set()
             if table:
-                # Onboarding jobs typically cannot see a pipeline's publishing
-                # mode. Legacy bare names can collide inside a pipeline group.
                 name = ".".join(part.lower() for part in (catalog, database, table) if part)
                 keys.add(("table", name))
                 group = row.get("dataFlowGroup")
-                if not default_publishing_mode and group:
+                if group and uses_legacy_publishing():
                     keys.add(("legacy_table", group, table.lower()))
             if not self.uc_enabled and path:
                 keys.add(("path", path.rstrip("/")))
             return keys
 
-        try:
-            default_publishing_mode = bool(self.spark.conf.get("pipelines.schema", "").strip())
-        except Exception as err:
-            # Serverless onboarding uses Spark Connect, which can reject a
-            # pipeline-only key even when a default value is provided.
-            if "CONFIG_NOT_AVAILABLE" not in str(err):
-                raise
-            default_publishing_mode = False
         current_configs = {
             row["dataFlowId"]: json.loads(row["qualityConfig"])
             if row.get("qualityConfig") else None
@@ -489,9 +520,10 @@ class OnboardDataflowspec:
                             ) == DQX_ANNOTATE)
                         )
                     selection |= target_match
-        incoming_keys = set().union(*(table_or_path_keys(row) for row in current_rows))
+        candidates = existing.filter(selection).select(*existing_columns).collect()
+        incoming_keys = set().union(*(table_or_path_keys(row) for row in current_rows)) if candidates else set()
         existing_rows = []
-        for spec in existing.filter(selection).select(*existing_columns).collect():
+        for spec in candidates:
             row = spec.asDict(recursive=True)
             if row["dataFlowId"] in incoming_ids or incoming_keys.intersection(table_or_path_keys(row)):
                 existing_rows.append(row)
@@ -1138,7 +1170,9 @@ class OnboardDataflowspec:
                     - version (str): Version of the dataflow spec.
                     - overwrite (str): Whether to overwrite the existing dataflow spec table/file or not.
         """
-        self.__write_silver_dataflow_spec(self.__prepare_silver_dataflow_spec())
+        silver_spec = self.__prepare_silver_dataflow_spec()
+        self.__validate_annotated_bronze_consumers(None, silver_spec)
+        self.__write_silver_dataflow_spec(silver_spec)
 
     def __prepare_silver_dataflow_spec(self):
         attributes = [
@@ -2200,7 +2234,7 @@ class OnboardDataflowspec:
         if not select_exp:
             return json.dumps(source_df.schema.jsonValue())
         try:
-            transformed_schema = source_df.selectExpr(*select_exp).schema
+            transformed_schema = select_silver_columns(source_df, select_exp).schema
         except Exception as err:
             raise InvalidQualityConfiguration(
                 f"Flow {onboarding_row['data_flow_id']} cannot resolve its "

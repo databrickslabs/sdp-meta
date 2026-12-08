@@ -2598,7 +2598,22 @@ class EndToEndRenderTests(unittest.TestCase):
                 transformation, = yaml.safe_load(
                     (rendered / "conf" / f"silver_transformations.{extension}").read_text()
                 )
-                self.assertEqual(transformation["select_exp"], ["id"])
+                self.assertEqual(transformation["select_exp"], ["* EXCEPT (_errors, _warnings, _dq_info)"])
+
+    def test_silver_only_bundle_exposes_bronze_metadata_for_preflight(self):
+        with _tempdir() as tmp:
+            rendered = self._render(self._common_answers(layer="silver", quality_engine="dqx"), tmp)
+            job = yaml.safe_load(
+                (rendered / "resources" / "sdp_meta_onboarding_job.yml").read_text()
+            )
+            task = next(
+                task for task in job["resources"]["jobs"]["onboarding"]["tasks"]
+                if task["task_key"] == "onboard_dataflowspecs"
+            )
+            self.assertEqual(
+                task["python_wheel_task"]["named_parameters"]["bronze_dataflowspec_table"],
+                "${var.bronze_dataflowspec_table}",
+            )
 
     def test_dqx_bundle_uses_supported_range_in_all_remote_environments(self):
         dependency = "databricks-labs-dqx>=0.14,<=0.17.2"

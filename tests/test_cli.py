@@ -690,6 +690,17 @@ class CliTests(OnboardingDetailsTestCase):
             "silver_dataflowspec_table": "silver_dataflowspec",
         }
         self.assertEqual(named_parameters, expected_named_parameters)
+        cmd.onboard_layer = "silver"
+        self.assertEqual(
+            sdp_meta._get_onboarding_named_parameters(cmd)["bronze_dataflowspec_table"], "bronze_dataflowspec",
+        )
+        cmd.uc_enabled = False
+        self.assertEqual(
+            sdp_meta._get_onboarding_named_parameters(cmd)["bronze_dataflowspec_path"],
+            "tests/resources/bronze_dataflowspec",
+        )
+        cmd.bronze_dataflowspec_path = None
+        self.assertNotIn("bronze_dataflowspec_path", sdp_meta._get_onboarding_named_parameters(cmd))
 
     @patch("databricks.labs.sdp_meta.cli.WorkspaceClient")
     def test_create_uc_volume(self, mock_workspace_client):

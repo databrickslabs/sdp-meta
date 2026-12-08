@@ -8,6 +8,7 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 from databricks.labs.sdp_meta.quality.errors import InvalidQualityConfiguration
+from databricks.labs.sdp_meta.quality.fields import DQX_DIAGNOSTIC_COLUMNS
 from databricks.labs.sdp_meta.quality.registry import QualityEngineNotAvailable
 from databricks.labs.sdp_meta.quality.spi import QualityEnginePlugin
 
@@ -147,4 +148,4 @@ class DQXQualityEngine(QualityEnginePlugin):
         return []
 
     def reserved_columns(self):
-        return ["_errors", "_warnings", "_dq_info"]
+        return list(DQX_DIAGNOSTIC_COLUMNS)

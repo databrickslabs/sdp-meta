@@ -39,9 +39,7 @@ resources:
               onboard_layer: ${var.layer}
               database: ${var.uc_catalog_name}.${var.sdp_meta_schema}
               onboarding_file_path: /Volumes/${var.uc_catalog_name}/${var.sdp_meta_schema}/${var.conf_volume}/conf/${var.onboarding_file_name}
-              {{- if or (eq .layer "bronze") (eq .layer "bronze_silver")}}
               bronze_dataflowspec_table: ${var.bronze_dataflowspec_table}
-              {{- end}}
               {{- if or (eq .layer "silver") (eq .layer "bronze_silver")}}
               silver_dataflowspec_table: ${var.silver_dataflowspec_table}
               {{- end}}
