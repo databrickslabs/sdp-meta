@@ -1076,6 +1076,40 @@ class QualityValidationTests(SDPFrameworkTestCase):
                 self.assertEqual(select_silver_columns(source, projection).first().asDict(), {"id": 1, "name": "Alice"})
                 self.assertEqual(select_silver_columns(source, ["id + 1 AS next_id"]).first().next_id, 2)
 
+    def test_silver_projection_rewrites_each_wildcard_exclusion(self):
+        from databricks.labs.sdp_meta.quality.projection import select_silver_columns
+
+        source = MagicMock(columns=["id", "email", "_errors", "_warnings"])
+        expressions = [
+            "* EXCEPT (_errors, _warnings, _dq_info)",
+            "upper(email) AS email_u",
+            "src.* except (`_dq_info`)",
+            "* EXCEPT (_dq_info, missing_business_column)",
+            "* EXCEPT (another_business_column)",
+        ]
+        self.assertIs(select_silver_columns(source, expressions), source.selectExpr.return_value)
+        source.selectExpr.assert_called_once_with(
+            "* EXCEPT (_errors, _warnings)",
+            "upper(email) AS email_u",
+            "src.*",
+            "* EXCEPT (missing_business_column)",
+            "* EXCEPT (another_business_column)",
+        )
+        source.drop.assert_not_called()
+        source.selectExpr.reset_mock()
+        source.columns.append("_dq_info")
+        select_silver_columns(source, expressions)
+        source.selectExpr.assert_called_once_with(*expressions)
+
+    def test_silver_projection_runs_with_only_missing_diagnostic_exclusions(self):
+        from databricks.labs.sdp_meta.quality.projection import select_silver_columns
+
+        source = self.spark.createDataFrame([(1, "alice")], ["id", "email"]).alias("src")
+        projection = "src.* EXCEPT (_dq_info)"
+        rows = select_silver_columns(source, [projection, "upper(email) AS email_u"]).collect()
+        self.assertEqual([row.asDict() for row in rows], [{"id": 1, "email": "alice", "email_u": "ALICE"}])
+        self.assertIs(select_silver_columns(source, ["* EXCEPT (_dq_info)"]), source)
+
     def test_silver_only_validates_saved_annotated_bronze_before_writing(self):
         onboarder = OnboardDataflowspec(self.spark, self.onboarding_bronze_silver_params_map)
         onboarder.uc_enabled = True
