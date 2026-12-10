@@ -126,14 +126,6 @@ def gold_sync_rules(root, config, target_config, *, resolve_variable=None, bundl
                       tuple(rebase(p, "exclude") for p in raw_paths("exclude")))
 
 
-def gold_sync_patterns(config, target_config, *, resolve_variable=None, bundle_target=None):
-    """Return resolved include/exclude patterns for a bundle-root sync."""
-    rules = gold_sync_rules(
-        Path.cwd(), config, target_config, resolve_variable=resolve_variable, bundle_target=bundle_target,
-    )
-    return rules.include, rules.exclude
-
-
 def _repository_exclude(git_root: Path) -> Path | None:
     git_dir = git_root / ".git"
     if git_dir.is_file():

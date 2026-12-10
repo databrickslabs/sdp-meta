@@ -48,10 +48,10 @@ def test_model_contract_rejects_malformed_documents(tmp_path, changes, message):
         load_gold_model_spec(spec_path, tmp_path)
 
 
-def test_model_contract_rejects_unhashable_yaml_key(tmp_path):
+def test_model_contract_requires_string_yaml_keys(tmp_path):
     spec = tmp_path / "model.yml"
     spec.write_text("? [version, name]\n: invalid\n")
-    with pytest.raises(yaml.YAMLError, match="unhashable key"):
+    with pytest.raises(yaml.YAMLError, match="expected a string mapping key"):
         load_gold_model_spec(spec, tmp_path)
 
 
@@ -78,6 +78,18 @@ def test_delivery_rejects_invalid_spec_paths(tmp_path):
     assert gold_delivery_errors(tmp_path, "gold/models", {}) == [
         "gold/specs/not_a_file.yaml: Gold spec must be a regular file",
     ]
+
+
+def test_gold_validation_ignores_ancillary_files_and_excluded_notebooks(tmp_path):
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / "sales.sql").write_text("CREATE MATERIALIZED VIEW sales AS SELECT 1")
+    for name in ("README.md", ".gitkeep", ".DS_Store", "draft.py"):
+        (models / name).touch()
+    (tmp_path / ".gitignore").write_text("models/draft.py\n")
+    assert bundle._gold_model_errors(
+        tmp_path, "models", "gold", "main", excluded_from_sync=gold_sync_filter(tmp_path, {}, {}),
+    ) == []
 
 
 def test_gold_validation_reports_invalid_sql_files(tmp_path):

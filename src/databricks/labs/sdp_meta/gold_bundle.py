@@ -40,9 +40,6 @@ def _validate_names(name: str, catalog: str, schema: str) -> None:
         raise ValueError("Bundle name must be 1–255 letters, digits, underscores or hyphens.")
     for kind, value in (("catalog", catalog), ("schema", schema)):
         validate_uc_identifier(value, kind=kind)
-        # The shared identifier regex uses `$`, which accepts a final newline.
-        if value.endswith("\n"):
-            raise ValueError(f"{kind} must not contain a newline.")
 
 
 def _production_schema(schema: str) -> str:

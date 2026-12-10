@@ -3,20 +3,22 @@
 import pytest
 
 from databricks.labs.sdp_meta.gold_bundle_config import load_gold_bundle_config
-from databricks.labs.sdp_meta.gold_sync import gold_sync_filter, gold_sync_patterns
+from databricks.labs.sdp_meta.gold_sync import gold_sync_filter, gold_sync_rules
 
 
-def test_sync_patterns_expand_nested_variables_and_reject_unresolved_contexts():
+def test_sync_patterns_expand_nested_variables_and_reject_unresolved_contexts(tmp_path):
     variables = {"model_dir": "gold/${var.subdir}", "subdir": "models", "loop": "${var.loop}"}
     config = {"sync": {"include": ["${var.model_dir}/*.sql"]}}
-    assert gold_sync_patterns(config, {}, resolve_variable=variables.get) == (("gold/models/*.sql",), ())
+    rules = gold_sync_rules(tmp_path, config, {}, resolve_variable=variables.get)
+    assert rules.include == ("gold/models/*.sql",)
+    assert not rules.exclude
     for pattern, message in (
         ("${var.loop}/**", "cyclic variable reference"),
         ("${workspace.file_path}/**", "unresolved substitution"),
         ("${var.open/**", "invalid substitution"),
     ):
         with pytest.raises(ValueError, match=message):
-            gold_sync_patterns(config, {"sync": {"exclude": [pattern]}}, resolve_variable=variables.get)
+            gold_sync_rules(tmp_path, config, {"sync": {"exclude": [pattern]}}, resolve_variable=variables.get)
 
 
 def test_target_rules_and_gitignore_precedence(tmp_path):
@@ -162,9 +164,9 @@ def test_null_sync_paths_default_to_bundle_root_but_empty_paths_do_not(tmp_path,
     assert gold_sync_filter(tmp_path, {"sync": base}, {"sync": target})(model) is excluded
 
 
-def test_sync_patterns_expand_effective_bundle_target_inside_variable():
+def test_sync_patterns_expand_effective_bundle_target_inside_variable(tmp_path):
     config = {"sync": {"include": ["${var.model_dir}/*.sql"], "exclude": ["gold/${bundle.target}/draft.sql"]}}
     variables = {"model_dir": "gold/${bundle.target}"}
-    assert gold_sync_patterns(config, {}, resolve_variable=variables.get, bundle_target="prod") == (
-        ("gold/prod/*.sql",), ("gold/prod/draft.sql",),
-    )
+    rules = gold_sync_rules(tmp_path, config, {}, resolve_variable=variables.get, bundle_target="prod")
+    assert rules.include == ("gold/prod/*.sql",)
+    assert rules.exclude == ("gold/prod/draft.sql",)

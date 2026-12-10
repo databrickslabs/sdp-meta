@@ -233,6 +233,15 @@ python integration_tests/run_backward_compat_tests.py \
 # results, pass an immutable target tag or SHA. Before v0.2.0 is tagged, use
 # --build_target_from_worktree to test uncommitted local target changes.
 
+# Direct v0.0.10 -> v0.2.0 from the working tree. Leave
+# --phase2_append_onboarding off to test the original spec tables as-is.
+python integration_tests/run_backward_compat_tests.py \
+    --uc_catalog_name="<uc catalog name>" \
+    --profile="<workspace profile>" \
+    --source_version=refs/tags/v0.0.10 --source_profile=legacy \
+    --target_version=v0.2.0 --install_mode=local \
+    --build_target_from_worktree --phase_timeout_min=40
+
 # v0.1.1 -> the v0.2.0 candidate from the working tree. Do not pass
 # --phase2_append_onboarding: prove the original spec tables work unchanged.
 python integration_tests/run_backward_compat_tests.py \

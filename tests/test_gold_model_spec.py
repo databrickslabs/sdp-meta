@@ -132,6 +132,18 @@ def test_native_model_is_required_only_after_authoring(tmp_path):
         load_gold_model_spec(SPEC, tmp_path, require_model=True)
 
 
+def test_model_spec_uses_bundle_yaml_rules(tmp_path):
+    path = tmp_path / "spec.yml"
+    original = SPEC.read_text()
+    path.write_text(original.replace(
+        "  customers: {silver_table: customers}",
+        "  on: &input {silver_table: no}\n  no: {<<: *input, silver_table: orders}",
+    ))
+    spec = load_gold_model_spec(path, tmp_path)
+    assert spec["inputs"]["on"] == {"silver_table": "no"}
+    assert spec["inputs"]["no"] == {"silver_table": "orders"}
+
+
 @pytest.mark.parametrize(
     ("before", "after", "duplicate"),
     [

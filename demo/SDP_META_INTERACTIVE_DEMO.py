@@ -189,7 +189,7 @@ cleanup = dbutils.widgets.get("cleanup").lower() == "true"
 # the demo will reject names the rest of the codebase accepts (or vice
 # versa).
 import re as _re_preinstall
-_REGULAR_IDENT_RE_PREINSTALL = _re_preinstall.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_REGULAR_IDENT_RE_PREINSTALL = _re_preinstall.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 
 def _validate_uc_identifier_preinstall(name, *, kind):
     if not isinstance(name, str) or not name:

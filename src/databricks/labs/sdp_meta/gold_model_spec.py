@@ -8,47 +8,11 @@ from pathlib import Path
 
 import yaml
 
+from databricks.labs.sdp_meta.gold_bundle_config import parse_bundle_yaml
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _DEFAULT_MODEL_DIR = Path("gold/models")
 _SPEC_DIR = Path("gold/specs")
-
-
-class _UniqueKeyLoader(yaml.SafeLoader):
-    def flatten_mapping(self, node):
-        # PyYAML normally discards merge keys when it expands them.
-        merge_seen = False
-        for key_node, _ in node.value:
-            if key_node.tag == "tag:yaml.org,2002:merge":
-                if merge_seen:
-                    raise yaml.constructor.ConstructorError(
-                        "while constructing a mapping", node.start_mark,
-                        "found duplicate key '<<'", key_node.start_mark,
-                    )
-                merge_seen = True
-        super().flatten_mapping(node)
-
-    def construct_mapping(self, node, deep=False):
-        if not isinstance(node, yaml.MappingNode):
-            return super().construct_mapping(node, deep=deep)
-        self.flatten_mapping(node)
-        mapping = {}
-        for key_node, value_node in node.value:
-            key = self.construct_object(key_node, deep=deep)
-            try:
-                duplicate = key in mapping
-            except TypeError as exc:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping", node.start_mark,
-                    "found unhashable key", key_node.start_mark,
-                ) from exc
-            if duplicate:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping", node.start_mark,
-                    f"found duplicate key {key!r}", key_node.start_mark,
-                )
-            mapping[key] = self.construct_object(value_node, deep=deep)
-        return mapping
 
 
 def _mapping(value, label, *, required=(), optional=()):
@@ -119,8 +83,7 @@ def _columns(value, label):
 
 def load_gold_model_spec(spec_path, bundle_dir, *, model_dir=_DEFAULT_MODEL_DIR, require_model=False):
     """Validate a v1 spec; require_model checks file existence, not SQL declarations."""
-    with Path(spec_path).open(encoding="utf-8") as handle:
-        spec = yaml.load(handle, Loader=_UniqueKeyLoader)
+    spec = parse_bundle_yaml(Path(spec_path).read_text(encoding="utf-8"))
     return _validate_gold_model_spec(
         spec, bundle_dir, model_dir=model_dir, require_model=require_model
     )

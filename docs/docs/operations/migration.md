@@ -66,6 +66,21 @@ Legacy flows using `expect_or_quarantine` without a quarantine table
 continue to write the main output and log that quarantine was skipped. To
 enable quarantine for those flows, configure the target and re-onboard.
 
+### Upgrade directly from v0.0.10 to v0.2.0
+
+You can skip v0.1.1. Update the existing jobs and pipelines in place:
+replace the `dlt-meta` wheel with `databricks-labs-sdp-meta==0.2.0`,
+switch the runner notebook to canonical SDP-META imports, and update the
+wheel task package and pipeline configuration together. A wheel-only swap
+leaves the old runner and task references pointing at names v0.2.0 no longer
+supports. Follow the [migration steps below](#step-by-step-migration).
+
+Keep the same pipeline IDs, Bronze and Silver dataflow spec tables, target
+tables, and storage locations. The v0.2.0 runtime reads the original
+v0.0.10 spec tables and supplies missing fields at read time without
+changing their physical schemas. You do not need to re-onboard those specs
+or reset checkpoints just to upgrade. Gold and DQX are optional.
+
 ## Step-by-step migration
 
 ### 1. Update installation

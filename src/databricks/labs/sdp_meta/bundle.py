@@ -1349,21 +1349,27 @@ def _gold_model_errors(
 
     datasets = {}
     declarations_by_name = {}
-    models = sorted(path for path in gold_dir.rglob("*") if path.is_file())
-    sql_files = [path for path in models if path.suffix.lower() == ".sql"]
-    for path in models:
-        if path.suffix.lower() != ".sql":
-            errors.append(f"{path.relative_to(bundle_root)}: only `.sql` source files are allowed")
+    # The broad Gold library glob also matches notebooks; reject those only
+    # when synced. Ancillary files such as README.md are not pipeline sources.
+    sources = sorted(
+        path for path in gold_dir.rglob("*")
+        if path.suffix.lower() in {".sql", ".py", ".ipynb", ".r", ".scala"} and path.is_file()
+    )
+    sql_files = [path for path in sources if path.suffix.lower() == ".sql"]
     if not sql_files:
         errors.append(f"Gold model directory {models_path!r} contains no .sql files")
-    for path in sql_files:
+    for path in sources:
         rel = path.relative_to(bundle_root)
         try:
             if excluded_from_sync is not None and excluded_from_sync(path):
-                errors.append(f"{rel}: Gold model is excluded from bundle sync")
+                if path.suffix.lower() == ".sql":
+                    errors.append(f"{rel}: Gold model is excluded from bundle sync")
                 continue
         except (OSError, UnicodeError) as exc:
             errors.append(f"{rel}: cannot check bundle sync rules ({exc})")
+            continue
+        if path.suffix.lower() != ".sql":
+            errors.append(f"{rel}: only `.sql` source files are allowed")
             continue
         if path.resolve() != path:
             errors.append(f"{rel}: Gold model files must not be symlinks")
@@ -1376,9 +1382,9 @@ def _gold_model_errors(
         if "\x00" in raw_sql:
             errors.append(f"{rel}: Gold SQL must not contain NUL characters")
             continue
-        if any(marker in raw_sql for marker in ("{{", "{%", "{#")):
-            errors.append(f"{rel}: unsupported external template marker; use SDP SQL `${{...}}`")
         sql, quoted_identifiers = _gold_sql_code(raw_sql)
+        if any(marker in sql for marker in ("{{", "{%", "{#")):
+            errors.append(f"{rel}: unsupported external template marker; use SDP SQL `${{...}}`")
         if standalone and any(
             placeholder in sql or any(placeholder in name for name in quoted_identifiers)
             for placeholder in ("${silver_catalog}", "${silver_schema}")
@@ -1447,6 +1453,11 @@ def _gold_variable_resolver(bundle_dir, variables, doc, target):
             if definition.get("type") == "complex":
                 raise ValueError(f"{env_key} cannot set complex bundle variable {name!r}")
             return os.environ[env_key]
+        if local.get(name) is not None:
+            value = local[name]
+            if isinstance(value, (dict, list)) != (definition.get("type") == "complex"):
+                raise ValueError(f"{relative}: invalid type for bundle variable {name!r}")
+            return value
         override = target_variable_definition(target_vars[name]) if name in target_vars else {}
         lookup = (
             override.get("lookup") if "lookup" in override or "default" in override
@@ -1454,11 +1465,6 @@ def _gold_variable_resolver(bundle_dir, variables, doc, target):
         )
         if lookup is not None:
             return None  # Resource lookups require a workspace.
-        if local.get(name) is not None:
-            value = local[name]
-            if isinstance(value, (dict, list)) != (definition.get("type") == "complex"):
-                raise ValueError(f"{relative}: invalid type for bundle variable {name!r}")
-            return value
         return override.get("default", definition.get("default"))
 
     return resolve
@@ -1726,6 +1732,19 @@ def _sdp_meta_sanity_checks(
         except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
             return errors + [f"Invalid standalone Gold resources: {exc}"]
 
+    if gold_enabled is True and target is None and targets:
+        # Without a selected/default target there is no single effective
+        # workflow, onboarding file, or set of variable values to validate.
+        shared_errors = set(errors)
+        for name in sorted(name for name, spec in targets.items() if isinstance(spec, dict)):
+            label = f"Target {name!r}: "
+            errors.extend(
+                error if error.startswith(label) else label + error
+                for error in _sdp_meta_sanity_checks(bundle_dir, name, warnings=warning_messages)
+                if error not in shared_errors
+            )
+        return list(dict.fromkeys(errors))
+
     onboarding_by_file: Dict[Optional[str], List[Dict[str, Any]]] = {}
 
     def _onboarding_flows(file_name: Optional[str]) -> List[Dict[str, Any]]:
@@ -1865,7 +1884,7 @@ def _sdp_meta_sanity_checks(
                 # The base job need not be runnable on its own; its task
                 # fragments can be completed by the selected target.
                 pipes, all_tasks = effective_gold_workflow(
-                    base_pipes, base_tasks, db_yml_doc, target or next(iter(targets), None),
+                    base_pipes, base_tasks, db_yml_doc, target,
                 )
             except ValueError as exc:
                 return errors + [str(exc)]
@@ -2171,7 +2190,7 @@ def bundle_validate(
     )
     if warnings:
         print("sdp-meta sanity check warnings:", file=output)
-        for warning in warnings:
+        for warning in dict.fromkeys(warnings):
             print(f"  - {warning}", file=output)
     if errors:
         print("sdp-meta sanity checks FAILED:", file=output)
@@ -2429,6 +2448,8 @@ def _onboarding_layer_updates(
     bundle_dir: Path,
     pipelines: Dict[str, Any],
     pipeline_spec: PipelineSpec,
+    *,
+    gold: bool = False,
 ) -> List[Tuple[Path, str]]:
     """Prepare variables/job updates so onboarding covers all pipeline layers."""
     variables_path = bundle_dir / "resources" / "variables.yml"
@@ -2441,7 +2462,17 @@ def _onboarding_layer_updates(
             "are required to add a pipeline"
         )
 
-    variables_doc = yaml.safe_load(variables_path.read_text()) or {}
+    from databricks.labs.sdp_meta.gold_bundle_config import parse_bundle_yaml, patch_bundle_yaml
+
+    def read(path):
+        text = path.read_bytes().decode("utf-8")
+        original = parse_bundle_yaml(text) if gold else yaml.safe_load(text) or {}
+        return text, original, copy.deepcopy(original) if gold else original
+
+    def render(text, original, updated):
+        return patch_bundle_yaml(text, original, updated) if gold else yaml.safe_dump(updated, sort_keys=False)
+
+    variables_text, original_variables, variables_doc = read(variables_path)
     variables = variables_doc.get("variables") or {}
     current_layer = _var_default(variables, "layer")
     required = set()
@@ -2466,7 +2497,7 @@ def _onboarding_layer_updates(
         raise ValueError("resources/variables.yml: variable `layer` is missing")
     layer_node["default"] = onboarding_layer
 
-    job_doc = yaml.safe_load(onboarding_job_path.read_text()) or {}
+    job_text, original_job, job_doc = read(onboarding_job_path)
     jobs = (job_doc.get("resources") or {}).get("jobs") or {}
     tasks = (jobs.get("onboarding") or {}).get("tasks") or []
     onboard_task = next(
@@ -2496,10 +2527,10 @@ def _onboarding_layer_updates(
             "${var.silver_dataflowspec_table}"
         )
     updates = [
-        (variables_path, yaml.safe_dump(variables_doc, sort_keys=False)),
-        (onboarding_job_path, yaml.safe_dump(job_doc, sort_keys=False)),
+        (variables_path, render(variables_text, original_variables, variables_doc)),
+        (onboarding_job_path, render(job_text, original_job, job_doc)),
     ]
-    onboarding_path = _resolve_onboarding_path(bundle_dir, None, variables, require_local=True)
+    onboarding_path = _resolve_onboarding_path(bundle_dir, None, variables, require_local=gold)
     onboarding_rows = _load_existing_flows(onboarding_path)
     catalog = _var_default(variables, "uc_catalog_name") or "main"
     bronze_schema = (
@@ -2835,7 +2866,7 @@ def bundle_add_pipeline(
             })
             _wire_gold_target_dependencies(doc, pending)
             pipeline_text = patch_bundle_yaml(pipelines_text, original_doc, doc)
-            onboarding_updates = _onboarding_layer_updates(bundle_dir, merged_pipelines, cmd.pipeline)
+            onboarding_updates = _onboarding_layer_updates(bundle_dir, merged_pipelines, cmd.pipeline, gold=True)
             updates = [(pipelines_path, pipeline_text), *onboarding_updates]
             for path, _ in updates:
                 if path.resolve() != path or not _path_is_within(path, bundle_dir):
@@ -2939,6 +2970,17 @@ class BundleAddGoldCommand:
     """Parameters for idempotently enabling Gold in an existing bundle."""
 
     bundle_dir: str = "."
+
+
+def _find_variable_references(value):
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _find_variable_references(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _find_variable_references(item)
+    elif isinstance(value, str):
+        yield from re.findall(r"\$\{var\.([A-Za-z0-9_-]+)(?:\.[^}]+)?\}", value)
 
 
 def _write_text_files_transactionally(updates: List[Tuple[Path, str]]) -> None:
@@ -3077,7 +3119,15 @@ def bundle_add_gold(
         }
 
         def add_gold_pipeline(section):
+            from databricks.labs.sdp_meta.__about__ import __version__
+
             pipeline = parse_bundle_yaml(_GOLD_PIPELINE_BLOCK)["gold"]
+            for name, default in {
+                "development_enabled": True, "photon_enabled": True, "serverless": True,
+                "sdp_meta_version": __version__,
+            }.items():
+                if name not in merged_variables:
+                    variables.setdefault(name, {"default": default})
             if standalone:
                 pipeline.pop("configuration", None)
             section.setdefault("resources", {}).setdefault("pipelines", {})["gold"] = pipeline
@@ -3140,6 +3190,8 @@ def bundle_add_gold(
             contract_errors.extend(f"Target {target!r}: {error}" for error in _gold_workflow_errors(
                 effective, effective_tasks, standalone=standalone,
             ))
+            for reference in sorted(set(_find_variable_references(effective.get("gold"))) - proposed_variables.keys()):
+                contract_errors.append(f"Target {target!r}: Gold pipeline references undeclared variable `{reference}`")
             target_vars = ((proposed.get("targets") or {}).get(target) or {}).get("variables") or {}
             for name in sorted(target_vars.keys() & ({"gold_enabled", "layer"} if standalone else {"gold_enabled"})):
                 contract_errors.append(f"Target {target!r} overrides immutable `{name}`")
