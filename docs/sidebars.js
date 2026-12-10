@@ -52,6 +52,14 @@ const sidebars = {
         'guides/dlt-sink',
         'guides/multi-source-cdc',
         'guides/row-filters',
+        {
+          type: 'category',
+          label: 'DQX',
+          items: [
+            'concepts/data-quality/dqx',
+            'concepts/data-quality/dqx-deployment',
+          ],
+        },
       ],
     },
     {

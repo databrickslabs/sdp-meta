@@ -16,6 +16,8 @@ from databricks.labs.sdp_meta.dataflow_spec import (
 from databricks.labs.sdp_meta.pipeline_writers import AppendFlowWriter, DLTSinkWriter
 from databricks.labs.sdp_meta.__about__ import __version__
 from databricks.labs.sdp_meta.pipeline_readers import PipelineReaders
+from databricks.labs.sdp_meta.quality.fields import DQX_DIAGNOSTIC_COLUMNS, annotates_dqx
+from databricks.labs.sdp_meta.quality.projection import select_silver_columns
 from databricks.labs.sdp_meta.quality.targets import target_identity
 
 logger = logging.getLogger('databricks.labs.sdp_meta')
@@ -393,7 +395,11 @@ class DataflowPipeline:
             # Quality sinks must consume the declared main dataset, not the
             # unchecked input view. This preserves engine routing, native
             # drop/fail expectations, row filters, and diagnostic cleanup.
-            self._write_sinks(self._get_target_table_info()[1])
+            main_table = self._get_target_table_info()[1]
+            if self.dataflowSpec.sinks and annotates_dqx(json.loads(self.dataflowSpec.qualityConfig)):
+                self._write_sinks(main_table, drop_columns=DQX_DIAGNOSTIC_COLUMNS)
+            else:
+                self._write_sinks(main_table)
             return
 
         self._write_sinks(self.view_name)
@@ -406,12 +412,12 @@ class DataflowPipeline:
                 f"Dataflow write not supported for type= {type(self.dataflowSpec)}"
             )
 
-    def _write_sinks(self, source_view_name):
+    def _write_sinks(self, source_view_name, **writer_options):
         if self.dataflowSpec.sinks:
             dlt_sinks = DataflowSpecUtils.get_sinks(self.dataflowSpec.sinks, self.spark)
             for dlt_sink in dlt_sinks:
                 DLTSinkWriter(
-                    self.spark, dlt_sink, source_view_name
+                    self.spark, dlt_sink, source_view_name, **writer_options
                 ).write_to_sink()
 
     def _validate_quality_preflight(self):
@@ -462,17 +468,17 @@ class DataflowPipeline:
             )
 
         quarantine_target = self._get_quarantine_target_details()
-        missing = [
-            field for field in ("database", "table")
-            if not str(quarantine_target.get(field, "")).strip()
-        ]
-        if not self.uc_enabled and not str(quarantine_target.get("path", "")).strip():
-            missing.append("path")
-        if missing:
-            raise ValueError(
-                f"Flow {self.dataflowSpec.dataFlowId} quality engine requires complete "
-                f"quarantineTargetDetails; missing: {', '.join(missing)}"
-            )
+        if not annotates_dqx(quality_config):
+            required = ("database", "table") if self.uc_enabled else ("database", "table", "path")
+            missing = [
+                field for field in required
+                if not str(quarantine_target.get(field) or "").strip()
+            ]
+            if missing:
+                raise ValueError(
+                    f"Flow {self.dataflowSpec.dataFlowId} quality engine requires complete "
+                    f"quarantineTargetDetails; missing: {', '.join(missing)}"
+                )
         configured_targets = {
             "main": self._get_target_details(),
             "quarantine": quarantine_target,
@@ -656,10 +662,11 @@ class DataflowPipeline:
         where_clause = silver_dataflow_spec.whereClause
         raw_delta_table_stream = self.spark.readStream.table(
             f"{source_cl_name}{source_database}.{source_table}"
-        ).selectExpr(*select_exp) if self.uc_enabled else self.spark.readStream.load(
+        ) if self.uc_enabled else self.spark.readStream.load(
             path=source_details.get("path"),
             format="delta"
-        ).selectExpr(*select_exp)
+        )
+        raw_delta_table_stream = select_silver_columns(raw_delta_table_stream, select_exp)
         raw_delta_table_stream = self.__apply_where_clause(where_clause, raw_delta_table_stream)
         return raw_delta_table_stream.schema
 
@@ -1374,7 +1381,7 @@ class DataflowPipeline:
     def _apply_transformations(self, df, select_exp=None, where_clause=None):
         """Apply common transformations (select and where) to a DataFrame."""
         if select_exp:
-            df = df.selectExpr(*select_exp)
+            df = select_silver_columns(df, select_exp)
         if where_clause:
             where_clause_str = " ".join(where_clause)
             if len(where_clause_str.strip()) > 0:

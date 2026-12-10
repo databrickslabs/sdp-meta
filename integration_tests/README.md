@@ -127,7 +127,7 @@
         python integration_tests/run_integration_tests.py --source=quality_dqx --uc_catalog_name=<<uc catalog name>> --profile=<<DEFAULT>>
         ```
 
-      This scenario runs customer, transaction, store, and product feeds in one pipeline. Each feed has independent DQX rules and main/quarantine targets. Validation checks exact error routing, warning-only overlap, diagnostics, immutable snapshots, and second-update stability.
+      This scenario exercises both DQX output modes in one pipeline. Four feeds (customers, transactions, stores, and products) retain split main/quarantine outputs. A second customer flow omits quarantine configuration and verifies that all rows and diagnostics are retained in a single annotated table. Validation also checks warning-only overlap, persisted snapshots, and second-update stability.
 
       The integration runner pins DQX `0.16.0` for regression coverage in both JSON and YAML runs. Use the [standalone DQX demo](../demo/README.md#standalone-dqx-demo) to exercise DQX `0.17.2`.
 
@@ -232,6 +232,14 @@ python integration_tests/run_backward_compat_tests.py \
 # `main` is intentionally a moving pre-release default. For reproducible
 # results, pass an immutable target tag or SHA. Before v0.2.0 is tagged, use
 # --build_target_from_worktree to test uncommitted local target changes.
+
+# v0.1.1 -> the v0.2.0 candidate from the working tree. Do not pass
+# --phase2_append_onboarding: prove the original spec tables work unchanged.
+python integration_tests/run_backward_compat_tests.py \
+    --uc_catalog_name=<<uc catalog name>> \
+    --source_version=refs/tags/v0.1.1 --source_profile=current \
+    --target_version=v0.2.0 --build_target_from_worktree \
+    --profile=<<DEFAULT>>
 
 # Legacy publishing mode on pipeline-managed standard compute. This creates
 # pipelines with `target=` and `serverless=False`, then upgrades their wheel

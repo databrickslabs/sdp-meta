@@ -3,10 +3,15 @@
 from typing import Any, Iterable, List, Mapping, Optional, Sequence
 
 from databricks.labs.sdp_meta.quality.fields import (
+    DQX_ANNOTATE,
+    DQX_MODES,
+    DQX_QUARANTINE,
     quality_engine_field,
     quality_migration_field,
+    quality_mode_field,
     quality_rules_path_field,
 )
+from databricks.labs.sdp_meta.quality.errors import InvalidQualityConfiguration
 
 
 def _value(row: Mapping[str, Any], field: str):
@@ -27,6 +32,53 @@ def _matching_value(
         ),
         None,
     )
+
+
+def _has_quarantine_option(value):
+    # Spark may expand an empty properties object into a struct of null
+    # fields when another row defines properties.
+    if isinstance(value, Mapping):
+        return any(item is not None for item in value.values())
+    return bool(value)
+
+
+def resolve_dqx_output_mode(row, layer, env, engine):
+    """Resolve the onboarding default without changing old split files."""
+    field = quality_mode_field(layer)
+    mode = _value(row, field)
+    if isinstance(mode, str):
+        mode = mode.strip().lower()
+    if engine != "dqx":
+        if mode is not None:
+            raise InvalidQualityConfiguration(f"{field} is supported only with DQX")
+        return None
+
+    has_target = (
+        any(
+            _has_quarantine_option(_value(row, f"{layer}_{suffix}"))
+            for suffix in (
+                "quarantine_table", "quarantine_table_properties",
+                "quarantine_table_partitions", "quarantine_table_cluster_by",
+                "quarantine_cluster_by", "quarantine_table_cluster_by_auto",
+                "quarantine_table_comment", "quarantine_row_filter",
+            )
+        )
+        or any(
+            _matching_value(row, f"{layer}_{suffix}", env) is not None
+            for suffix in (
+                "database_quarantine", "catalog_quarantine", "quarantine_table_path",
+            )
+        )
+    )
+    if mode is None:
+        return DQX_QUARANTINE if has_target else DQX_ANNOTATE
+    if mode not in DQX_MODES:
+        raise InvalidQualityConfiguration(f"{field} must be 'annotate' or 'quarantine'")
+    if mode == DQX_ANNOTATE and has_target:
+        raise InvalidQualityConfiguration(
+            f"{field}='annotate' cannot configure a quarantine target"
+        )
+    return mode
 
 
 def collect_quality_configuration_errors(
@@ -64,6 +116,13 @@ def collect_quality_configuration_errors(
             rules_path = _matching_value(row, rules_prefix, env)
             legacy_rules = _matching_value(row, legacy_prefix, env)
             migration = _value(row, migration_field)
+            mode_valid = True
+            try:
+                mode = resolve_dqx_output_mode(row, layer, env, engine)
+            except InvalidQualityConfiguration as err:
+                errors.append(prefix + str(err))
+                mode = None
+                mode_valid = False
 
             if not engine:
                 if rules_path or migration:
@@ -121,6 +180,15 @@ def collect_quality_configuration_errors(
                     + "quality engine does not support: "
                     + ", ".join(unsupported)
                 )
+
+            if not mode_valid:
+                continue
+            if mode == DQX_ANNOTATE:
+                if migration is not None:
+                    errors.append(
+                        prefix + f"{migration_field} requires a quarantine output"
+                    )
+                continue
 
             suffix = env if env is not None else "<env>"
             required_targets = [

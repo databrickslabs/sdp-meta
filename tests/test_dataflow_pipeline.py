@@ -1751,6 +1751,40 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
 
         mock_quality_writer.assert_called_once_with()
 
+    def test_quality_preflight_allows_annotation_without_quarantine(self):
+        from databricks.labs.sdp_meta.quality.validation import build_plugin_quality_config
+
+        spec_values = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_values.update(
+            dataQualityExpectations=None, cdcApplyChanges=None, quarantineTargetDetails={}
+        )
+        plugin = MagicMock()
+        plugin.plugin_package = "databricks-labs-sdp-meta"
+        plugin.plugin_version = "0.2.0"
+        plugin.engine_version = "0.17.2"
+        plugin.diagnostic_schema_fingerprint = None
+        plugin.reserved_columns.return_value = ["_errors", "_warnings", "_dq_info"]
+        config = build_plugin_quality_config(
+            engine="dqx",
+            plugin=plugin,
+            rules_path="/Volumes/config/customers.yml",
+            raw_text="[]",
+            document=[],
+            normalized_rules=[],
+            analysis_required=False,
+            target_details=spec_values["targetDetails"],
+            quarantine_target_details={},
+            engine_options={"output_mode": "annotate"},
+        )
+        spec_values["qualityConfig"] = json.dumps(config)
+        pipeline = DataflowPipeline(self.spark, BronzeDataflowSpec(**spec_values), "customers_input")
+        pipeline._validate_quality_preflight()
+
+        config["engine_options"]["output_mode"] = "quarantine"
+        pipeline.dataflowSpec.qualityConfig = json.dumps(config)
+        with self.assertRaisesRegex(ValueError, "requires complete quarantineTargetDetails"):
+            pipeline._validate_quality_preflight()
+
     @patch("databricks.labs.sdp_meta.dataflow_pipeline.DLTSinkWriter")
     def test_quality_preflight_rejects_mixed_config_before_sinks(
         self, mock_sink_writer
@@ -1804,6 +1838,29 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
             pipeline._get_target_table_info()[1],
         )
         mock_sink_writer.return_value.write_to_sink.assert_called_once_with()
+
+    @patch("databricks.labs.sdp_meta.dataflow_pipeline.DLTSinkWriter")
+    @patch.object(DataflowPipeline, "write_bronze")
+    def test_dqx_annotation_sinks_consume_main_without_diagnostics(self, mock_write_bronze, mock_sink_writer):
+        spec_values = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_values.update(
+            dataQualityExpectations=None,
+            cdcApplyChanges=None,
+            qualityConfig=json.dumps({"engine": "dqx", "engine_options": {"output_mode": "annotate"}}),
+            sinks=json.dumps([{"name": "audit"}]),
+        )
+        pipeline = DataflowPipeline(self.spark, BronzeDataflowSpec(**spec_values), "input_view")
+        sink = MagicMock()
+        with (
+            patch.object(pipeline, "_validate_quality_preflight"),
+            patch.object(DataflowSpecUtils, "get_sinks", return_value=[sink]),
+        ):
+            pipeline.write()
+        mock_write_bronze.assert_called_once_with()
+        mock_sink_writer.assert_called_once_with(
+            self.spark, sink, pipeline._get_target_table_info()[1],
+            drop_columns=("_errors", "_warnings", "_dq_info"),
+        )
 
     def test_quality_preflight_rejects_unsupported_topologies(self):
         """Persisted new-engine rows cannot bypass source-mode restrictions."""

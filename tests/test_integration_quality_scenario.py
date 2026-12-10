@@ -97,7 +97,7 @@ def test_dqx_quality_templates_and_rules_are_equivalent():
             / "integration_tests/conf/yml/quality_dqx/onboarding.template.yml"
         ).read_text()
     )
-    assert len(json_rows) == len(yaml_rows) == 4
+    assert len(json_rows) == len(yaml_rows) == 5
     rules_field = "bronze_quality_rules_path_it"
     for json_row, yaml_row in zip(json_rows, yaml_rows):
         assert "/json/quality_dqx/" in json_row.pop(rules_field)
@@ -105,6 +105,7 @@ def test_dqx_quality_templates_and_rules_are_equivalent():
         assert json_row == yaml_row
     assert {row["bronze_table"] for row in json_rows} == {
         "quality_customers",
+        "quality_customers_annotated",
         "quality_transactions",
         "quality_stores",
         "quality_products",
