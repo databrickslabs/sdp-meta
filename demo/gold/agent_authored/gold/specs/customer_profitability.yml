@@ -1,0 +1,25 @@
+version: 1
+name: customer_profitability
+inputs:
+  customers: {silver_table: customers}
+  transactions: {silver_table: transactions}
+  refunds: {silver_table: refunds}
+output:
+  type: materialized_view
+  grain: [customer_id]
+  columns:
+    customer_id: BIGINT
+    lifetime_net_revenue: DECIMAL(18,2)
+model:
+  mode: agent_authored
+  path: gold/models/customer_profitability.sql
+  description: |
+    Return one row for every customer, including customers with no activity.
+    Add settled transaction amounts and subtract posted refunds for those
+    transactions. Attribute each refund to the original transaction's customer.
+    Silver guarantees unique customer, transaction, and refund IDs and
+    non-null amounts in a single currency. Count each transaction and refund
+    once, and return zero for customers with no qualifying activity.
+tests:
+  - unique: [customer_id]
+  - not_null: [customer_id]

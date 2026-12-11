@@ -107,6 +107,16 @@ class AnswersFileTests(unittest.TestCase):
         self.assertEqual(doc["source_format"], "cloudFiles")
         self.assertEqual(doc["onboarding_file_format"], "yaml")
 
+    def test_cloudfiles_gold(self):
+        doc = self._load_answers("cloudfiles_gold.json")
+        self._assert_covers_all_prompts(doc, "cloudfiles_gold")
+        self._assert_enum_values_valid(doc, "cloudfiles_gold")
+        self.assertIs(doc["gold_enabled"], True)
+        self.assertEqual(doc["gold_models_path"], "gold/models")
+        self.assertEqual(doc["layer"], "bronze_silver")
+        self.assertEqual(doc["pipeline_mode"], "split")
+        self.assertEqual(doc["source_format"], "cloudFiles")
+
     def test_kafka_bronze(self):
         doc = self._load_answers("kafka_bronze.json")
         self._assert_covers_all_prompts(doc, "kafka_bronze")
@@ -136,6 +146,7 @@ class AnswersFileTests(unittest.TestCase):
         """Demos use volume_path so the __SET_ME__ guard rails get exercised."""
         for name in (
             "cloudfiles_split.json",
+            "cloudfiles_gold.json",
             "kafka_bronze.json",
             "eventhub_combined.json",
             "delta_split.json",
@@ -328,6 +339,8 @@ class LauncherRegistryTests(unittest.TestCase):
             {
                 "cloudfiles",
                 "cloudfiles_combined",
+                "gold",
+                "gold_at_scale",
                 "multi_pipeline_cloudfiles",
                 "kafka",
                 "eventhub",
@@ -345,6 +358,7 @@ class LauncherRegistryTests(unittest.TestCase):
             {
                 "cloudfiles",
                 "cloudfiles_combined",
+                "gold",
                 "multi_pipeline_cloudfiles",
             },
         )
@@ -500,7 +514,7 @@ class LauncherRegistryTests(unittest.TestCase):
         )
         # Other scenarios should NOT be marked as workspace-required so that
         # `--scenario all` works without credentials.
-        for name in ("cloudfiles", "cloudfiles_combined", "kafka", "eventhub"):
+        for name in ("cloudfiles", "cloudfiles_combined", "gold", "kafka", "eventhub"):
             self.assertFalse(
                 self.module.SCENARIOS[name].recipe_requires_workspace,
                 f"{name} should run offline in dry-run mode",
@@ -523,7 +537,7 @@ class LauncherRegistryTests(unittest.TestCase):
                             f"{name}: topics file missing -> {topics_args[0]}")
 
     def test_scenario_recipe_names_are_real_recipes(self):
-        valid = {"from_uc.py", "from_volume.py", "from_topics.py", "from_inventory.py"}
+        valid = {None, "from_uc.py", "from_volume.py", "from_topics.py", "from_inventory.py"}
         for name, scenario in self.module.SCENARIOS.items():
             self.assertIn(scenario.recipe_name, valid,
                           f"{name}: unknown recipe {scenario.recipe_name}")
@@ -686,6 +700,36 @@ class RewriteAndPrunePathsTests(unittest.TestCase):
         # Unrelated keys remain.
         self.assertEqual(flow["data_flow_id"], "101")
         self.assertEqual(flow["source_details"]["source_table"], "customers")
+
+    def test_prunes_rendered_onboarding_before_bundle_sync(self):
+        import yaml as _yaml
+
+        conf = self._new_conf_with(["silver_transformations.yml"])
+        bundle = conf.parent
+        resources = bundle / "resources"
+        resources.mkdir()
+        (resources / "variables.yml").write_text(_yaml.safe_dump({
+            "variables": {
+                "onboarding_file_name": {"default": "onboarding.yml"},
+            },
+        }))
+        onboarding = conf / "onboarding.yml"
+        onboarding.write_text(_yaml.safe_dump([{
+            "data_flow_id": "101",
+            "bronze_data_quality_expectations_json_dev":
+                "${workspace.file_path}/conf/dqe/customers/bronze_expectations.yml",
+            "silver_transformation_json_dev":
+                "${workspace.file_path}/conf/silver_transformations.yml",
+        }], sort_keys=False))
+
+        self.module._prune_dangling_conf_paths(bundle)
+
+        flow = _yaml.safe_load(onboarding.read_text())[0]
+        self.assertNotIn("bronze_data_quality_expectations_json_dev", flow)
+        self.assertEqual(
+            flow["silver_transformation_json_dev"],
+            "${workspace.file_path}/conf/silver_transformations.yml",
+        )
 
     def test_seeds_quarantine_defaults_when_dqe_kept(self):
         """The engine accesses bronze_quarantine_table unconditionally when
@@ -890,7 +934,9 @@ class EnsureTargetSchemasTests(unittest.TestCase):
 
     def _bundle_with_variables(self, *, sdp_meta="sdp_meta_dab_demo_cf",
                                bronze="sdp_meta_bronze_dab_demo_cf",
-                               silver="sdp_meta_silver_dab_demo_cf") -> Path:
+                               silver="sdp_meta_silver_dab_demo_cf",
+                               gold="sdp_meta_gold_dab_demo",
+                               gold_enabled=False) -> Path:
         import tempfile
         import yaml as _yaml
         tmp = Path(tempfile.mkdtemp(prefix="ensure_schemas_"))
@@ -900,6 +946,8 @@ class EnsureTargetSchemasTests(unittest.TestCase):
                 "sdp_meta_schema": {"default": sdp_meta},
                 "bronze_target_schema": {"default": bronze},
                 "silver_target_schema": {"default": silver},
+                "gold_enabled": {"default": gold_enabled},
+                "gold_target_schema": {"default": gold},
             }
         }, sort_keys=False))
         self.addCleanup(lambda: __import__("shutil").rmtree(tmp))
@@ -912,6 +960,19 @@ class EnsureTargetSchemasTests(unittest.TestCase):
         self.assertEqual(
             self.module._resolve_target_schemas(bundle_dir),
             ["meta_x", "bronze_x", "silver_x"],
+        )
+
+    def test_resolve_includes_gold_schema_only_when_enabled(self):
+        bundle_dir = self._bundle_with_variables(
+            sdp_meta="meta_x",
+            bronze="bronze_x",
+            silver="silver_x",
+            gold="gold_x",
+            gold_enabled=True,
+        )
+        self.assertEqual(
+            self.module._resolve_target_schemas(bundle_dir),
+            ["meta_x", "bronze_x", "silver_x", "gold_x"],
         )
 
     def test_resolve_dedupes_when_combined_pipeline_uses_one_schema(self):
@@ -1117,6 +1178,7 @@ class CustomizedBundleValidationStageTests(unittest.TestCase):
         (root / "conf" / "onboarding.yml").write_text(yaml.safe_dump([
             {
                 "data_flow_id": "1",
+                "source_format": "cloudFiles",
                 "data_flow_group": "primary_group",
                 "bronze_database_dev": "cat.bronze",
                 "bronze_table": "orders_bronze",
@@ -1125,6 +1187,7 @@ class CustomizedBundleValidationStageTests(unittest.TestCase):
             },
             {
                 "data_flow_id": "2",
+                "source_format": "cloudFiles",
                 "data_flow_group": "secondary_group",
                 "bronze_database_dev": "cat.bronze_secondary",
                 "bronze_table": "customers_bronze",
@@ -1244,6 +1307,7 @@ class CustomizedBundleValidationStageTests(unittest.TestCase):
                     scenario,
                     bundle_dir,
                     profile="fevm",
+                    apply_databricks_validate=True,
                 )
                 self.assertEqual(
                     os.environ["DATABRICKS_BUNDLE_TARGET"],
@@ -1283,6 +1347,62 @@ class CustomizedBundleValidationStageTests(unittest.TestCase):
                 tasks["silver"]["depends_on"],
                 [{"task_key": "secondary"}],
             )
+
+    def test_default_and_customized_validation_are_offline_by_default(self):
+        import tempfile
+        from unittest.mock import patch
+
+        scenario = self.module.SCENARIOS["multi_pipeline_cloudfiles"]
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle_dir = Path(tmp)
+            self._write_bundle(bundle_dir)
+            with patch.object(self.module, "bundle_validate") as workspace_validate:
+                self.module.stage_assert_customized_bundle_validation(
+                    scenario, bundle_dir, profile="unused",
+                )
+                self.module.stage_validate(bundle_dir, profile="unused")
+                workspace_validate.assert_not_called()
+
+    def test_main_enables_all_stage_five_workspace_checks_only_on_request_or_deploy(self):
+        from contextlib import ExitStack
+        import tempfile
+        from unittest.mock import patch
+
+        stages = (
+            "stage_bundle_init", "_install_gold_demo_models", "stage_prepare_wheel",
+            "stage_add_flow", "stage_add_independent_pipeline",
+            "stage_assert_duplicate_pipeline_rejected", "stage_recipe",
+            "stage_assert_customized_bundle_validation", "stage_validate",
+            "stage_deploy_and_run",
+        )
+        cases = (
+            ([], False, False),
+            (["--apply-databricks-validate"], True, False),
+            (["--apply-deploy"], True, True),
+        )
+        for flags, validate, deploy in cases:
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                bundle_dir = Path(tmp)
+                argv = [
+                    "launcher", "--uc-catalog-name", "catalog",
+                    "--scenario", "multi_pipeline_cloudfiles", "--out-dir", tmp,
+                    "--profile", "test-profile", *flags,
+                ]
+                stack.enter_context(patch.object(sys, "argv", argv))
+                mocks = {
+                    name: stack.enter_context(patch.object(self.module, name))
+                    for name in stages
+                }
+                mocks["stage_bundle_init"].return_value = bundle_dir
+                self.assertEqual(self.module.main(), 0)
+                mocks["stage_validate"].assert_called_once_with(
+                    bundle_dir, "test-profile", apply_databricks_validate=validate,
+                )
+                mocks["stage_assert_customized_bundle_validation"].assert_called_once_with(
+                    self.module.SCENARIOS["multi_pipeline_cloudfiles"],
+                    bundle_dir, "test-profile", apply_databricks_validate=validate,
+                )
+                self.assertEqual(mocks["stage_deploy_and_run"].called, deploy)
 
     def test_stage_skips_non_multi_pipeline_scenarios(self):
         scenario = self.module.SCENARIOS["cloudfiles"]

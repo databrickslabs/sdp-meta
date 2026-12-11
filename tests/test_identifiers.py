@@ -43,6 +43,9 @@ class IsRegularIdentifierTests(unittest.TestCase):
     def test_space_is_not_regular(self):
         self.assertFalse(is_regular_identifier("data lake"))
 
+    def test_trailing_newline_is_not_regular(self):
+        self.assertFalse(is_regular_identifier("schema\n"))
+
     def test_empty_is_not_regular(self):
         self.assertFalse(is_regular_identifier(""))
 
@@ -86,6 +89,10 @@ class ValidateUcIdentifierRejectsTests(unittest.TestCase):
     def test_control_char_rejected(self):
         with self.assertRaisesRegex(ValueError, r"regular identifier"):
             validate_uc_identifier("bad\x00name", kind="uc_catalog_name")
+
+    def test_trailing_newline_rejected(self):
+        with self.assertRaisesRegex(ValueError, r"regular identifier"):
+            validate_uc_identifier("schema\n", kind="schema")
 
     def test_too_long_rejected(self):
         with self.assertRaisesRegex(ValueError, r"255"):

@@ -96,6 +96,35 @@ to take you from your raw input files to a running Bronze/Silver pipeline —
 authoring `conf/onboarding`, data-quality rules, and silver transformations from
 *your* data, then validating and deploying.
 
+## Build Gold models with an agent
+
+The separate `sdp-meta-gold-builder` skill in `skills/sdp-meta-gold-builder/`
+covers both [standalone and integrated Gold](../guides/gold.md). Use it to
+draft native Lakeflow SQL from a plain-language GoldModelSpec brief, register
+hand-written SQL with a brief, or work directly with native SQL without a brief.
+The general SDP-META skill is not required for standalone Gold.
+
+Copy the entire Gold Builder folder so its workflow reference and example
+come with it. For example, to install it for a Claude Code project:
+
+```bash
+mkdir -p .claude/skills
+cp -r skills/sdp-meta-gold-builder .claude/skills/sdp-meta-gold-builder
+```
+
+Invoke it explicitly on hosts that support manual invocation (for example
+`/sdp-meta-gold-builder` in Claude Code). Otherwise attach the folder and ask
+the agent to follow its `SKILL.md`. Example request:
+
+> Use the SDP-META Gold Builder to scaffold a standalone Gold bundle over
+> `curated.sales.transactions`. Produce `customer_sales` with one row per
+> customer and count their transactions. Show me the YAML brief, reviewed SQL,
+> and test results. Do not deploy.
+
+Use an SDP-META CLI version with the Gold commands. The agent helps author and
+validate the model; the deployed pipeline uses the reviewed SQL and does not
+call the agent at runtime.
+
 ## Troubleshooting
 
 **The agent doesn't seem to use the skill** — for a skill-aware host, confirm the

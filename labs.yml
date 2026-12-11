@@ -95,5 +95,57 @@ commands:
     flags:
       - name: profile
         description: Databricks CLI profile to use for authentication (optional).
+  - name: bundle-init-gold
+    description: Create a standalone native SQL Gold bundle for existing Unity Catalog inputs.
+    is_unauthenticated: true
+    flags:
+      - name: name
+        description: Bundle name (required).
+      - name: catalog
+        description: Unity Catalog output catalog (required).
+      - name: schema
+        description: Unity Catalog output schema (required).
+      - name: output-dir
+        description: Parent directory for the new bundle (defaults to the current directory).
+  - name: bundle-add-gold
+    description: Enable native SQL Gold in an existing SDP-META bundle with Silver producers.
+    is_unauthenticated: true
+    flags:
+      - name: bundle-dir
+        description: Bundle directory (defaults to the current directory).
+  - name: gold-init
+    description: Create a Gold model YAML contract locally without Databricks credentials.
+    is_unauthenticated: true
+    flags:
+      - name: name
+        description: Gold model name (required).
+      - name: silver-inputs
+        description: Comma-separated SDP-META Silver table names (optional).
+      - name: gold-inputs
+        description: Comma-separated upstream Gold model names (optional).
+      - name: uc-inputs
+        description: Comma-separated fully qualified Unity Catalog source names (optional).
+      - name: grain
+        description: Comma-separated output columns that define one row (required).
+      - name: mode
+        description: agent_authored (default) or bring_your_own.
+      - name: description
+        description: Business logic in plain language (required for agent_authored).
+      - name: bundle-dir
+        description: Existing bundle root in which to write the spec (defaults to the current directory).
+      - name: model-dir
+        description: Model directory relative to the bundle root (default gold/models).
+  - name: gold-validate
+    description: Validate a Gold model YAML contract locally without Databricks credentials.
+    is_unauthenticated: true
+    flags:
+      - name: spec
+        description: Path to the Gold model YAML file, relative to the current directory (required).
+      - name: bundle-dir
+        description: Bundle root used to resolve the model path (defaults to the current directory).
+      - name: model-dir
+        description: Model directory relative to the bundle root (default gold/models).
+      - name: require-model
+        description: Require the native SQL model to exist (true or false; default false).
   - name: mcp
     description: Run the sdp-meta Model Context Protocol (MCP) server over stdio so an MCP-capable client can drive sdp-meta scaffolding and inspection. Requires the `mcp` extra (`pip install databricks-labs-sdp-meta[mcp]`).

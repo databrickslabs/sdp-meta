@@ -54,6 +54,17 @@ const sidebars = {
         'guides/row-filters',
         {
           type: 'category',
+          label: 'Native SQL Gold Layer',
+          link: { type: 'doc', id: 'guides/gold' },
+          items: [
+            'guides/gold-standalone',
+            'guides/gold-integrated',
+            'guides/gold-models',
+            'guides/gold-at-scale',
+          ],
+        },
+        {
+          type: 'category',
           label: 'DQX',
           items: [
             'concepts/data-quality/dqx',
