@@ -15,6 +15,7 @@ from flask import Blueprint, jsonify, request
 import _jobs as _jobs_module
 import _subprocess_runner as _runner_module
 from _config import _repo_root
+from services.deploy_quality import resolve_deploy_quality_dependency
 
 try:
     from databricks.labs.sdp_meta.identifiers import validate_uc_identifier
@@ -142,6 +143,18 @@ def handle_deploy_form():
         "dataflowspec_bronze_table": bronze_spec_table,
         "dataflowspec_silver_table": silver_spec_table,
     }
+    specs = []
+    if layer in ('bronze', 'bronze_silver'):
+        specs.append(('bronze', bronze_spec_table, bronze_group))
+    if layer in ('silver', 'bronze_silver'):
+        specs.append(('silver', silver_spec_table, silver_group))
+    try:
+        # A null explicitly disables the CLI's broad "last onboarding" fallback.
+        json_data["quality_engine_dependency"] = resolve_deploy_quality_dependency(
+            current_directory, uc_name, spc_schema, specs
+        )
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
     json_string = json.dumps(json_data)
 
     # Background-thread + polling pattern shared with /onboarding so

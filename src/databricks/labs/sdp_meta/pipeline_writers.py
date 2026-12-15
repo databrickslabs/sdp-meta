@@ -66,15 +66,18 @@ class AppendFlowWriter:
 class DLTSinkWriter:
     """DLT Sink Writer class."""
 
-    def __init__(self, spark, dlt_sink: DLTSink, source_view_name):
+    def __init__(self, spark, dlt_sink: DLTSink, source_view_name, *, drop_columns=()):
         """Init."""
         self.spark = spark
         self.dlt_sink = dlt_sink
         self.source_view_name = source_view_name
+        self.drop_columns = drop_columns
 
     def read_input_view(self):
         """Write to Sink."""
         input_df = self.spark.readStream.table(self.source_view_name)
+        if self.drop_columns:
+            input_df = input_df.drop(*self.drop_columns)
         if self.dlt_sink.select_exp:
             input_df = input_df.selectExpr(*self.dlt_sink.select_exp)
         if self.dlt_sink.where_clause:

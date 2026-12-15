@@ -151,7 +151,7 @@ class SDPMetaRunnerConf:
     username: str = None
     run_name: str = None
     uc_catalog_name: str = None
-    uc_volume_name: str = "dlt_meta_files"
+    uc_volume_name: str = "sdp_meta_files"
     onboarding_file_format: str = "json"  # "json" | "yaml"
     onboarding_file_path: str = "integration_tests/conf/json/onboarding.json"
     onboarding_A2_file_path: str = "integration_tests/conf/json/onboarding_A2.json"
@@ -218,6 +218,12 @@ class SDPMetaRunnerConf:
     # snapshot info
     snapshot_template: str = "integration_tests/conf/json/snapshot-onboarding.template"
 
+    # Release A native Lakeflow quality scenario
+    quality_template: str = "integration_tests/conf/json/quality/onboarding.template"
+    quality_dqx_template: str = (
+        "integration_tests/conf/json/quality_dqx/onboarding.template"
+    )
+
     # multi-source AUTO CDC info (issue #294): three regional bronze CDC
     # sources -> one unified silver SCD-1 ``customers`` table via
     # ``silver_cdc_apply_changes_flows``. No A2 incremental step; no
@@ -250,6 +256,10 @@ class SDPMetaRunnerConf:
             self.eventhub_template = self._to_yaml_variant(self.eventhub_template)
             self.kafka_template = self._to_yaml_variant(self.kafka_template)
             self.snapshot_template = self._to_yaml_variant(self.snapshot_template)
+            self.quality_template = self._to_yaml_variant(self.quality_template)
+            self.quality_dqx_template = self._to_yaml_variant(
+                self.quality_dqx_template
+            )
             self.multi_source_cdc_template = self._to_yaml_variant(
                 self.multi_source_cdc_template
             )
@@ -312,9 +322,9 @@ class SDPMETARunner:
             username=self.wsi._my_username,
             uc_catalog_name=self.args["uc_catalog_name"],
             sdp_meta_schema=f"sdp_meta_dataflowspecs_it_{run_id}",
-            bronze_schema=f"dlt_meta_bronze_it_{run_id}",
+            bronze_schema=f"sdp_meta_bronze_it_{run_id}",
             silver_schema=f"sdp_meta_silver_it_{run_id}",
-            runners_nb_path=f"/Users/{self.wsi._my_username}/dlt_meta_int_tests/{run_id}",
+            runners_nb_path=f"/Users/{self.wsi._my_username}/sdp_meta_int_tests/{run_id}",
             source=self.args["source"] if "source" in self.args else None,
             onboarding_file_format=(
                 self.args["onboarding_file_format"]
@@ -327,7 +337,7 @@ class SDPMETARunner:
             warehouse_id=self.args.get("warehouse_id"),
             # node_type_id=cloud_node_type_id_dict[self.args["cloud_provider_name"]],
             test_output_file_path=(
-                f"/Users/{self.wsi._my_username}/dlt_meta_int_tests/"
+                f"/Users/{self.wsi._my_username}/sdp_meta_int_tests/"
                 f"{run_id}/integration-test-output.csv"
             ),
             # kafka provided args
@@ -378,6 +388,8 @@ class SDPMETARunner:
             "eventhub": "./integration_tests/notebooks/eventhub_runners/",
             "kafka": "./integration_tests/notebooks/kafka_runners/",
             "snapshot": "./integration_tests/notebooks/snapshot_runners/",
+            "quality": "./integration_tests/notebooks/quality_runners/",
+            "quality_dqx": "./integration_tests/notebooks/quality_dqx_runners/",
             "multi_source_cdc": (
                 "./integration_tests/notebooks/multi_source_cdc_runners/"
             ),
@@ -387,7 +399,7 @@ class SDPMETARunner:
         except KeyError:
             raise Exception(
                 "Given source is not supported. Supported sources are: "
-                "cloudfiles, eventhub, kafka, snapshot, multi_source_cdc"
+                "cloudfiles, eventhub, kafka, snapshot, quality, quality_dqx, multi_source_cdc"
             )
 
         return runner_conf
@@ -473,13 +485,16 @@ class SDPMETARunner:
         return created.pipeline_id
 
     def create_workflow_spec(self, runner_conf: SDPMetaRunnerConf):
-        """Create the Databricks Workflow Job given the DLT Meta configuration specs"""
+        """Create the Databricks Workflow Job from SDP-META configuration."""
+        dependencies = [runner_conf.remote_whl_path]
+        if runner_conf.source == "quality_dqx":
+            dependencies.append("databricks-labs-dqx==0.16.0")
         sdp_meta_environments = [
             jobs.JobEnvironment(
                 environment_key="dl_meta_int_env",
                 spec=compute.Environment(
                     client="1",
-                    dependencies=[runner_conf.remote_whl_path],
+                    dependencies=dependencies,
                 ),
             )
         ]
@@ -546,7 +561,12 @@ class SDPMETARunner:
                             else (
                                 "setup_sdp_meta_pipeline_spec"
                                 if runner_conf.source
-                                in ("snapshot", "multi_source_cdc")
+                                in (
+                                    "snapshot",
+                                    "quality",
+                                    "quality_dqx",
+                                    "multi_source_cdc",
+                                )
                                 else "publish_events"
                             )
                         )
@@ -571,6 +591,7 @@ class SDPMETARunner:
                     base_parameters={
                         "uc_enabled": "True",
                         "uc_catalog_name": f"{runner_conf.uc_catalog_name}",
+                        "sdp_meta_schema": f"{runner_conf.sdp_meta_schema}",
                         "bronze_schema": f"{runner_conf.bronze_schema}",
                         "silver_schema": (
                             f"{runner_conf.silver_schema}"
@@ -580,6 +601,7 @@ class SDPMETARunner:
                         ),
                         "output_file_path": f"/Workspace{runner_conf.test_output_file_path}",
                         "run_id": runner_conf.run_id,
+                        "bronze_pipeline_id": runner_conf.bronze_pipeline_id,
                     },
                 ),
             ),
@@ -772,6 +794,20 @@ class SDPMETARunner:
             # 3-task shape: setup -> sdp-meta-pipeline -> validate. No
             # A2 step, no publish_events (seed JSON is already on volume).
             pass
+        elif runner_conf.source in ("quality", "quality_dqx"):
+            # A second update against the same pipeline/checkpoint proves that
+            # the deterministic input is not appended again.
+            tasks.append(
+                jobs.Task(
+                    task_key="quality_second_update",
+                    depends_on=[
+                        jobs.TaskDependency(task_key="bronze_dlt_pipeline")
+                    ],
+                    pipeline_task=jobs.PipelineTask(
+                        pipeline_id=runner_conf.bronze_pipeline_id
+                    ),
+                )
+            )
         else:
             if runner_conf.source == "eventhub":
                 base_parameters = {
@@ -864,6 +900,8 @@ class SDPMETARunner:
             # on that task directly instead of on a separate silver
             # task.
             return "sdp-meta-pipeline"
+        elif source in ("quality", "quality_dqx"):
+            return "quality_second_update"
         else:
             return "bronze_dlt_pipeline"
 
@@ -872,7 +910,7 @@ class SDPMETARunner:
         SchemasAPI(self.ws.api_client).create(
             catalog_name=runner_conf.uc_catalog_name,
             name=runner_conf.sdp_meta_schema,
-            comment="dlt_meta framework schema",
+            comment="sdp_meta framework schema",
         )
         SchemasAPI(self.ws.api_client).create(
             catalog_name=runner_conf.uc_catalog_name,
@@ -950,6 +988,10 @@ class SDPMETARunner:
             template_path = runner_conf.kafka_template
         elif runner_conf.source == "snapshot":
             template_path = runner_conf.snapshot_template
+        elif runner_conf.source == "quality":
+            template_path = runner_conf.quality_template
+        elif runner_conf.source == "quality_dqx":
+            template_path = runner_conf.quality_dqx_template
         elif runner_conf.source == "multi_source_cdc":
             template_path = runner_conf.multi_source_cdc_template
 
@@ -1187,6 +1229,8 @@ class SDPMETARunner:
 
         for notebook in os.listdir(runner_conf.runners_full_local_path):
             local_path = os.path.join(runner_conf.runners_full_local_path, notebook)
+            if not os.path.isfile(local_path):
+                continue
             with open(local_path, "rb") as nb_file:
                 self.ws.workspace.upload(
                     path=f"{runner_conf.runners_nb_path}/runners/{notebook}",
@@ -1287,12 +1331,22 @@ class SDPMETARunner:
         ) as output_file:
             output_file.write(ws_output_file.read())
 
-    def open_job_url(self, runner_conf, created_job):
+    def open_job_url(
+        self,
+        runner_conf,
+        created_job,
+        *,
+        wait_for_completion=False,
+        timeout=timedelta(minutes=90),
+    ):
         runner_conf.job_id = created_job.job_id
         url = f"{self.ws.config.host}/jobs/{created_job.job_id}?o={self.ws.get_workspace_id()}"
-        self.ws.jobs.run_now(job_id=created_job.job_id)
+        waiter = self.ws.jobs.run_now(job_id=created_job.job_id)
         webbrowser.open(url)
         print(f"Job created successfully. job_id={created_job.job_id}, url={url}")
+        if wait_for_completion:
+            waiter.result(timeout=timeout)
+        return waiter
 
     def clean_up(self, runner_conf: SDPMetaRunnerConf):
         print("Cleaning up...")
@@ -1340,6 +1394,7 @@ class SDPMETARunner:
         except Exception as e:
             print(e)
             traceback.print_exc()
+            raise
         # finally:
         #     self.clean_up(runner_conf)
 
@@ -1374,10 +1429,18 @@ def process_arguments() -> dict[str:str]:
         ],
         [
             "source",
-            "Provide source type: cloudfiles, eventhub, kafka, snapshot, multi_source_cdc",
+            "Provide source type: cloudfiles, eventhub, kafka, snapshot, quality, multi_source_cdc",
             str.lower,
             False,
-            ["cloudfiles", "eventhub", "kafka", "snapshot", "multi_source_cdc"],
+            [
+                "cloudfiles",
+                "eventhub",
+                "kafka",
+                "snapshot",
+                "quality",
+                "quality_dqx",
+                "multi_source_cdc",
+            ],
         ],
         [
             "onboarding_file_format",
@@ -1584,18 +1647,17 @@ def get_workspace_api_client(profile=None) -> WorkspaceClient:
        ``~/.databrickscfg`` entry. This is the path
        ``run_integration_tests.py`` and the ``launch_*_demo.py`` scripts
        take when invoked from a developer's terminal.
-    3. **Interactive fallback** — prompts for host + token via ``input()``
-       so ad-hoc local runs without a configured profile still work.
-       Requires a real stdin; do NOT route App / CI traffic through
-       this branch (it raises ``EOFError`` when stdin is not a TTY).
+    3. **SDK default credential chain** — when no profile is supplied, uses
+       ``WorkspaceClient()`` so ``DEFAULT`` profile, PAT environment variables,
+       Azure/GCP credentials, and other SDK-supported non-interactive auth
+       methods work consistently. Background App/CI launchers must never call
+       ``input()`` because stdin may not be attached.
     """
     if os.environ.get("DATABRICKS_APP_PORT"):
         return WorkspaceClient()
     if profile:
         return WorkspaceClient(profile=profile)
-    return WorkspaceClient(
-        host=input("Databricks Workspace URL: "), token=input("Token: ")
-    )
+    return WorkspaceClient()
 
 
 def main():

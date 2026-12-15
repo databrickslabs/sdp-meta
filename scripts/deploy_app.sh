@@ -1,6 +1,6 @@
 #!/bin/bash
 # ─────────────────────────────────────────────────────────────────────────────
-# scripts/deploy_app.sh — deploy the dlt-meta databricks_app to Databricks Apps
+# scripts/deploy_app.sh — deploy the sdp-meta databricks_app to Databricks Apps
 #
 # Why this script exists
 # ──────────────────────
@@ -8,7 +8,7 @@
 # shell out to the sdp-meta CLI (`python -m databricks.labs.sdp_meta.cli`,
 # installed from the wheel that databricks_app/start.sh builds) and to
 # `demo/launch_*_demo.py`. The latter import from src/, demo/, and
-# integration_tests/, so the Apps platform needs the FULL dlt-meta repo at
+# integration_tests/, so the Apps platform needs the FULL sdp-meta repo at
 # the deployment source-code-path (Mode A in databricks_app/start.sh).
 #
 # Mode A requires `app.yaml` and `requirements.txt` at the source-code-path
@@ -23,10 +23,11 @@
 #   demo/               — launch_*_demo.py + conf templates + sample data
 #   integration_tests/  — imported by every demo launcher
 #   databricks_app/     — the Flask app itself
-#   setup.py + MANIFEST.in (and the files MANIFEST.in references)
+#   setup.py + MANIFEST.in + examples/
+#                       — wheel build inputs referenced by setup.py
 #                       — needed by `python setup.py bdist_wheel` at boot
 #
-# Everything else at the repo root (docs/, tests/, examples/, compat/,
+# Everything else at the repo root (docs/, tests/,
 # lakehouse_app/, scripts/, coverage_html_report/, demo_runs/, …) is NOT
 # read at runtime and is deliberately excluded — was 350+ MB of dead weight
 # in the App container before this allow-list change.
@@ -124,7 +125,7 @@ if [[ -f app.yaml ]]; then
 fi
 
 # ── Stage repo into a temp directory ─────────────────────────────────────────
-STAGING="$(mktemp -d -t dltmeta-deploy.XXXXXX)"
+STAGING="$(mktemp -d -t sdpmeta-deploy.XXXXXX)"
 trap 'rm -rf "$STAGING"' EXIT
 
 # Allow-list, NOT exclude-list. Previous versions of this script rsynced the
@@ -132,13 +133,15 @@ trap 'rm -rf "$STAGING"' EXIT
 # unrelated content (docs/ at 336 MB, tests/ at 29 MB, plus coverage_html_report/,
 # examples/, lakehouse_app/, demo_runs/, spark-warehouse/, …) into the App
 # source-code-path on every deploy. None of that is read at runtime: start.sh
-# only requires demo/, src/, integration_tests/ and the databricks_app/ Flask
-# app, plus the setup.py + MANIFEST.in pair (and the files MANIFEST.in
-# references) to build the sdp-meta wheel. Staging is now exactly that subset,
+# only requires demo/, src/, examples/, integration_tests/ and the
+# databricks_app/ Flask app, plus the setup.py + MANIFEST.in pair (and the
+# files MANIFEST.in references) to build the sdp-meta wheel. Staging is now
+# exactly that subset,
 # which both shrinks the upload and makes the App container's filesystem match
 # what start.sh actually verifies on boot.
 APP_RUNTIME_DIRS=(
     src                 # wheel build source (python setup.py bdist_wheel)
+    examples            # packaged MCP JSON/YAML examples required by setup.py
     demo                # launch_*_demo.py + conf templates + sample data
     integration_tests   # imported by every demo launcher
     databricks_app      # the Flask app itself

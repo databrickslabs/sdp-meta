@@ -52,9 +52,11 @@
 # MAGIC | **UC Catalog Name** | Unity Catalog catalog for the demo |
 # MAGIC | **UC Schema Name** | Schema within the catalog |
 # MAGIC | **Data Source** | `dbdatagen` (generate synthetic data) or `github` (download from repo) |
+# MAGIC | **Bronze Quality Engine** | `legacy` (existing DQE expectations), `lakeflow` (built-in quality engine), or `dqx` (Databricks Labs DQX with row diagnostics) |
+# MAGIC | **DQX Output Mode** | When using DQX, `annotate` (default) keeps all Bronze rows with diagnostics and requires an SDP-META build that supports annotation. Use `quarantine` to split flagged rows into a separate table, including with older DQX-capable builds. |
 # MAGIC | **Install Source** | `git_branch` (default — installs SDP-META from the GitHub branch above), `pypi` (installs `databricks-labs-sdp-meta` from PyPI — preferred for published releases), or `whl_file` (installs from a pre-built wheel — preferred when validating a local build) |
 # MAGIC | **Wheel File Path** | Required only when `Install Source = whl_file`. Path to the SDP-META wheel on a Volume / Workspace, e.g. `/Volumes/<catalog>/<schema>/<volume>/sdp_meta-<version>-py3-none-any.whl` |
-# MAGIC | **PyPI Version** | Optional version pin when `Install Source = pypi` (e.g. `0.1.0`). Leave blank to install the latest published `databricks-labs-sdp-meta` |
+# MAGIC | **PyPI Version** | Optional version pin when `Install Source = pypi` (e.g. `0.2.0`). Leave blank to install the latest published `databricks-labs-sdp-meta` |
 
 # COMMAND ----------
 
@@ -84,6 +86,24 @@ dbutils.widgets.dropdown(
     defaultValue="json",
     choices=["json", "yml"],
     label="Onboarding File Format"
+)
+dbutils.widgets.dropdown(
+    name="quality_engine",
+    defaultValue="legacy",
+    choices=["legacy", "lakeflow", "dqx"],
+    label="Bronze Quality Engine"
+)
+dbutils.widgets.dropdown(
+    name="dqx_output_mode",
+    defaultValue="annotate",
+    choices=["annotate", "quarantine"],
+    label="DQX Output Mode"
+)
+dbutils.widgets.dropdown(
+    name="gold_enabled",
+    defaultValue="true",
+    choices=["false", "true"],
+    label="Run Native SQL Gold Stage"
 )
 # Lets the demo install SDP-META either from the GitHub branch
 # (default — anyone can run the demo without building) or from a
@@ -122,8 +142,8 @@ dbutils.widgets.dropdown(
 # Cleanup toggle. Off by default so SAs walking through the demo
 # interactively can keep poking at bronze/silver tables after the
 # notebook finishes. When ``true``, the cleanup cell at the bottom of
-# the notebook drops every per-run resource the demo created
-# (pipelines, runner notebooks, per-run schemas + the per-run
+# the notebook cleans up per-run resources after verifying schema
+# ownership (pipelines, runner notebooks, and schemas including the
 # config volume). The user-supplied UC catalog is intentionally
 # preserved -- it's shared across runs and would clobber other
 # work if dropped here. Use this in CI runs that need to leave the
@@ -142,6 +162,8 @@ uc_catalog_name = dbutils.widgets.get("uc_catalog_name")
 uc_schema_name = dbutils.widgets.get("uc_schema_name")
 data_source = dbutils.widgets.get("data_source")
 onboarding_format = dbutils.widgets.get("onboarding_format")
+quality_engine = dbutils.widgets.get("quality_engine")
+gold_enabled = dbutils.widgets.get("gold_enabled").lower() == "true"
 install_source = dbutils.widgets.get("install_source")
 whl_file_path = dbutils.widgets.get("whl_file_path").strip()
 pypi_version = dbutils.widgets.get("pypi_version").strip()
@@ -167,7 +189,7 @@ cleanup = dbutils.widgets.get("cleanup").lower() == "true"
 # the demo will reject names the rest of the codebase accepts (or vice
 # versa).
 import re as _re_preinstall
-_REGULAR_IDENT_RE_PREINSTALL = _re_preinstall.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_REGULAR_IDENT_RE_PREINSTALL = _re_preinstall.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 
 def _validate_uc_identifier_preinstall(name, *, kind):
     if not isinstance(name, str) or not name:
@@ -207,10 +229,8 @@ if install_source == "whl_file":
     sdp_meta_install_target = whl_file_path
 elif install_source == "pypi":
     # Install the published wheel from PyPI. Optional ``pypi_version``
-    # widget pins a specific release (e.g. ``0.1.0``); leaving it blank
-    # installs the latest. ``databricks-labs-sdp-meta`` is the canonical
-    # PyPI package name; ``dlt-meta`` exists as a compatibility shim that
-    # also resolves to it.
+    # widget pins a specific release (e.g. ``0.2.0``); leaving it blank
+    # installs the latest canonical ``databricks-labs-sdp-meta`` release.
     if pypi_version:
         sdp_meta_install_target = (
             f"databricks-labs-sdp-meta=={pypi_version}"
@@ -220,7 +240,7 @@ elif install_source == "pypi":
 else:
     sdp_meta_install_target = (
         f"git+https://github.com/databrickslabs/"
-        f"dlt-meta.git@{git_branch}"
+        f"sdp-meta.git@{git_branch}"
     )
 
 print(f"Git Branch         : {git_branch}")
@@ -228,6 +248,7 @@ print(f"UC Catalog         : {uc_catalog_name}")
 print(f"UC Schema          : {uc_schema_name}")
 print(f"Data Source        : {data_source}")
 print(f"Onboarding Format  : {onboarding_format}")
+print(f"Bronze Quality     : {quality_engine}")
 print(f"Install Source     : {install_source}")
 print(f"Install Target     : {sdp_meta_install_target}")
 
@@ -243,10 +264,35 @@ print(f"Install Target     : {sdp_meta_install_target}")
 
 # COMMAND ----------
 
-# dbldatagen is only needed for the "dbdatagen" data source option
+# Install the core package first. If DQX is selected, read the compatible
+# DQX requirement from the installed SDP-META distribution metadata rather
+# than duplicating a version range in this demo.
 extra_packages = " dbldatagen" if data_source == "dbdatagen" else ""
 packages = sdp_meta_install_target + extra_packages
-%pip install $packages  # noqa: E999
+%pip install $packages
+
+quality_engine_dependency = "packaging"
+if quality_engine == "dqx":
+    from importlib.metadata import requires as _distribution_requires
+    from packaging.requirements import Requirement as _Requirement
+    from packaging.utils import canonicalize_name as _canonicalize_name
+
+    for _requirement_text in (
+        _distribution_requires("databricks-labs-sdp-meta") or ()
+    ):
+        _requirement = _Requirement(_requirement_text)
+        if _canonicalize_name(_requirement.name) == "databricks-labs-dqx":
+            quality_engine_dependency = (
+                f"'{_requirement.name}{_requirement.specifier}'"
+            )
+            break
+    else:
+        raise RuntimeError(
+            "Installed SDP-META package metadata does not declare the DQX "
+            "optional dependency. Rebuild/reinstall SDP-META with its dqx extra."
+        )
+
+%pip install $quality_engine_dependency
 dbutils.library.restartPython()
 
 # COMMAND ----------
@@ -271,12 +317,14 @@ dbutils.library.restartPython()
 # MAGIC | **9** | **Apply Changes From Snapshot** — SCD Type 1 & 2 |
 # MAGIC | **10** | **DLT Sink** — write to external delta table |
 # MAGIC | **11** | **Multi-Source AUTO CDC** — N regional CDC sources merged into 1 silver target |
+# MAGIC | **12** | **Row-Level Filtering** — UC row filters on Bronze and Silver |
+# MAGIC | **13** | **Auto Loader Schema Inference & Evolution** — no source DDL |
 # MAGIC
 # MAGIC ### Features Demonstrated
 # MAGIC - Metadata-driven onboarding (JSON or YAML → DataflowSpec tables, controlled by the `Onboarding File Format` widget)
 # MAGIC - CloudFiles (Autoloader) ingestion
 # MAGIC - CDC with `apply_changes` (SCD Type 2)
-# MAGIC - Data quality (`expect_or_drop`, `expect_or_quarantine`)
+# MAGIC - Selectable Bronze quality: legacy DQE, built-in Lakeflow, or Databricks Labs DQX
 # MAGIC - Quarantine tables for bad data
 # MAGIC - Liquid clustering (`cluster_by`, `cluster_by_auto`)
 # MAGIC - Silver transformations (column selection, expressions)
@@ -287,6 +335,7 @@ dbutils.library.restartPython()
 # MAGIC - **Apply Changes From Snapshot** — snapshot-based SCD Type 1 & 2
 # MAGIC - **Pipeline Sink** — `dp.create_sink` to write to external delta
 # MAGIC - **Multi-Source AUTO CDC** — N `dp.create_auto_cdc_flow` calls fan in to one silver target ([#294](https://github.com/databrickslabs/sdp-meta/issues/294))
+# MAGIC - **Auto Loader Schema Inference & Evolution** — `schemaHints`, additive columns, and rescued incompatible values without `source_schema_path`
 
 # COMMAND ----------
 
@@ -306,16 +355,19 @@ import json
 import yaml
 import os
 import time
+from uuid import UUID, uuid4
 
 from pyspark.sql import Row
 
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.errors import AlreadyExists, BadRequest, NotFound, ResourceAlreadyExists
 from databricks.sdk.service.pipelines import (
+    FileLibrary,
     NotebookLibrary,
     PipelineLibrary,
 )
 from databricks.sdk.service.workspace import (
-    ExportFormat, Language,
+    ImportFormat, Language,
 )
 
 git_branch = dbutils.widgets.get("git_branch")
@@ -323,6 +375,10 @@ uc_catalog_name = dbutils.widgets.get("uc_catalog_name")
 uc_schema_name = dbutils.widgets.get("uc_schema_name")
 data_source = dbutils.widgets.get("data_source")
 onboarding_format = dbutils.widgets.get("onboarding_format")
+quality_engine = dbutils.widgets.get("quality_engine")
+dqx_output_mode = dbutils.widgets.get("dqx_output_mode")
+dqx_annotates = quality_engine == "dqx" and dqx_output_mode == "annotate"
+gold_enabled = dbutils.widgets.get("gold_enabled").lower() == "true"
 install_source = dbutils.widgets.get("install_source")
 whl_file_path = dbutils.widgets.get("whl_file_path").strip()
 pypi_version = dbutils.widgets.get("pypi_version").strip()
@@ -350,8 +406,61 @@ elif install_source == "pypi":
 else:
     sdp_meta_install_target = (
         f"git+https://github.com/databrickslabs/"
-        f"dlt-meta.git@{git_branch}"
+        f"sdp-meta.git@{git_branch}"
     )
+
+def _check_dqx_output_mode_support(quality_engine, output_mode, install_target):
+    """Check the installed onboarding code, regardless of the install source."""
+    if quality_engine != "dqx":
+        return False
+
+    from importlib import import_module
+
+    module_name = "databricks.labs.sdp_meta.quality.onboarding_preflight"
+    try:
+        preflight = import_module(module_name)
+    except ModuleNotFoundError as err:
+        if err.name not in (module_name, "databricks.labs.sdp_meta.quality"):
+            raise
+        supports_output_mode = False
+    else:
+        supports_output_mode = callable(getattr(preflight, "resolve_dqx_output_mode", None))
+
+    if output_mode == "annotate" and not supports_output_mode:
+        raise RuntimeError(
+            f"Installed SDP-META ({install_target}) does not support DQX annotation. "
+            "Install an SDP-META build with DQX annotation support, or select "
+            "dqx_output_mode=quarantine (--dqx-output-mode quarantine in the launcher)."
+        )
+    return supports_output_mode
+
+
+dqx_supports_output_mode = _check_dqx_output_mode_support(
+    quality_engine, dqx_output_mode, sdp_meta_install_target
+)
+
+# Resolve the DQX dependency from this installed wheel's optional-extra
+# metadata. Pipeline runner notebooks use this exact compatible requirement.
+quality_engine_dependency = "packaging"
+if quality_engine == "dqx":
+    from importlib.metadata import requires as _distribution_requires
+    from packaging.requirements import Requirement as _Requirement
+    from packaging.utils import canonicalize_name as _canonicalize_name
+
+    for _requirement_text in (
+        _distribution_requires("databricks-labs-sdp-meta") or ()
+    ):
+        _requirement = _Requirement(_requirement_text)
+        if _canonicalize_name(_requirement.name) == "databricks-labs-dqx":
+            quality_engine_dependency = (
+                f"'{_requirement.name}{_requirement.specifier}'"
+            )
+            break
+    else:
+        raise RuntimeError(
+            "Installed SDP-META package metadata does not declare its DQX "
+            "optional dependency."
+        )
 
 # Re-validate after re-reading widgets in this cell to match the strict
 # regular SQL identifier rule used everywhere else (issue #261). Cheap
@@ -363,14 +472,25 @@ validate_uc_identifier(uc_schema_name, kind="uc_schema_name widget")
 w = WorkspaceClient()
 
 
-def run_pipeline_and_wait(w, pipeline_id, label=""):
-    """Start a pipeline update and block until it completes."""
-    resp = w.pipelines.start_update(pipeline_id=pipeline_id)
-    update_id = resp.update_id
+class PipelineUpdateError(RuntimeError):
+    """Pipeline terminal failure with the update ID retained for recovery."""
+
+    def __init__(self, pipeline_id, update_id, state, pipeline_url):
+        self.pipeline_id = pipeline_id
+        self.update_id = update_id
+        self.state = state
+        super().__init__(
+            f"Pipeline ended with state: {state}. "
+            f"Check the pipeline UI for details: {pipeline_url}"
+        )
+
+
+def wait_for_pipeline_update(w, pipeline_id, update_id, label=""):
+    """Block until an already-started pipeline update completes."""
     host = w.config.host.rstrip("/")
     pipeline_url = f"{host}/pipelines/{pipeline_id}/updates/{update_id}"
     tag = f" ({label})" if label else ""
-    print(f"Pipeline started{tag} — update_id: {update_id}")
+    print(f"Waiting for pipeline update{tag} — update_id: {update_id}")
     print(f"  URL: {pipeline_url}")
     while True:
         info = w.pipelines.get_update(
@@ -382,14 +502,45 @@ def run_pipeline_and_wait(w, pipeline_id, label=""):
             break
         time.sleep(20)
     if state != "COMPLETED":
-        raise RuntimeError(
-            f"Pipeline ended with state: {state}. "
-            f"Check the pipeline UI for details: {pipeline_url}"
+        raise PipelineUpdateError(
+            pipeline_id, update_id, state, pipeline_url
         )
     print("Pipeline completed successfully.")
 
 
-def create_pipeline(ws, **kwargs):
+def run_pipeline_and_wait(w, pipeline_id, label="", full_refresh=False):
+    """Start a pipeline update and block until it completes."""
+    resp = w.pipelines.start_update(
+        pipeline_id=pipeline_id,
+        full_refresh=full_refresh,
+    )
+    update_id = resp.update_id
+    tag = f" ({label})" if label else ""
+    print(f"Pipeline started{tag} — update_id: {update_id}")
+    wait_for_pipeline_update(w, pipeline_id, update_id, label=label)
+
+
+def find_successor_update(
+    w, pipeline_id, canceled_update_id, timeout_seconds=120
+):
+    """Find the newer update Lakeflow may start after schema discovery."""
+    deadline = time.time() + timeout_seconds
+    while time.time() < deadline:
+        updates = list(
+            w.pipelines.get(pipeline_id).latest_updates or []
+        )
+        update_ids = [update.update_id for update in updates]
+        if canceled_update_id in update_ids:
+            canceled_index = update_ids.index(canceled_update_id)
+            if canceled_index > 0:
+                # latest_updates is ordered newest first. Any entry before the
+                # canceled update was created as its automatic successor.
+                return updates[0].update_id
+        time.sleep(5)
+    return None
+
+
+def create_pipeline(ws, *, retryable_errors=(Exception,), **kwargs):
     """Create a Databricks pipeline, tolerating both the modern ``schema=``
     parameter and the legacy ``target=`` parameter.
 
@@ -415,7 +566,7 @@ def create_pipeline(ws, **kwargs):
     schema_val = kwargs.pop("schema")
     try:
         return ws.pipelines.create(schema=schema_val, **kwargs)
-    except Exception as e_schema:
+    except retryable_errors as e_schema:
         print(
             f"  [warn] pipelines.create(schema={schema_val!r}) failed: "
             f"{type(e_schema).__name__}: {e_schema}"
@@ -472,18 +623,114 @@ def _write_conf(data, path):
 
 bronze_schema = f"{uc_schema_name}_bronze"
 silver_schema = f"{uc_schema_name}_silver"
+gold_schema = f"{uc_schema_name}_gold"
 # DLT direct publishing mode requires a pipeline-level target schema.
 # This schema is a placeholder only — every table sets its own schema
 # via DataflowSpec so nothing is ever written here.
 pipeline_target_schema = f"{uc_schema_name}_pipeline_default"
 
+uc_volume_path = f"/Volumes/{uc_catalog_name}/{uc_schema_name}/config"
+demo_schema_record_file = f"{uc_volume_path}/demo_schema_ownership.json"
+
+
+# BEGIN DEMO OWNERSHIP UUID HELPER
+def _is_demo_uuid(value):
+    try:
+        return isinstance(value, str) and str(UUID(value)) == value
+    except ValueError:
+        return False
+# END DEMO OWNERSHIP UUID HELPER
+
+
+def _demo_schema_fqn(schema):
+    return f"{uc_catalog_name}.{schema}"
+
+
+def _non_gold_demo_schemas():
+    return (uc_schema_name, bronze_schema, silver_schema, pipeline_target_schema)
+
+
+def _get_demo_schema(fqn):
+    try:
+        return w.schemas.get(fqn)
+    except NotFound:
+        return None
+
+
+def _verified_demo_schema(fqn, schema_id):
+    schema = _get_demo_schema(fqn)
+    if schema is not None and schema.schema_id != schema_id:
+        raise RuntimeError(f"Schema {fqn} does not match the demo ownership record")
+    return schema
+
+
+def _read_demo_schema_record():
+    try:
+        with open(demo_schema_record_file) as fh:
+            record = json.load(fh)
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        raise RuntimeError("Invalid demo schema ownership record") from exc
+
+    fqn = _demo_schema_fqn(uc_schema_name)
+    if not (
+        isinstance(record, dict)
+        and record.get("workspace") == w.config.host.rstrip("/")
+        and record.get("run") == fqn
+        and isinstance(record.get("schemas"), dict)
+        and record["schemas"].keys() == set(_non_gold_demo_schemas())
+        and all(_is_demo_uuid(schema_id) for schema_id in record["schemas"].values())
+        and len(set(record["schemas"].values())) == len(record["schemas"])
+    ):
+        raise RuntimeError(f"Unverified demo schema ownership record for {fqn}")
+    return record["schemas"]
+
+
+def _prepare_demo_schemas():
+    config_fqn = _demo_schema_fqn(uc_schema_name)
+    if _get_demo_schema(config_fqn) is not None:
+        schema_ids = _read_demo_schema_record()
+        if schema_ids is None:
+            raise RuntimeError(
+                f"Schema {config_fqn} already exists without a demo ownership "
+                "record. Choose a fresh uc_schema_name."
+            )
+        for name, schema_id in schema_ids.items():
+            fqn = _demo_schema_fqn(name)
+            if _verified_demo_schema(fqn, schema_id) is None:
+                raise RuntimeError(f"Recorded demo schema {fqn} is missing. Choose a fresh uc_schema_name.")
+        return
+
+    # Check for collisions before allocating anything. Strict creates also
+    # fail closed if another run creates a schema after this check.
+    for name in _non_gold_demo_schemas()[1:]:
+        fqn = _demo_schema_fqn(name)
+        if _get_demo_schema(fqn) is not None:
+            raise RuntimeError(f"Schema {fqn} already exists. Choose a fresh uc_schema_name.")
+
+    schema_ids = {}
+    for name in _non_gold_demo_schemas():
+        try:
+            schema = w.schemas.create(name=name, catalog_name=uc_catalog_name)
+        except (AlreadyExists, ResourceAlreadyExists) as exc:
+            raise RuntimeError(
+                f"Schema {_demo_schema_fqn(name)} already exists. Choose a fresh uc_schema_name."
+            ) from exc
+        if not _is_demo_uuid(schema.schema_id) or schema.schema_id in schema_ids.values():
+            raise RuntimeError(f"No valid, distinct schema ID returned for {_demo_schema_fqn(name)}")
+        schema_ids[name] = schema.schema_id
+
+    # Publish evidence only after every schema was created by this run.
+    # A partial setup without a complete record is left for manual review.
+    spark.sql(f"CREATE VOLUME {config_fqn}.config")
+    with open(demo_schema_record_file, "x") as fh:
+        json.dump({"workspace": w.config.host.rstrip("/"), "run": config_fqn, "schemas": schema_ids}, fh)
+
+
+_prepare_demo_schemas()
 spark.sql(f"USE CATALOG {uc_catalog_name}")
-spark.sql(f"CREATE SCHEMA IF NOT EXISTS {uc_schema_name}")
-spark.sql(f"CREATE SCHEMA IF NOT EXISTS {bronze_schema}")
-spark.sql(f"CREATE SCHEMA IF NOT EXISTS {silver_schema}")
-spark.sql(f"CREATE SCHEMA IF NOT EXISTS {pipeline_target_schema}")
 spark.sql(f"USE SCHEMA {uc_schema_name}")
-spark.sql("CREATE VOLUME IF NOT EXISTS config")
 
 # Row-filter UDF (UC Row-Level Security). `bronze_row_filter` /
 # `silver_row_filter` in the onboarding spec is a *reference* to this
@@ -504,16 +751,210 @@ spark.sql(f"""
         OR cid <= 100
 """)
 
-uc_volume_path = (
-    f"/Volumes/{uc_catalog_name}/{uc_schema_name}/config"
-)
-pipeline_id_file = f"{uc_volume_path}/pipeline_id.txt"
-pipeline_name = f"sdp_meta_demo_{uc_schema_name}"
+NON_GOLD_PIPELINE_FILES = {
+    "main": "pipeline_id.txt",
+    "snapshot": "snapshot_pipeline_id.txt",
+    "sink": "sink_pipeline_id.txt",
+    "msc": "msc_pipeline_id.txt",
+    "schema_evolution": "schema_evolution_pipeline_id.txt",
+}
+NON_GOLD_PIPELINE_OWNER_KEY = "sdp_meta_demo.pipeline_owner"
+
+
+def _non_gold_pipeline_context(role, config_schema_id):
+    return {
+        "workspace": w.config.host.rstrip("/"),
+        "run": _demo_schema_fqn(uc_schema_name),
+        "config_schema_id": config_schema_id,
+        "role": role,
+        "target": _demo_schema_fqn(bronze_schema),
+        "name": f"sdp_meta_demo.{role}.{_demo_schema_fqn(uc_schema_name)}",
+    }
+
+
+def _read_non_gold_pipeline_record(role, config_schema_id):
+    # Keep the original paths so legacy bare IDs fail closed.
+    path = f"{uc_volume_path}/{NON_GOLD_PIPELINE_FILES[role]}"
+    try:
+        with open(path) as fh:
+            record = json.load(fh)
+    except FileNotFoundError:
+        try:
+            os.stat(f"{path}.pending")
+        except FileNotFoundError:
+            return path, None
+        raise RuntimeError(f"Incomplete {role} pipeline creation; review {path}.pending")
+    except ValueError as exc:
+        raise RuntimeError(f"Unverified {role} pipeline ownership record: {path}") from exc
+
+    context = _non_gold_pipeline_context(role, config_schema_id)
+    if not (
+        isinstance(record, dict)
+        and all(record.get(key) == value for key, value in context.items())
+        and _is_demo_uuid(record.get("owner"))
+        and _is_demo_uuid(record.get("pipeline_id"))
+    ):
+        raise RuntimeError(f"Unverified {role} pipeline ownership record: {path}")
+    return path, record
+
+
+def _owned_non_gold_pipeline(record):
+    pipeline_id = record["pipeline_id"]
+    try:
+        pipeline = w.pipelines.get(pipeline_id)
+    except NotFound:
+        return None
+    spec = pipeline.spec
+    if not (
+        pipeline.pipeline_id == pipeline_id
+        and pipeline.name == record["name"]
+        and spec is not None
+        and spec.catalog == uc_catalog_name
+        and (spec.schema or spec.target) == bronze_schema
+        and (spec.configuration or {}).get(NON_GOLD_PIPELINE_OWNER_KEY) == record["owner"]
+    ):
+        raise RuntimeError(f"Pipeline {pipeline_id} does not match the {record['role']} ownership record")
+    return pipeline
+
+
+def _non_gold_pipeline_record_for_run(role):
+    schema_ids = _read_demo_schema_record()
+    if schema_ids is None:
+        raise RuntimeError("Missing demo schema ownership record")
+    for name in (uc_schema_name, bronze_schema):
+        if _verified_demo_schema(_demo_schema_fqn(name), schema_ids[name]) is None:
+            raise RuntimeError(f"Recorded demo schema {_demo_schema_fqn(name)} is missing")
+    config_schema_id = schema_ids[uc_schema_name]
+    path, record = _read_non_gold_pipeline_record(role, config_schema_id)
+    return path, record, config_schema_id
+
+
+def _require_owned_non_gold_pipeline_id(role, record):
+    pipeline = _owned_non_gold_pipeline(record) if record is not None else None
+    if pipeline is None:
+        raise RuntimeError(
+            f"No verified {role} pipeline. Review the run's ownership records "
+            "or choose a fresh uc_schema_name."
+        )
+    return pipeline.pipeline_id
+
+
+def _get_or_create_non_gold_pipeline(role, runner_path, configuration):
+    path, record, config_schema_id = _non_gold_pipeline_record_for_run(role)
+    if record is not None:
+        pipeline_id = _require_owned_non_gold_pipeline_id(role, record)
+        print(f"Reusing owned {role} pipeline: {pipeline_id}")
+        return pipeline_id
+
+    record = {**_non_gold_pipeline_context(role, config_schema_id), "owner": str(uuid4())}
+    # Reserve the role before the API call. Leave the reservation intact if a
+    # failure makes creation ambiguous, including failure to persist the ID.
+    with open(f"{path}.pending", "x") as fh:
+        json.dump(record, fh)
+    created = create_pipeline(
+        w,
+        retryable_errors=(BadRequest,),
+        name=record["name"],
+        catalog=uc_catalog_name,
+        schema=bronze_schema,
+        libraries=[PipelineLibrary(notebook=NotebookLibrary(path=runner_path))],
+        configuration={**configuration, NON_GOLD_PIPELINE_OWNER_KEY: record["owner"]},
+        development=True,
+        serverless=True,
+    )
+    if not _is_demo_uuid(created.pipeline_id):
+        raise RuntimeError(f"No valid ID returned for the newly created {role} pipeline")
+    record["pipeline_id"] = created.pipeline_id
+    with open(path, "x") as fh:
+        json.dump(record, fh)
+    pipeline_id = _require_owned_non_gold_pipeline_id(role, record)
+    print(f"Created owned {role} pipeline: {pipeline_id}")
+    return pipeline_id
+
+
+def _get_owned_non_gold_pipeline_id(role):
+    _, record, _ = _non_gold_pipeline_record_for_run(role)
+    return _require_owned_non_gold_pipeline_id(role, record)
+
+
+def _demo_runner_paths(role, schema_id):
+    if role not in ("main", "snapshot") or not _is_demo_uuid(schema_id):
+        raise RuntimeError("Invalid demo runner identity")
+    username = w.current_user.me().user_name
+    if not isinstance(username, str) or not username or "/" in username or username in (".", ".."):
+        raise RuntimeError("Cannot determine the demo runner workspace home")
+    return (
+        f"{uc_volume_path}/runner_{role}.json",
+        f"/Users/{username}/sdp_meta_demo/{schema_id}/sdp_meta_{role}_runner",
+    )
+
+
+def _read_demo_runner(role, schema_id):
+    if role not in ("main", "snapshot"):
+        raise RuntimeError("Invalid demo runner role")
+    receipt = f"{uc_volume_path}/runner_{role}.json"
+    try:
+        with open(receipt) as fh:
+            record = json.load(fh)
+    except FileNotFoundError:
+        return receipt, None, None
+    _, path = _demo_runner_paths(role, schema_id)
+    if not (
+        isinstance(record, dict) and record.get("path") == path
+        and (record.get("object_id") is None or (
+            type(record["object_id"]) is int and record["object_id"] > 0
+        ))
+    ):
+        raise RuntimeError(f"Unverified demo runner ownership record: {receipt}")
+    return receipt, path, record
+
+
+def _owned_demo_runner(path, record):
+    try:
+        status = w.workspace.get_status(path)
+    except NotFound:
+        return False
+    if not record.get("object_id") or status.object_id != record["object_id"]:
+        raise RuntimeError(f"Demo runner {path} does not match the recorded workspace object ID")
+    return True
+
+
+def _get_or_create_demo_runner(role, content):
+    schema_ids = _read_demo_schema_record()
+    if schema_ids is None:
+        raise RuntimeError("Missing demo schema ownership record")
+    schema_id = schema_ids[uc_schema_name]
+    if _verified_demo_schema(_demo_schema_fqn(uc_schema_name), schema_id) is None:
+        raise RuntimeError("Recorded demo config schema is missing")
+    receipt, path, record = _read_demo_runner(role, schema_id)
+    if record is not None:
+        if not _owned_demo_runner(path, record):
+            raise RuntimeError(f"Recorded demo runner is missing: {path}")
+        return f"/Workspace{path}"
+    _, path = _demo_runner_paths(role, schema_id)
+    # Reserve the path first; never overwrite or adopt a workspace object.
+    with open(receipt, "x") as fh:
+        json.dump({"path": path}, fh)
+    w.workspace.mkdirs(path.rsplit("/", 1)[0])
+    w.workspace.upload(path, content.encode("utf-8"), format=ImportFormat.SOURCE,
+                       language=Language.PYTHON, overwrite=False)
+    object_id = w.workspace.get_status(path).object_id
+    if type(object_id) is not int or object_id <= 0:
+        raise RuntimeError(f"No valid workspace object ID returned for {path}")
+    with open(receipt, "w") as fh:
+        json.dump({"path": path, "object_id": object_id}, fh)
+    return f"/Workspace{path}"
+
+
+gold_pipeline_id_file = f"{uc_volume_path}/gold_pipeline_id.txt"
+gold_pipeline_name = f"sdp_meta_gold_demo_{uc_schema_name}"
 
 print(f"Catalog          : {uc_catalog_name}")
 print(f"Config Schema    : {uc_catalog_name}.{uc_schema_name}")
 print(f"Bronze Schema    : {uc_catalog_name}.{bronze_schema}")
 print(f"Silver Schema    : {uc_catalog_name}.{silver_schema}")
+if gold_enabled:
+    print(f"Gold Schema      : {uc_catalog_name}.{gold_schema}")
 print(f"Pipeline Default : {uc_catalog_name}.{pipeline_target_schema}")
 print(f"Volume           : {uc_volume_path}")
 
@@ -531,16 +972,21 @@ ddl_path = f"{resources_path}/ddl"
 incremental_data_path = f"{resources_path}/incremental_data"
 conf_path = f"{demo_path}/conf"
 dqe_path = f"{conf_path}/dqe"
+quality_path = f"{conf_path}/quality/{quality_engine}"
 transformation_path = conf_path
 onboarding_file_path = f"{uc_volume_path}/onboarding.{onboarding_format}"
 af_data_path = f"{data_path}/append_flow"
 snapshot_data_path = f"{data_path}/snapshots"
 sink_path = f"{uc_volume_path}/data/sink"
+inferred_schema_data_path = (
+    f"{data_path}/autoloader_schema_demo/landing"
+)
 
 for path in [
     demo_path, resources_path, data_path, ddl_path,
-    incremental_data_path, conf_path, dqe_path,
+    incremental_data_path, conf_path, dqe_path, quality_path,
     af_data_path, snapshot_data_path, sink_path,
+    inferred_schema_data_path,
 ]:
     os.makedirs(path, exist_ok=True)
 
@@ -548,9 +994,11 @@ print(f"Volume path       : {uc_volume_path}")
 print(f"Data path         : {data_path}")
 print(f"DDL path          : {ddl_path}")
 print(f"DQE path          : {dqe_path}")
+print(f"Quality path      : {quality_path}")
 print(f"Append Flow path  : {af_data_path}")
 print(f"Snapshot path     : {snapshot_data_path}")
 print(f"Sink path         : {sink_path}")
+print(f"Inferred data path: {inferred_schema_data_path}")
 print(f"Onboarding file   : {onboarding_file_path}")
 
 # COMMAND ----------
@@ -558,14 +1006,16 @@ print(f"Onboarding file   : {onboarding_file_path}")
 # MAGIC %md
 # MAGIC ### 1.4 Create Configuration Files
 # MAGIC
-# MAGIC DDL schemas, data quality expectations, and silver transformation
+# MAGIC DDL schemas, selectable Bronze quality rules, and silver transformation
 # MAGIC configs are created inline so the notebook is fully self-contained.
 # MAGIC
 # MAGIC > **DDL Schemas**: define column types for each source.
 # MAGIC > See: [demo/resources/ddl/](https://github.com/databrickslabs/sdp-meta/tree/main/demo/resources/ddl)
 # MAGIC
-# MAGIC > **Data Quality**: `expect_or_drop` and `expect_or_quarantine`.
-# MAGIC > See: [json/dqe/](https://github.com/databrickslabs/sdp-meta/tree/main/demo/conf/json/dqe) or [yml/dqe/](https://github.com/databrickslabs/sdp-meta/tree/main/demo/conf/yml/dqe)
+# MAGIC > **Data Quality**: choose legacy DQE, built-in Lakeflow rules, or
+# MAGIC > Databricks Labs DQX checks. The selected engine is applied to the
+# MAGIC > standard Bronze feeds; Silver CDC retains legacy expectations because
+# MAGIC > it uses the existing `apply_changes` path.
 # MAGIC
 # MAGIC > **Silver Transformations**: column selection and expressions.
 # MAGIC > See: [json/silver_transformations.json](https://github.com/databrickslabs/sdp-meta/blob/main/demo/conf/json/silver_transformations.json) or [yml/silver_transformations.yml](https://github.com/databrickslabs/sdp-meta/blob/main/demo/conf/yml/silver_transformations.yml)
@@ -681,6 +1131,76 @@ bronze_dqe = {
     },
 }
 
+# Lakeflow routes a row to quarantine when an ``expect_or_quarantine``
+# predicate is false. DQX annotates the Bronze table or splits flagged rows.
+lakeflow_quality = {
+    "customers": {
+        "expect_or_drop": {
+            "no_rescued_data": "_rescued_data IS NULL",
+        },
+        "expect_or_quarantine": {
+            "customer_id_required": "customer_id IS NOT NULL",
+        },
+    },
+    "transactions": {
+        "expect_or_drop": {
+            "no_rescued_data": "_rescued_data IS NULL",
+        },
+        "expect_or_quarantine": {
+            "transaction_id_required": "transaction_id IS NOT NULL",
+            "customer_id_required": "customer_id IS NOT NULL",
+        },
+    },
+    "products": {
+        "expect_or_drop": {
+            "no_rescued_data": "_rescued_data IS NULL",
+        },
+        "expect_or_quarantine": {
+            "product_id_required": "product_id IS NOT NULL",
+        },
+    },
+    "stores": {
+        "expect_or_drop": {
+            "no_rescued_data": "_rescued_data IS NULL",
+        },
+        "expect_or_quarantine": {
+            "store_id_required": "store_id IS NOT NULL",
+        },
+    },
+}
+
+
+def _dqx_required_checks(*columns):
+    return [
+        {
+            "name": f"{column}_required",
+            "criticality": "error",
+            "check": {
+                "function": "is_not_null",
+                "arguments": {"column": column},
+            },
+        }
+        for column in columns
+    ]
+
+
+dqx_quality = {
+    "customers": _dqx_required_checks("customer_id"),
+    "transactions": _dqx_required_checks(
+        "transaction_id", "customer_id"
+    ),
+    "products": _dqx_required_checks("product_id"),
+    "stores": _dqx_required_checks("store_id"),
+}
+dqx_quality["customers"].append({
+    "name": "email_present_warning",
+    "criticality": "warn",
+    "check": {
+        "function": "is_not_null_and_not_empty",
+        "arguments": {"column": "email"},
+    },
+})
+
 silver_dqe = {
     "customers_silver_dqe": {
         "expect_or_drop": {
@@ -715,6 +1235,35 @@ for dqe_set in [bronze_dqe, silver_dqe]:
         out_path = f"{dqe_path}/{basename}.{conf_ext}"
         _write_conf(content, out_path)
         print(f"  Created: {out_path}")
+
+if quality_engine in ("lakeflow", "dqx"):
+    selected_quality = (
+        lakeflow_quality if quality_engine == "lakeflow" else dqx_quality
+    )
+    for basename, content in selected_quality.items():
+        out_path = f"{quality_path}/{basename}.{conf_ext}"
+        _write_conf(content, out_path)
+        print(f"  Created: {out_path}")
+
+
+def _configure_bronze_quality(feed, basename):
+    """Apply the selected Bronze quality mode without mixing old/new fields."""
+    if quality_engine == "legacy":
+        return feed
+    feed.pop("bronze_data_quality_expectations_json_prod", None)
+    feed["bronze_quality_engine"] = quality_engine
+    feed["bronze_quality_rules_path_prod"] = (
+        f"{quality_path}/{basename}.{conf_ext}"
+    )
+    # Older DQX builds use the quarantine target alone to produce split output.
+    if quality_engine == "dqx" and dqx_supports_output_mode:
+        feed["bronze_quality_mode"] = dqx_output_mode
+    if dqx_annotates:
+        for key in list(feed):
+            if key.startswith(("bronze_quarantine_", "bronze_catalog_quarantine_",
+                               "bronze_database_quarantine_")):
+                del feed[key]
+    return feed
 
 # COMMAND ----------
 
@@ -805,7 +1354,7 @@ print(f"  Created: {snap_st_path}")
 # MAGIC - **dbdatagen**: generates synthetic data using
 # MAGIC   [dbldatagen](https://github.com/databrickslabs/dbldatagen)
 # MAGIC - **github**: downloads sample data from the
-# MAGIC   [dlt-meta repo](https://github.com/databrickslabs/sdp-meta/tree/main/demo/resources)
+# MAGIC   [sdp-meta repo](https://github.com/databrickslabs/sdp-meta/tree/main/demo/resources)
 
 # COMMAND ----------
 
@@ -1052,7 +1601,7 @@ else:  # github
     import requests
 
     REPO_OWNER = "databrickslabs"
-    REPO_NAME = "dlt-meta"
+    REPO_NAME = "sdp-meta"
 
     def download_file(source, destination):
         raw_url = (
@@ -1440,7 +1989,7 @@ def _load_sample_onboarding_text(onboarding_format, conf_ext, git_branch):
     Resolution order (first match wins):
 
     1. **Workspace co-located** — when the notebook was imported as part of
-       the dlt-meta repo (so its workspace path contains ``/demo/``), we
+       the sdp-meta repo (so its workspace path contains ``/demo/``), we
        read the sibling ``demo/conf/{json|yml}/sample_onboarding.{json|yml}``
        directly via ``open()``. Fast, offline-friendly.
     2. **GitHub raw fallback** — when the notebook was uploaded standalone
@@ -1484,10 +2033,10 @@ def _load_sample_onboarding_text(onboarding_format, conf_ext, git_branch):
         return resp.text, raw_url
     raise RuntimeError(
         f"Could not load sample onboarding file. Notebook path "
-        f"({nb_path}) is not under a dlt-meta repo checkout, and the "
+        f"({nb_path}) is not under a sdp-meta repo checkout, and the "
         f"GitHub fallback at {raw_url} returned HTTP "
         f"{resp.status_code}. Either re-import the notebook under the "
-        f"dlt-meta repo, or set the 'git_branch' widget to a branch that "
+        f"sdp-meta repo, or set the 'git_branch' widget to a branch that "
         f"contains {rel_path}."
     )
 
@@ -1507,27 +2056,38 @@ rendered_text = Template(sample_text).safe_substitute(
     silver_schema=silver_schema,
 )
 
-print(
-    f"--- {sample_onboarding_source} (rendered as {onboarding_format}) ---\n"
-)
-print(rendered_text)
-
 if conf_ext in ("yml", "yaml"):
     onboarding_json = yaml.safe_load(rendered_text)
 else:
     onboarding_json = json.loads(rendered_text)
 
+for feed in onboarding_json:
+    _configure_bronze_quality(feed, feed["bronze_table"])
+
+print(
+    f"--- {sample_onboarding_source} "
+    f"(rendered as {onboarding_format}, quality={quality_engine}) ---\n"
+)
+if conf_ext in ("yml", "yaml"):
+    print(yaml.dump(
+        onboarding_json, default_flow_style=False, allow_unicode=True
+    ))
+else:
+    print(json.dumps(onboarding_json, indent=2))
+
 _write_onboarding(onboarding_json, onboarding_file_path)
 
 print(f"Onboarding file: {onboarding_file_path}")
 print(f"Data flows: {len(onboarding_json)} (customers, transactions)")
+print(f"Bronze quality engine: {quality_engine}")
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ### 2.2 Verify the Onboarding File on the UC Volume
 # MAGIC
-# MAGIC Cell 2.1 printed the *rendered template*. This cell prints the
+# MAGIC Cell 2.1 printed the rendered template after applying the selected
+# MAGIC Bronze quality engine. This cell prints the
 # MAGIC bytes that actually landed on the UC volume after
 # MAGIC `_write_onboarding(...)` serialized them — confirming round-trip
 # MAGIC fidelity in the format you selected. This is the exact file the
@@ -1602,6 +2162,33 @@ display(
 # COMMAND ----------
 
 # MAGIC %md
+# MAGIC ### 2.5 DQE Without Quarantine Metadata
+# MAGIC
+# MAGIC The customers and transactions Silver DQE files contain drop rules but
+# MAGIC no `expect_or_quarantine` rules. Their onboarding entries therefore do
+# MAGIC not need quarantine table metadata. SDP-META retains the DQE rules and
+# MAGIC leaves `quarantineTargetDetails` empty.
+
+# COMMAND ----------
+
+display(
+    spark.sql(
+        f"""
+        SELECT
+          dataFlowId,
+          targetDetails['table'] AS silver_table,
+          quarantineTargetDetails,
+          dataQualityExpectations
+        FROM {uc_catalog_name}.{uc_schema_name}.silver_dataflowspec
+        WHERE dataFlowId IN ('100', '101')
+        ORDER BY dataFlowId
+        """
+    )
+)
+
+# COMMAND ----------
+
+# MAGIC %md
 # MAGIC ---
 # MAGIC ## Stage 3: Create Lakeflow Spark Declarative Pipeline
 # MAGIC
@@ -1621,19 +2208,12 @@ display(
 
 # COMMAND ----------
 
-import base64
-
-notebook_name = "sdp_meta_pipeline_runner"
-notebook_dir = (
-    f"/Workspace/Users/"
-    f"{spark.sql('SELECT current_user()').first()[0]}"
-    f"/sdp_meta_demo"
-)
-
 runner_content = (
     "# Databricks notebook source\n"
     'sdp_meta_whl = spark.conf.get("sdp_meta_whl")\n'
-    "%pip install $sdp_meta_whl  # noqa: E999\n"
+    'quality_engine_dependency = spark.conf.get('
+    '"quality_engine_dependency", "packaging")\n'
+    "%pip install $sdp_meta_whl $quality_engine_dependency\n"
     "\n"
     "# COMMAND ----------\n"
     "\n"
@@ -1646,20 +2226,7 @@ runner_content = (
     ")\n"
 )
 
-encoded = base64.b64encode(
-    runner_content.encode("utf-8")
-).decode("utf-8")
-
-w.workspace.mkdirs(notebook_dir)
-w.workspace.import_(
-    content=encoded,
-    path=f"{notebook_dir}/{notebook_name}",
-    format=ExportFormat.SOURCE,
-    language=Language.PYTHON,
-    overwrite=True,
-)
-
-runner_notebook_path = f"{notebook_dir}/{notebook_name}"
+runner_notebook_path = _get_or_create_demo_runner("main", runner_content)
 print(f"Runner notebook created: {runner_notebook_path}")
 
 # COMMAND ----------
@@ -1668,13 +2235,12 @@ print(f"Runner notebook created: {runner_notebook_path}")
 # MAGIC
 # MAGIC The cell below creates the Lakeflow Spark Declarative Pipeline
 # MAGIC programmatically using the Databricks SDK, then starts it and
-# MAGIC waits for completion. The pipeline ID is persisted to the UC
-# MAGIC Volume so later stages can trigger reruns without manual
-# MAGIC interaction.
+# MAGIC waits for completion. Later stages verify the pipeline against
+# MAGIC the ownership record in the UC Volume before starting updates.
 
 # COMMAND ----------
 
-# All 3 pipelines (main, snapshot, sink) reuse the same install target
+# All non-Gold pipelines reuse the same install target
 # resolved from the ``install_source`` / ``whl_file_path`` widgets. The
 # runner notebooks read this value via ``spark.conf.get("sdp_meta_whl")``
 # and feed it straight to ``%pip install`` — works for both
@@ -1692,47 +2258,10 @@ pipeline_config = {
         f"{uc_catalog_name}.{uc_schema_name}.silver_dataflowspec"
     ),
     "sdp_meta_whl": git_url_for_pip,
+    "quality_engine_dependency": quality_engine_dependency,
 }
 
-# Create pipeline (idempotent: skip if already exists)
-existing = [
-    p for p in w.pipelines.list_pipelines()
-    if p.name == pipeline_name
-]
-if existing:
-    pipeline_id = existing[0].pipeline_id
-    print(f"Reusing existing pipeline: {pipeline_id}")
-else:
-    # Spark Declarative Pipelines direct publishing mode requires
-    # a pipeline-level target schema. DataflowPipeline sets
-    # catalog+schema on every @dp.table() call from DataflowSpec
-    # (bronze_database_prod / silver_database_prod),
-    # so this target is never used for actual routing.
-    # A dedicated placeholder schema is used to keep it separate from
-    # the DataflowSpec metadata schema and the Bronze/Silver data schemas.
-    # Uses schema= on DPM-enabled workspaces and falls back to target=
-    # on non-DPM workspaces (see create_pipeline helper).
-    created = create_pipeline(
-        w,
-        name=pipeline_name,
-        catalog=uc_catalog_name,
-        schema=bronze_schema,
-        libraries=[
-            PipelineLibrary(
-                notebook=NotebookLibrary(path=runner_notebook_path)
-            )
-        ],
-        configuration=pipeline_config,
-        development=True,
-        serverless=True,
-    )
-    pipeline_id = created.pipeline_id
-    print(f"Pipeline created: {pipeline_id}")
-
-with open(pipeline_id_file, "w") as fh:
-    fh.write(pipeline_id)
-print(f"Pipeline ID saved to: {pipeline_id_file}")
-
+pipeline_id = _get_or_create_non_gold_pipeline("main", runner_notebook_path, pipeline_config)
 run_pipeline_and_wait(w, pipeline_id, label="initial load")
 
 # COMMAND ----------
@@ -1840,31 +2369,32 @@ display(
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### 4.3 Quarantine Tables — Bad Records
+# MAGIC ### 4.3 Where Quality Findings Appear
 # MAGIC
-# MAGIC Records with NULL primary keys or malformed data are routed
-# MAGIC here by `expect_or_quarantine` rules.
-# MAGIC See: [DQE config](https://github.com/databrickslabs/sdp-meta/blob/main/demo/conf/json/dqe/customers.json)
+# MAGIC **DQX annotation** keeps every row in Bronze and displays flagged
+# MAGIC rows directly from that table. There is no quarantine output.
+# MAGIC **DQX quarantine** writes flagged rows with diagnostics to a separate
+# MAGIC table; warning-only rows are still kept in the main table.
+# MAGIC Legacy and Lakeflow continue to display their quarantine tables.
 
 # COMMAND ----------
 
-# DBTITLE 1,Customers Quarantine
-display(
-    spark.sql(
-        f"SELECT * FROM {uc_catalog_name}.{bronze_schema}"
-        ".customers_quarantine LIMIT 20"
-    )
-)
+# DBTITLE 1,Customers and Transactions Quality Findings
+def _show_bronze_quality_findings(*domains):
+    for domain in domains:
+        bronze_fqn = f"{uc_catalog_name}.{bronze_schema}.{domain}"
+        if dqx_annotates:
+            print(f"{domain}: flagged rows in {bronze_fqn} (no quarantine table)")
+            findings = spark.table(bronze_fqn).where(
+                "COALESCE(size(_errors), 0) > 0 OR COALESCE(size(_warnings), 0) > 0"
+            )
+        else:
+            print(f"{domain}: flagged rows in {bronze_fqn}_quarantine")
+            findings = spark.table(f"{bronze_fqn}_quarantine")
+        display(findings.limit(20))
 
-# COMMAND ----------
 
-# DBTITLE 1,Transactions Quarantine
-display(
-    spark.sql(
-        f"SELECT * FROM {uc_catalog_name}.{bronze_schema}"
-        ".transactions_quarantine LIMIT 20"
-    )
-)
+_show_bronze_quality_findings("customers", "transactions")
 
 # COMMAND ----------
 
@@ -1872,7 +2402,8 @@ display(
 # MAGIC ### 4.4 Silver Tables — CDC / SCD Type 2
 # MAGIC
 # MAGIC Silver tables use `apply_changes` for CDC processing.
-# MAGIC Only clean records (passed DQE) flow to Silver.
+# MAGIC Silver applies its own expectations before CDC, including when
+# MAGIC Bronze keeps flagged rows in DQX annotation mode.
 
 # COMMAND ----------
 
@@ -2014,6 +2545,9 @@ stores_feed = {
     ),
 }
 
+_configure_bronze_quality(products_feed, "products")
+_configure_bronze_quality(stores_feed, "stores")
+
 onboarding_json = _read_onboarding(onboarding_file_path)
 
 onboarding_json.extend([products_feed, stores_feed])
@@ -2082,8 +2616,7 @@ display(
 
 # COMMAND ----------
 
-with open(pipeline_id_file, "r") as fh:
-    pipeline_id = fh.read().strip()
+pipeline_id = _get_owned_non_gold_pipeline_id("main")
 run_pipeline_and_wait(w, pipeline_id, label="add products & stores")
 
 # COMMAND ----------
@@ -2162,23 +2695,8 @@ display(
 
 # COMMAND ----------
 
-# DBTITLE 1,Products Quarantine
-display(
-    spark.sql(
-        f"SELECT * FROM {uc_catalog_name}.{bronze_schema}"
-        ".products_quarantine LIMIT 20"
-    )
-)
-
-# COMMAND ----------
-
-# DBTITLE 1,Stores Quarantine
-display(
-    spark.sql(
-        f"SELECT * FROM {uc_catalog_name}.{bronze_schema}"
-        ".stores_quarantine LIMIT 20"
-    )
-)
+# DBTITLE 1,Products and Stores Quality Findings
+_show_bronze_quality_findings("products", "stores")
 
 # COMMAND ----------
 
@@ -2253,8 +2771,7 @@ for domain in ["customers", "transactions", "stores", "products"]:
 
 # COMMAND ----------
 
-with open(pipeline_id_file, "r") as fh:
-    pipeline_id = fh.read().strip()
+pipeline_id = _get_owned_non_gold_pipeline_id("main")
 run_pipeline_and_wait(w, pipeline_id, label="incremental CDC")
 
 # COMMAND ----------
@@ -2540,8 +3057,7 @@ print("Onboarding updated with append flow orders!")
 
 # COMMAND ----------
 
-with open(pipeline_id_file, "r") as fh:
-    pipeline_id = fh.read().strip()
+pipeline_id = _get_owned_non_gold_pipeline_id("main")
 run_pipeline_and_wait(w, pipeline_id, label="append flow orders")
 
 # COMMAND ----------
@@ -2760,7 +3276,6 @@ print("Onboarding updated with snapshot feeds!")
 
 # COMMAND ----------
 
-snapshot_notebook_name = "sdp_meta_snapshot_runner"
 
 snapshot_runner_content = (
     "# Databricks notebook source\n"
@@ -2819,19 +3334,7 @@ snapshot_runner_content = (
     ")\n"
 )
 
-snapshot_encoded = base64.b64encode(
-    snapshot_runner_content.encode("utf-8")
-).decode("utf-8")
-
-w.workspace.import_(
-    content=snapshot_encoded,
-    path=f"{notebook_dir}/{snapshot_notebook_name}",
-    format=ExportFormat.SOURCE,
-    language=Language.PYTHON,
-    overwrite=True,
-)
-
-snapshot_runner_path = f"{notebook_dir}/{snapshot_notebook_name}"
+snapshot_runner_path = _get_or_create_demo_runner("snapshot", snapshot_runner_content)
 print(f"Snapshot runner notebook created: {snapshot_runner_path}")
 
 # COMMAND ----------
@@ -2842,11 +3345,6 @@ print(f"Snapshot runner notebook created: {snapshot_runner_path}")
 # MAGIC The pipeline processes the initial snapshot (LOAD_1).
 
 # COMMAND ----------
-
-snapshot_pipeline_name = f"sdp_meta_demo_snapshot_{uc_schema_name}"
-snapshot_pipeline_id_file = (
-    f"{uc_volume_path}/snapshot_pipeline_id.txt"
-)
 
 snapshot_pipeline_config = {
     "layer": "bronze_silver",
@@ -2861,41 +3359,8 @@ snapshot_pipeline_config = {
     "sdp_meta_whl": git_url_for_pip,
 }
 
-existing_snap = [
-    p for p in w.pipelines.list_pipelines()
-    if p.name == snapshot_pipeline_name
-]
-if existing_snap:
-    snapshot_pipeline_id = existing_snap[0].pipeline_id
-    print(
-        f"Reusing existing snapshot pipeline: "
-        f"{snapshot_pipeline_id}"
-    )
-else:
-    created_snap = create_pipeline(
-        w,
-        name=snapshot_pipeline_name,
-        catalog=uc_catalog_name,
-        schema=bronze_schema,
-        libraries=[
-            PipelineLibrary(
-                notebook=NotebookLibrary(
-                    path=snapshot_runner_path
-                )
-            )
-        ],
-        configuration=snapshot_pipeline_config,
-        development=True,
-        serverless=True,
-    )
-    snapshot_pipeline_id = created_snap.pipeline_id
-    print(f"Snapshot pipeline created: {snapshot_pipeline_id}")
-
-with open(snapshot_pipeline_id_file, "w") as fh:
-    fh.write(snapshot_pipeline_id)
-print(
-    f"Snapshot pipeline ID saved to: "
-    f"{snapshot_pipeline_id_file}"
+snapshot_pipeline_id = _get_or_create_non_gold_pipeline(
+    "snapshot", snapshot_runner_path, snapshot_pipeline_config
 )
 
 run_pipeline_and_wait(
@@ -2984,8 +3449,7 @@ print("Updated source_products_delta with LOAD_2 data")
 
 # COMMAND ----------
 
-with open(snapshot_pipeline_id_file, "r") as fh:
-    snapshot_pipeline_id = fh.read().strip()
+snapshot_pipeline_id = _get_owned_non_gold_pipeline_id("snapshot")
 run_pipeline_and_wait(
     w, snapshot_pipeline_id, label="snapshot V2"
 )
@@ -3154,13 +3618,6 @@ print("Onboarding updated with IoT events + delta sink!")
 
 # COMMAND ----------
 
-sink_pipeline_name = (
-    f"sdp_meta_demo_sink_{uc_schema_name}"
-)
-sink_pipeline_id_file = (
-    f"{uc_volume_path}/sink_pipeline_id.txt"
-)
-
 sink_pipeline_config = {
     "layer": "bronze",
     "bronze.group": "SINK",
@@ -3171,40 +3628,8 @@ sink_pipeline_config = {
     "sdp_meta_whl": git_url_for_pip,
 }
 
-existing_sink = [
-    p for p in w.pipelines.list_pipelines()
-    if p.name == sink_pipeline_name
-]
-if existing_sink:
-    sink_pipeline_id = existing_sink[0].pipeline_id
-    print(
-        f"Reusing existing sink pipeline: "
-        f"{sink_pipeline_id}"
-    )
-else:
-    created_sink = create_pipeline(
-        w,
-        name=sink_pipeline_name,
-        catalog=uc_catalog_name,
-        schema=bronze_schema,
-        libraries=[
-            PipelineLibrary(
-                notebook=NotebookLibrary(
-                    path=runner_notebook_path
-                )
-            )
-        ],
-        configuration=sink_pipeline_config,
-        development=True,
-        serverless=True,
-    )
-    sink_pipeline_id = created_sink.pipeline_id
-    print(f"Sink pipeline created: {sink_pipeline_id}")
-
-with open(sink_pipeline_id_file, "w") as fh:
-    fh.write(sink_pipeline_id)
-print(
-    f"Sink pipeline ID saved to: {sink_pipeline_id_file}"
+sink_pipeline_id = _get_or_create_non_gold_pipeline(
+    "sink", runner_notebook_path, sink_pipeline_config
 )
 
 run_pipeline_and_wait(
@@ -3662,11 +4087,6 @@ print(
 
 # COMMAND ----------
 
-msc_pipeline_name = f"sdp_meta_demo_msc_{uc_schema_name}"
-msc_pipeline_id_file = (
-    f"{uc_volume_path}/msc_pipeline_id.txt"
-)
-
 msc_pipeline_config = {
     "layer": "bronze_silver",
     "bronze.group": "MSC",
@@ -3680,38 +4100,7 @@ msc_pipeline_config = {
     "sdp_meta_whl": git_url_for_pip,
 }
 
-existing_msc = [
-    p for p in w.pipelines.list_pipelines()
-    if p.name == msc_pipeline_name
-]
-if existing_msc:
-    msc_pipeline_id = existing_msc[0].pipeline_id
-    print(
-        f"Reusing existing MSC pipeline: {msc_pipeline_id}"
-    )
-else:
-    created_msc = create_pipeline(
-        w,
-        name=msc_pipeline_name,
-        catalog=uc_catalog_name,
-        schema=bronze_schema,
-        libraries=[
-            PipelineLibrary(
-                notebook=NotebookLibrary(
-                    path=runner_notebook_path
-                )
-            )
-        ],
-        configuration=msc_pipeline_config,
-        development=True,
-        serverless=True,
-    )
-    msc_pipeline_id = created_msc.pipeline_id
-    print(f"MSC pipeline created: {msc_pipeline_id}")
-
-with open(msc_pipeline_id_file, "w") as fh:
-    fh.write(msc_pipeline_id)
-print(f"MSC pipeline ID saved to: {msc_pipeline_id_file}")
+msc_pipeline_id = _get_or_create_non_gold_pipeline("msc", runner_notebook_path, msc_pipeline_config)
 
 run_pipeline_and_wait(
     w, msc_pipeline_id, label="multi-source CDC"
@@ -3788,90 +4177,6 @@ display(
         f"ORDER BY region"
     )
 )
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ---
-# MAGIC ## Final Data Flow Summary
-# MAGIC
-# MAGIC Complete view across all features demonstrated.
-
-# COMMAND ----------
-
-# DBTITLE 1,Complete Pipeline Data Flow Summary
-all_tables_final = [
-    ("customers", "cloudFiles + CDC", bronze_schema,
-     silver_schema),
-    ("transactions", "cloudFiles + CDC", bronze_schema,
-     silver_schema),
-    ("products", "cloudFiles + CDC", bronze_schema,
-     silver_schema),
-    ("stores", "cloudFiles + CDC", bronze_schema,
-     silver_schema),
-    ("orders", "Append Flow + CDC", bronze_schema,
-     silver_schema),
-    ("snap_products", "Snapshot SCD2", bronze_schema,
-     silver_schema),
-    ("snap_stores", "Snapshot SCD1", bronze_schema,
-     silver_schema),
-    ("iot_events", "CloudFiles + Sink", bronze_schema,
-     None),
-    ("customers_us_cdc", "Multi-source CDC (bronze, US)",
-     bronze_schema, None),
-    ("customers_eu_cdc", "Multi-source CDC (bronze, EU)",
-     bronze_schema, None),
-    ("customers_apac_cdc", "Multi-source CDC (bronze, APAC)",
-     bronze_schema, None),
-    ("customers_regional",
-     "Multi-source AUTO CDC (silver, unified)",
-     None, silver_schema),
-]
-
-summary_rows = []
-for table, feature, b_schema, s_schema in all_tables_final:
-    bronze_fqn = (
-        f"{uc_catalog_name}.{b_schema}.{table}"
-    )
-    try:
-        bronze_count = spark.sql(
-            f"SELECT count(*) FROM {bronze_fqn}"
-        ).first()[0]
-    except Exception:
-        bronze_count = 0
-
-    quarantine_fqn = (
-        f"{uc_catalog_name}.{b_schema}"
-        f".{table}_quarantine"
-    )
-    try:
-        quarantine_count = spark.sql(
-            f"SELECT count(*) FROM {quarantine_fqn}"
-        ).first()[0]
-    except Exception:
-        quarantine_count = 0
-
-    silver_count = 0
-    if s_schema:
-        silver_fqn = (
-            f"{uc_catalog_name}.{s_schema}.{table}"
-        )
-        try:
-            silver_count = spark.sql(
-                f"SELECT count(*) FROM {silver_fqn}"
-            ).first()[0]
-        except Exception:
-            silver_count = 0
-
-    summary_rows.append(Row(
-        Table=table,
-        Feature=feature,
-        Bronze_Rows=bronze_count,
-        Quarantine_Rows=quarantine_count,
-        Silver_Rows=silver_count,
-    ))
-
-display(spark.createDataFrame(summary_rows))
 
 # COMMAND ----------
 
@@ -3960,6 +4265,1281 @@ else:
 
 # MAGIC %md
 # MAGIC ---
+# MAGIC ## Stage 13: Auto Loader Schema Inference & Evolution
+# MAGIC
+# MAGIC This stage exercises the schema-less Auto Loader path.
+# MAGIC Unlike the other CloudFiles examples, this Bronze-only flow deliberately
+# MAGIC omits `source_schema_path`. Auto Loader owns the source schema and uses:
+# MAGIC
+# MAGIC - `cloudFiles.inferColumnTypes = true`
+# MAGIC - `cloudFiles.schemaHints` for stable physical types
+# MAGIC - `cloudFiles.schemaEvolutionMode = addNewColumns`
+# MAGIC - `cloudFiles.rescuedDataColumn = _rescued_data`
+# MAGIC
+# MAGIC The flow uses an isolated `SCHEMA_EVOLUTION` data-flow group and a dedicated
+# MAGIC serverless pipeline so schema discovery and restart behavior cannot
+# MAGIC affect any earlier demo stage.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 13.1 Phase 1 — Seed Deterministic JSON
+# MAGIC
+# MAGIC Three records establish the initial schema. The `event_id`, `amount`,
+# MAGIC and `event_ts` hints below are validated after the first pipeline run.
+
+# COMMAND ----------
+
+inferred_phase_1_file = (
+    f"{inferred_schema_data_path}/phase_1.json"
+)
+inferred_phase_2_file = (
+    f"{inferred_schema_data_path}/phase_2.json"
+)
+
+# Keep Phase 1 deterministic if this section is re-run before Phase 2.
+for stale_file in (inferred_phase_1_file, inferred_phase_2_file):
+    if os.path.exists(stale_file):
+        os.remove(stale_file)
+
+inferred_phase_1_rows = [
+    {
+        "event_id": 1,
+        "amount": 12.50,
+        "event_ts": "2026-09-26T08:00:00Z",
+        "region": "US",
+    },
+    {
+        "event_id": 2,
+        "amount": 7.25,
+        "event_ts": "2026-09-26T08:01:00Z",
+        "region": "UK",
+    },
+    {
+        "event_id": 3,
+        "amount": 19.99,
+        "event_ts": "2026-09-26T08:02:00Z",
+        "region": "DE",
+    },
+]
+
+with open(inferred_phase_1_file, "w") as fh:
+    for record in inferred_phase_1_rows:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+print(
+    f"Wrote {len(inferred_phase_1_rows)} deterministic records: "
+    f"{inferred_phase_1_file}"
+)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 13.2 Onboard a Bronze-Only Flow Without `source_schema_path`
+# MAGIC
+# MAGIC `cloudFiles.schemaHints` influences Auto Loader's inferred physical
+# MAGIC types; it does not supply a full source schema. Any incompatible value
+# MAGIC is retained in `_rescued_data` rather than silently discarded.
+
+# COMMAND ----------
+
+inferred_schema_feed = {
+    "data_flow_id": "schema-evolution-events",
+    "data_flow_group": "SCHEMA_EVOLUTION",
+    "source_system": "AUTOLOADER_SCHEMA_DEMO",
+    "source_format": "cloudFiles",
+    "source_details": {
+        "source_path_prod": inferred_schema_data_path,
+    },
+    "bronze_catalog_prod": uc_catalog_name,
+    "bronze_database_prod": bronze_schema,
+    "bronze_table": "events_inferred",
+    "bronze_table_comment": (
+        "Auto Loader schema inference and evolution demo"
+    ),
+    "bronze_reader_options": {
+        "cloudFiles.format": "json",
+        "cloudFiles.inferColumnTypes": "true",
+        "cloudFiles.schemaHints": (
+            "event_id BIGINT, event_ts TIMESTAMP, "
+            "amount DECIMAL(10,2)"
+        ),
+        "cloudFiles.schemaEvolutionMode": "addNewColumns",
+        "cloudFiles.rescuedDataColumn": "_rescued_data",
+    },
+    "bronze_table_properties": {
+        "pipelines.reset.allowed": "true",
+    },
+    "bronze_cluster_by_auto": True,
+}
+
+onboarding_json = [
+    entry
+    for entry in _read_onboarding(onboarding_file_path)
+    if entry.get("data_flow_id") != "schema-evolution-events"
+]
+onboarding_json.append(inferred_schema_feed)
+_write_onboarding(onboarding_json, onboarding_file_path)
+
+onboarding_params["overwrite"] = "True"
+OnboardDataflowspec(
+    spark=spark, dict_obj=onboarding_params, uc_enabled=True
+).onboard_bronze_dataflow_spec()
+
+inferred_spec = spark.sql(f"""
+    SELECT `schema`, sourceDetails, readerConfigOptions
+    FROM {uc_catalog_name}.{uc_schema_name}.bronze_dataflowspec
+    WHERE dataFlowId = 'schema-evolution-events'
+""").first()
+assert inferred_spec is not None, (
+    "SCHEMA_EVOLUTION Bronze DataflowSpec was not created"
+)
+assert inferred_spec["schema"] is None, (
+    "Stage 13 must not persist an explicit source schema"
+)
+assert "source_schema_path" not in inferred_spec.sourceDetails, (
+    "Stage 13 must exercise Auto Loader without source_schema_path"
+)
+print(
+    "Onboarded Bronze-only SCHEMA_EVOLUTION flow without "
+    "source_schema_path."
+)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 13.3 Create & Run the Dedicated Serverless Pipeline
+
+# COMMAND ----------
+
+inferred_pipeline_config = {
+    "layer": "bronze",
+    "bronze.group": "SCHEMA_EVOLUTION",
+    "bronze.dataflowspecTable": (
+        f"{uc_catalog_name}.{uc_schema_name}.bronze_dataflowspec"
+    ),
+    "sdp_meta_whl": git_url_for_pip,
+}
+
+inferred_pipeline_id = _get_or_create_non_gold_pipeline(
+    "schema_evolution", runner_notebook_path, inferred_pipeline_config
+)
+
+# A full refresh clears the target and Auto Loader checkpoint/schema state.
+# Without it, rerunning this section would reuse the evolved five-row table
+# and skip the recreated phase_1.json because its path was already processed.
+run_pipeline_and_wait(
+    w,
+    inferred_pipeline_id,
+    label="schema inference phase 1",
+    full_refresh=True,
+)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 13.4 Validate Phase 1 Hinted Physical Types
+
+# COMMAND ----------
+
+inferred_table_fqn = (
+    f"{uc_catalog_name}.{bronze_schema}.events_inferred"
+)
+inferred_schema = spark.table(inferred_table_fqn).schema
+inferred_physical_types = {
+    field.name: field.dataType.simpleString()
+    for field in inferred_schema.fields
+}
+
+expected_hinted_types = {
+    "event_id": "bigint",
+    "amount": "decimal(10,2)",
+    "event_ts": "timestamp",
+    "region": "string",
+    "_rescued_data": "string",
+}
+for column_name, expected_type in expected_hinted_types.items():
+    actual_type = inferred_physical_types.get(column_name)
+    assert actual_type == expected_type, (
+        f"{column_name}: expected hinted type {expected_type}, "
+        f"got {actual_type}"
+    )
+
+phase_1_count = spark.sql(
+    f"SELECT count(*) AS c FROM {inferred_table_fqn}"
+).first().c
+assert phase_1_count == 3, (
+    f"Phase 1 expected 3 rows, got {phase_1_count}"
+)
+print(f"Validated hinted physical types: {expected_hinted_types}")
+display(spark.table(inferred_table_fqn).orderBy("event_id"))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 13.5 Phase 2 — Add a Column and Rescue an Incompatible Value
+# MAGIC
+# MAGIC The second file introduces `device_type`, which Auto Loader adds to
+# MAGIC the target under `addNewColumns`. It also sends `amount =
+# MAGIC "not-a-decimal"` for one row. Because `amount` was hinted as
+# MAGIC `DECIMAL(10,2)`, that value is captured in `_rescued_data`.
+# MAGIC
+# MAGIC Auto Loader commonly records an additive schema on the first update
+# MAGIC and asks the stream to restart. Lakeflow may start that successor update
+# MAGIC automatically, so the recovery logic follows it instead of starting a
+# MAGIC conflicting update. If no successor appears, it retries once manually;
+# MAGIC an unrelated or repeated failure still surfaces.
+
+# COMMAND ----------
+
+inferred_phase_2_rows = [
+    {
+        "event_id": 4,
+        "amount": 25.75,
+        "device_type": "mobile",
+        "event_ts": "2026-09-27T08:00:00Z",
+        "region": "US",
+    },
+    {
+        "event_id": 5,
+        "amount": "not-a-decimal",
+        "device_type": "web",
+        "event_ts": "2026-09-27T08:01:00Z",
+        "region": "UK",
+    },
+]
+
+with open(inferred_phase_2_file, "w") as fh:
+    for record in inferred_phase_2_rows:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+print(
+    f"Wrote {len(inferred_phase_2_rows)} evolution records: "
+    f"{inferred_phase_2_file}"
+)
+
+for attempt in range(1, 3):
+    inferred_pipeline_id = _get_owned_non_gold_pipeline_id("schema_evolution")
+    try:
+        run_pipeline_and_wait(
+            w,
+            inferred_pipeline_id,
+            label=f"schema evolution phase 2 (attempt {attempt})",
+        )
+        break
+    except PipelineUpdateError as update_error:
+        if attempt == 2:
+            raise
+        successor_update_id = find_successor_update(
+            w,
+            inferred_pipeline_id,
+            update_error.update_id,
+        )
+        if successor_update_id:
+            print(
+                "Phase 2 schema discovery started successor update "
+                f"{successor_update_id}; following it instead of starting "
+                "a conflicting update."
+            )
+            wait_for_pipeline_update(
+                w,
+                inferred_pipeline_id,
+                successor_update_id,
+                label="schema evolution phase 2 automatic restart",
+            )
+            break
+        print(
+            "No automatic schema-evolution restart appeared; retrying "
+            "once after the pipeline became idle."
+        )
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### 13.6 Validate the Evolved Column and Rescued Data
+
+# COMMAND ----------
+
+evolved_schema = spark.table(inferred_table_fqn).schema
+evolved_types = {
+    field.name: field.dataType.simpleString()
+    for field in evolved_schema.fields
+}
+assert evolved_types.get("device_type") == "string", (
+    "Auto Loader did not add device_type as a STRING column"
+)
+
+evolution_result = spark.sql(f"""
+    SELECT
+        count(*) AS total_rows,
+        count_if(device_type IS NOT NULL) AS evolved_column_rows,
+        count_if(_rescued_data IS NOT NULL) AS rescued_rows
+    FROM {inferred_table_fqn}
+""").first()
+assert evolution_result.total_rows == 5, (
+    f"Phase 2 expected 5 total rows, got {evolution_result.total_rows}"
+)
+assert evolution_result.evolved_column_rows == 2, (
+    "Expected device_type on both Phase 2 rows, got "
+    f"{evolution_result.evolved_column_rows}"
+)
+assert evolution_result.rescued_rows == 1, (
+    "Expected exactly one non-null _rescued_data value, got "
+    f"{evolution_result.rescued_rows}"
+)
+rescued_payload = spark.sql(f"""
+    SELECT _rescued_data
+    FROM {inferred_table_fqn}
+    WHERE _rescued_data IS NOT NULL
+""").first()._rescued_data
+assert "not-a-decimal" in rescued_payload, (
+    "Rescued payload did not preserve the incompatible amount"
+)
+
+print(
+    "Schema evolution validated: "
+    f"device_type={evolved_types['device_type']}, "
+    f"rescued_rows={evolution_result.rescued_rows}"
+)
+display(
+    spark.sql(f"""
+        SELECT event_id, event_ts, amount, region, device_type,
+               _rescued_data
+        FROM {inferred_table_fqn}
+        ORDER BY event_id
+    """)
+)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ---
+# MAGIC ## Final Data Flow Summary
+# MAGIC
+# MAGIC Complete view across all features demonstrated.
+
+# COMMAND ----------
+
+# DBTITLE 1,Complete Pipeline Data Flow Summary
+all_tables_final = [
+    ("customers", "cloudFiles + CDC", bronze_schema,
+     silver_schema),
+    ("transactions", "cloudFiles + CDC", bronze_schema,
+     silver_schema),
+    ("products", "cloudFiles + CDC", bronze_schema,
+     silver_schema),
+    ("stores", "cloudFiles + CDC", bronze_schema,
+     silver_schema),
+    ("orders", "Append Flow + CDC", bronze_schema,
+     silver_schema),
+    ("snap_products", "Snapshot SCD2", bronze_schema,
+     silver_schema),
+    ("snap_stores", "Snapshot SCD1", bronze_schema,
+     silver_schema),
+    ("iot_events", "CloudFiles + Sink", bronze_schema,
+     None),
+    ("customers_us_cdc", "Multi-source CDC (bronze, US)",
+     bronze_schema, None),
+    ("customers_eu_cdc", "Multi-source CDC (bronze, EU)",
+     bronze_schema, None),
+    ("customers_apac_cdc", "Multi-source CDC (bronze, APAC)",
+     bronze_schema, None),
+    ("customers_regional",
+     "Multi-source AUTO CDC (silver, unified)",
+     None, silver_schema),
+    ("events_inferred",
+     "Auto Loader schema inference + evolution",
+     bronze_schema, None),
+]
+
+summary_rows = []
+for table, feature, b_schema, s_schema in all_tables_final:
+    bronze_count = 0
+    if b_schema:
+        bronze_fqn = (
+            f"{uc_catalog_name}.{b_schema}.{table}"
+        )
+        try:
+            bronze_count = spark.sql(
+                f"SELECT count(*) FROM {bronze_fqn}"
+            ).first()[0]
+        except Exception:
+            bronze_count = 0
+
+    quarantine_count = 0
+    if b_schema:
+        quarantine_fqn = (
+            f"{uc_catalog_name}.{b_schema}"
+            f".{table}_quarantine"
+        )
+        try:
+            quarantine_count = spark.sql(
+                f"SELECT count(*) FROM {quarantine_fqn}"
+            ).first()[0]
+        except Exception:
+            quarantine_count = 0
+
+    silver_count = 0
+    if s_schema:
+        silver_fqn = (
+            f"{uc_catalog_name}.{s_schema}.{table}"
+        )
+        try:
+            silver_count = spark.sql(
+                f"SELECT count(*) FROM {silver_fqn}"
+            ).first()[0]
+        except Exception:
+            silver_count = 0
+
+    summary_rows.append(Row(
+        Table=table,
+        Feature=feature,
+        Bronze_Rows=bronze_count,
+        Quarantine_Rows=quarantine_count,
+        Silver_Rows=silver_count,
+    ))
+
+display(spark.createDataFrame(summary_rows))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ---
+# MAGIC ## Stage 13: Native SDP SQL Gold
+# MAGIC
+# MAGIC Gold is intentionally **not** onboarded into DataflowSpec. This stage
+# MAGIC demonstrates interoperability: a separate serverless SDP SQL pipeline
+# MAGIC reads the published Silver retail tables, builds materialized views,
+# MAGIC and lets SDP derive Gold-to-Gold ordering from SQL dependencies.
+
+# COMMAND ----------
+
+GOLD_MODEL_NAMES = (
+    "customer_360.sql",
+    "high_value_customers.sql",
+    "product_performance.sql",
+    "store_performance.sql",
+)
+GOLD_OWNER_KEY = "sdp_meta_demo.gold_owner"
+
+
+def _gold_schema_fqn():
+    return f"{uc_catalog_name}.{gold_schema}"
+
+
+def _read_gold_record():
+    # Keep the original file path so a legacy bare ID fails closed instead
+    # of being ignored and replaced with a new pipeline targeting its schema.
+    try:
+        with open(gold_pipeline_id_file) as fh:
+            record = json.load(fh)
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        raise RuntimeError(f"Unverified Gold ownership record: {gold_pipeline_id_file}") from exc
+
+    if not (
+        isinstance(record, dict)
+        and record.get("workspace") == w.config.host.rstrip("/")
+        and record.get("target") == _gold_schema_fqn()
+        and _is_demo_uuid(record.get("owner"))
+        and (record.get("pipeline_id") is None or _is_demo_uuid(record["pipeline_id"]))
+        and (record.get("schema_id") is None or _is_demo_uuid(record["schema_id"]))
+        and type(record.get("pipeline_create_pending", False)) is bool
+        and (not record.get("pipeline_create_pending") or (
+            record.get("schema_id") and not record.get("pipeline_id")
+        ))
+        and isinstance(record.get("fallback_files"), dict)
+        and (not (record.get("pipeline_id") or record["fallback_files"]) or record.get("schema_id"))
+        and all(
+            name in GOLD_MODEL_NAMES and type(object_id) is int and object_id > 0
+            for name, object_id in record["fallback_files"].items()
+        )
+        and isinstance(record.get("outputs", {}), dict)
+        and (not record.get("outputs") or record.get("pipeline_id"))
+        and all(
+            f"{name}.sql" in GOLD_MODEL_NAMES and _is_demo_uuid(table_id)
+            for name, table_id in record.get("outputs", {}).items()
+        )
+    ):
+        raise RuntimeError(f"Unverified Gold ownership record: {gold_pipeline_id_file}")
+    return record
+
+
+def _write_gold_record(record, *, new=False):
+    with open(gold_pipeline_id_file, "x" if new else "w") as fh:
+        json.dump(record, fh)
+
+
+def _matches_gold_pipeline(record, pipeline, pipeline_id):
+    spec = pipeline.spec
+    return (
+        pipeline.pipeline_id == pipeline_id
+        and pipeline.name == gold_pipeline_name
+        and spec is not None
+        and spec.catalog == uc_catalog_name
+        and (spec.schema or spec.target) == gold_schema
+        and (spec.configuration or {}).get(GOLD_OWNER_KEY) == record["owner"]
+    )
+
+
+def _owned_gold_pipeline(record):
+    pipeline_id = record.get("pipeline_id")
+    if not pipeline_id and record.get("pipeline_create_pending"):
+        if _owned_gold_schema(record) is None:
+            raise RuntimeError("Cannot reconcile pending Gold pipeline creation without its recorded schema")
+        matches = {}
+        for entry in w.pipelines.list_pipelines(filter=f"name LIKE '{gold_pipeline_name}'"):
+            if entry.name != gold_pipeline_name or not _is_demo_uuid(entry.pipeline_id):
+                continue
+            try:
+                candidate = w.pipelines.get(entry.pipeline_id)
+            except NotFound:
+                continue
+            if _matches_gold_pipeline(record, candidate, entry.pipeline_id):
+                matches[entry.pipeline_id] = candidate
+        if len(matches) != 1:
+            raise RuntimeError("Pending Gold pipeline creation could not be reconciled to exactly one owned pipeline")
+        pipeline_id, pipeline = next(iter(matches.items()))
+        record["pipeline_id"] = pipeline_id
+        record.pop("pipeline_create_pending")
+        _write_gold_record(record)
+        return pipeline
+    if not pipeline_id:
+        return None
+    try:
+        pipeline = w.pipelines.get(pipeline_id)
+    except NotFound:
+        return None
+    if not _matches_gold_pipeline(record, pipeline, pipeline_id):
+        raise RuntimeError(f"Gold pipeline {pipeline_id} does not match the ownership record")
+    return pipeline
+
+
+def _owned_gold_schema(record):
+    schema_id = record.get("schema_id")
+    if not schema_id:
+        return None
+    return _verified_demo_schema(_gold_schema_fqn(), schema_id)
+
+
+# BEGIN GOLD TABLE OWNERSHIP HELPERS
+def _get_gold_table(fqn):
+    try:
+        return w.tables.get(fqn)
+    except NotFound:
+        return None
+
+
+def _verified_gold_output(fqn, pipeline_id, *, recorded_id=None):
+    from databricks.sdk.service.catalog import TableType
+
+    table = _get_gold_table(fqn)
+    if table is None:
+        return None
+    property_id = (table.properties or {}).get("pipelines.pipelineId")
+    linked_id = table.pipeline_id or property_id
+    if not (
+        pipeline_id
+        and (linked_id == pipeline_id or (not linked_id and recorded_id == table.table_id))
+        and (not property_id or property_id == pipeline_id)
+        and table.table_type == TableType.MATERIALIZED_VIEW
+        and isinstance(table.full_name, str) and table.full_name.casefold() == fqn.casefold()
+        and _is_demo_uuid(table.table_id)
+        and (recorded_id is None or recorded_id == table.table_id)
+    ):
+        raise RuntimeError(f"Gold materialized view {fqn} does not match the owned pipeline")
+    return table.table_id
+
+
+def _drop_gold_output(fqn, pipeline_id, expected_id):
+    table_id = _verified_gold_output(fqn, pipeline_id, recorded_id=expected_id)
+    if table_id is None:
+        return
+    if table_id != expected_id:
+        raise RuntimeError(f"Gold materialized view {fqn} changed during cleanup")
+    quoted = ".".join(f"`{part.replace('`', '``')}`" for part in fqn.split("."))
+    spark.sql(f"DROP MATERIALIZED VIEW IF EXISTS {quoted}").collect()
+    print(f"  Dropped owned Gold materialized view: {fqn}")
+# END GOLD TABLE OWNERSHIP HELPERS
+
+
+def _gold_fallback_root(record):
+    user_name = w.current_user.me().user_name
+    return (
+        f"/Users/{user_name}/.sdp_meta_demo/{uc_schema_name}/"
+        f"gold/{record['owner']}"
+    )
+
+
+def _resolve_gold_model_paths(record):
+    """Resolve co-uploaded Gold SQL, downloading a branch fallback if needed."""
+    ctx = (
+        dbutils.notebook.entry_point.getDbutils()
+        .notebook()
+        .getContext()
+    )
+    nb_path = ctx.notebookPath().get()
+    if "/demo/" in nb_path:
+        repo_root_ws = nb_path.rsplit("/demo/", 1)[0]
+        if not repo_root_ws.startswith("/Workspace"):
+            repo_root_ws = "/Workspace" + repo_root_ws
+        model_root = f"{repo_root_ws}/demo/gold/models"
+        model_paths = [
+            f"{model_root}/{model_name}"
+            for model_name in GOLD_MODEL_NAMES
+        ]
+        if all(os.path.isfile(model_path) for model_path in model_paths):
+            print(f"Using co-located Gold SQL from {model_root}")
+            return model_paths
+
+    # Standalone notebook imports do not have sibling repository files.
+    # Download the same committed models selected by the git_branch widget,
+    # upload them as RAW workspace files, and use those files as pipeline
+    # libraries.
+    fallback_root = _gold_fallback_root(record)
+    record["fallback_root"] = fallback_root
+    w.workspace.mkdirs(fallback_root)
+    model_paths = []
+    for model_name in GOLD_MODEL_NAMES:
+        raw_url = (
+            "https://raw.githubusercontent.com/databrickslabs/sdp-meta/"
+            f"{git_branch}/demo/gold/models/{model_name}"
+        )
+        response = requests.get(raw_url, timeout=30)
+        response.raise_for_status()
+        workspace_path = f"{fallback_root}/{model_name}"
+        w.workspace.upload(
+            path=workspace_path,
+            content=response.content,
+            format=ImportFormat.RAW,
+            overwrite=False,
+        )
+        object_id = w.workspace.get_status(workspace_path).object_id
+        if type(object_id) is not int or object_id <= 0:
+            raise RuntimeError(f"No object ID returned for Gold model {workspace_path}")
+        record["fallback_files"][model_name] = object_id
+        _write_gold_record(record)
+        model_paths.append(f"/Workspace{workspace_path}")
+    print(
+        f"Downloaded {len(model_paths)} Gold SQL model(s) from "
+        f"branch {git_branch!r}"
+    )
+    return model_paths
+
+
+def _get_or_create_gold_pipeline():
+    record = _read_gold_record()
+    if record is not None:
+        pipeline = _owned_gold_pipeline(record)
+        if pipeline is None or _owned_gold_schema(record) is None:
+            raise RuntimeError(
+                "The Gold ownership record no longer matches a complete run. "
+                "Clean up the recorded resources or choose a fresh uc_schema_name."
+            )
+        print(f"Reusing owned Gold pipeline: {pipeline.pipeline_id}")
+        return pipeline.pipeline_id
+
+    record = {
+        "workspace": w.config.host.rstrip("/"),
+        "target": _gold_schema_fqn(),
+        "owner": str(uuid4()),
+        "fallback_files": {},
+    }
+    _write_gold_record(record, new=True)
+    try:
+        # Unlike CREATE SCHEMA IF NOT EXISTS, a successful create proves
+        # this invocation created the schema instead of adopting one.
+        schema = w.schemas.create(name=gold_schema, catalog_name=uc_catalog_name)
+    except (AlreadyExists, ResourceAlreadyExists) as exc:
+        raise RuntimeError(
+            f"Gold schema {_gold_schema_fqn()} already exists without a verified "
+            "ownership record. Choose a fresh uc_schema_name."
+        ) from exc
+    if not _is_demo_uuid(schema.schema_id):
+        raise RuntimeError(f"No valid schema ID returned for {_gold_schema_fqn()}")
+    record["schema_id"] = schema.schema_id
+    _write_gold_record(record)
+
+    gold_model_paths = _resolve_gold_model_paths(record)
+    record["pipeline_create_pending"] = True
+    _write_gold_record(record)
+    created_gold = create_pipeline(
+        w,
+        retryable_errors=(BadRequest,),
+        name=gold_pipeline_name,
+        catalog=uc_catalog_name,
+        schema=gold_schema,
+        libraries=[
+            PipelineLibrary(file=FileLibrary(path=model_path))
+            for model_path in gold_model_paths
+        ],
+        configuration={
+            "silver_catalog": uc_catalog_name,
+            "silver_schema": silver_schema,
+            GOLD_OWNER_KEY: record["owner"],
+        },
+        development=True,
+        serverless=True,
+    )
+    if not _is_demo_uuid(created_gold.pipeline_id):
+        raise RuntimeError("No valid ID returned for the newly created Gold pipeline")
+    record["pipeline_id"] = created_gold.pipeline_id
+    record.pop("pipeline_create_pending")
+    _write_gold_record(record)
+    print(f"Gold pipeline created: {created_gold.pipeline_id}")
+    return created_gold.pipeline_id
+
+
+# COMMAND ----------
+
+if not gold_enabled:
+    print(
+        "Skipping Stage 13: gold_enabled=false. Set the widget to true "
+        "to create and run the native SQL Gold pipeline."
+    )
+else:
+    gold_pipeline_id = _get_or_create_gold_pipeline()
+    run_pipeline_and_wait(w, gold_pipeline_id, label="native SQL Gold")
+
+    for gold_model in (
+        "customer_360",
+        "product_performance",
+        "store_performance",
+        "high_value_customers",
+    ):
+        print(f"\nGold materialized view: {gold_model}")
+        gold_table = f"{uc_catalog_name}.{gold_schema}.{gold_model}"
+        display(spark.sql(
+            f"SELECT * FROM {gold_table} LIMIT 10"
+        ))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ---
+# MAGIC ## Stage 14: Author, deploy, and verify standalone Gold
+# MAGIC
+# MAGIC This example seeds four transactions in an **external Unity Catalog input**
+# MAGIC in the run's config schema. The Gold-only bundle does not own or refresh
+# MAGIC that table, and it does not depend on the demo's Bronze or Silver outputs.
+# MAGIC
+# MAGIC The same helpers as `bundle-init-gold`, `gold-init`, and `gold-validate`
+# MAGIC scaffold the bundle and its YAML brief. The reviewed SQL is checked in
+# MAGIC below, so no agent is needed at run time. With `gold_enabled=true`, the
+# MAGIC Databricks CLI deploys and runs the generated bundle, then the notebook
+# MAGIC checks the exact Gold result: C001 → 2, C002 → 1, C003 → 1.
+
+# COMMAND ----------
+
+# Standalone deployment and ownership helpers. This cell only defines functions,
+# so it can also be run before the final cleanup cell after an earlier failure.
+# BEGIN STANDALONE GOLD HELPERS
+def _write_standalone_gold_bundle(output, name, catalog, schema, input_table, *, show_files=True):
+    from databricks.labs.sdp_meta.bundle import _sdp_meta_sanity_checks
+    from databricks.labs.sdp_meta.gold_bundle import init_gold_bundle
+    from databricks.labs.sdp_meta.gold_model_spec import init_gold_model_spec, load_gold_model_spec
+
+    if init_gold_bundle(output, name=name, catalog=catalog, schema=schema):
+        raise RuntimeError("Could not scaffold the standalone Gold demo bundle")
+    bundle = output / name
+    spec_path = init_gold_model_spec(
+        bundle, name="customer_sales", grain=["customer_id"], uc_inputs=[input_table],
+        description="Count transactions per customer. Return one row for each customer with transactions.",
+    )
+    if show_files:
+        print("\n--- gold/specs/customer_sales.yml ---")
+        print(spec_path.read_text(encoding="utf-8"))
+    spec = load_gold_model_spec(spec_path, bundle)
+
+    # Reviewed, deterministic SQL standing in for a Gold builder skill draft.
+    sql = (
+        "CREATE OR REFRESH MATERIALIZED VIEW customer_sales AS\n"
+        "SELECT customer_id, COUNT(*) AS transaction_count\n"
+        f"FROM {input_table}\n"
+        "GROUP BY customer_id;\n"
+    )
+    (bundle / spec["model"]["path"]).write_text(sql, encoding="utf-8")
+    if show_files:
+        print(f"\n--- {spec['model']['path']} ---")
+        print(sql)
+    load_gold_model_spec(spec_path, bundle, require_model=True)
+    for target in ("dev", "prod"):
+        errors = _sdp_meta_sanity_checks(bundle, target=target)
+        if errors:
+            raise RuntimeError(f"Standalone Gold validation failed for {target}: " + "; ".join(errors))
+    print("Standalone Gold contract and bundle passed local checks for dev and prod.")
+    return bundle
+
+
+def _install_standalone_gold_cli(output):
+    from hashlib import sha256
+    from io import BytesIO
+    from platform import machine
+    from urllib.request import urlopen
+    from zipfile import ZipFile
+
+    version = "1.20.0"
+    releases = {
+        "x86_64": ("amd64", "dff217c237c4e53b2b2427ee131cfe5bace3178ed156cd98860d56feb13ce02f"),
+        "aarch64": ("arm64", "39c9196d4ccf135f3208654c78fa328af84fc51efd39ddda9657c3ce9a264670"),
+    }
+    if machine() not in releases:
+        raise RuntimeError(f"Unsupported platform for the demo Databricks CLI: {machine()}")
+    arch, checksum = releases[machine()]
+    url = f"https://github.com/databricks/cli/releases/download/v{version}/databricks_cli_{version}_linux_{arch}.zip"
+    with urlopen(url, timeout=60) as response:
+        archive = response.read()
+    if sha256(archive).hexdigest() != checksum:
+        raise RuntimeError("The Databricks CLI archive did not match its pinned checksum")
+    executable = output / "databricks"
+    with ZipFile(BytesIO(archive)) as release:
+        executable.write_bytes(release.read("databricks"))
+    executable.chmod(0o700)
+    return executable
+
+
+def _standalone_gold_bundle_command(cli, bundle, action, *args, capture=False):
+    import subprocess
+
+    # Use the notebook identity; do not write credentials into the bundle,
+    # modify the notebook environment, or put credentials on the command line.
+    headers = w.config.authenticate()
+    scheme, _, token = headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise RuntimeError("Standalone Gold needs workspace bearer authentication")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("DATABRICKS_")}
+    env.update(DATABRICKS_HOST=w.config.host, DATABRICKS_TOKEN=token, DATABRICKS_AUTH_TYPE="pat")
+    result = subprocess.run(
+        [str(cli), "bundle", action, "--target", "dev", *args],
+        cwd=bundle, env=env, stdin=subprocess.DEVNULL, check=True, timeout=900,
+        stdout=subprocess.PIPE if capture else None, text=capture,
+    )
+    return result.stdout
+
+
+def _seed_standalone_gold(input_table, *, owner=None):
+    properties = f" TBLPROPERTIES ('sdp_meta_demo_standalone_gold_owner' = '{owner}')" if owner else ""
+    spark.sql(
+        f"CREATE TABLE IF NOT EXISTS {input_table} USING DELTA{properties} AS "
+        "SELECT * FROM VALUES (1, 'C001'), (2, 'C001'), (3, 'C002'), (4, 'C003') "
+        "AS transactions(transaction_id, customer_id)"
+    )
+
+
+def _verify_standalone_gold(output_table):
+    result = spark.sql(f"SELECT customer_id, transaction_count FROM {output_table} ORDER BY customer_id")
+    actual = [tuple(row) for row in result.limit(4).collect()]
+    expected = [("C001", 2), ("C002", 1), ("C003", 1)]
+    if actual != expected:
+        raise AssertionError(f"Standalone Gold {output_table}: expected {expected}, found {actual}")
+    print(f"Standalone Gold exact results verified: {actual}")
+    display(result)
+
+
+STANDALONE_GOLD_OWNER_KEY = "sdp_meta_demo_standalone_gold_owner"
+
+
+def _verify_standalone_gold_record(record, schema, schema_id):
+    principal = w.current_user.me()
+    if not (
+        isinstance(record, dict)
+        and record.get("workspace") == w.config.host.rstrip("/")
+        and record.get("schema") == schema
+        and _is_demo_uuid(schema_id)
+        and record.get("schema_id") == schema_id
+        and _is_demo_uuid(record.get("owner"))
+        and isinstance(record.get("principal_id"), str)
+        and record["principal_id"]
+        and record["principal_id"] == principal.id
+        and isinstance(record.get("principal_name"), str)
+        and record["principal_name"]
+        and record["principal_name"] == principal.user_name
+    ):
+        raise RuntimeError("Standalone Gold ownership record does not match this run and identity")
+    return record
+
+
+def _prepare_standalone_gold_bundle(root, record, *, show_files=True):
+    name = f"sdp_meta_customer_sales_{record['owner']}"
+    bundle = _write_standalone_gold_bundle(
+        root, name, uc_catalog_name, uc_schema_name,
+        f"{record['schema']}.standalone_gold_transactions", show_files=show_files,
+    )
+    # Keep the CLI state at the same path across notebook sessions. Each
+    # standalone deployment has its own owner token and state root.
+    config_path = bundle / "databricks.yml"
+    config = yaml.safe_load(config_path.read_text())
+    config["workspace"] = {"root_path": f"/Workspace/Users/${{workspace.current_user.userName}}/.bundle/{name}/dev"}
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False))
+    resources_path = bundle / "resources/sdp_meta_pipelines.yml"
+    config = yaml.safe_load(resources_path.read_text())
+    config["resources"]["pipelines"]["gold"].update(
+        configuration={STANDALONE_GOLD_OWNER_KEY: record["owner"]},
+        cascade_on_destroy=False,
+    )
+    config["resources"]["jobs"]["pipelines"]["tags"] = {STANDALONE_GOLD_OWNER_KEY: record["owner"]}
+    resources_path.write_text(yaml.safe_dump(config, sort_keys=False))
+    return bundle
+
+
+def _standalone_gold_state(cli, bundle):
+    summary = json.loads(_standalone_gold_bundle_command(
+        cli, bundle, "summary", "--force-pull", "--output", "json", capture=True,
+    ))
+    resources = summary["resources"]
+    if set(resources) != {"pipelines", "jobs"} or set(resources["pipelines"]) != {"gold"} or (
+        set(resources["jobs"]) != {"pipelines"}
+    ):
+        raise RuntimeError("Unexpected resources in the standalone Gold bundle")
+    return resources["pipelines"]["gold"], resources["jobs"]["pipelines"]
+
+
+def _is_standalone_gold_job_id(value):
+    return isinstance(value, str) and value.isascii() and value.isdecimal() and int(value) > 0
+
+
+def _verify_standalone_gold_input(fqn, owner):
+    from databricks.sdk.service.catalog import TableType
+
+    table = _get_gold_table(fqn)
+    if table is not None and not (
+        table.table_type == TableType.MANAGED
+        and isinstance(table.full_name, str) and table.full_name.casefold() == fqn.casefold()
+        and (table.properties or {}).get(STANDALONE_GOLD_OWNER_KEY) == owner
+    ):
+        raise RuntimeError(f"Standalone Gold input {fqn} does not match the ownership record")
+    return table
+
+
+def _verify_standalone_gold_resources(record, pipeline, job, receipt, *, recover_untracked=False):
+    """Verify bundle state and, only during cleanup, recover an untracked resource."""
+    owner = record["owner"]
+    pipeline_ids = {
+        entry.pipeline_id
+        for entry in w.pipelines.list_pipelines(filter=f"name LIKE '%{owner} - gold'")
+    }
+    job_ids = {str(entry.job_id) for entry in w.jobs.list(name=job["name"])}
+    ids, untracked = {}, {}
+    for kind, listed_ids, state, getter, valid_id in (
+        ("pipeline", pipeline_ids, pipeline, w.pipelines.get, _is_demo_uuid),
+        ("job", job_ids, job, lambda jid: w.jobs.get(int(jid)), _is_standalone_gold_job_id),
+    ):
+        key = f"{kind}_id"
+        state_id = state.get("id")
+        if state_id is not None and not valid_id(state_id):
+            raise RuntimeError(f"Invalid standalone Gold {kind} ID")
+        if state_id is not None and key in receipt and receipt[key] != state_id:
+            raise RuntimeError("Standalone Gold bundle state changed since the cleanup attempt")
+        resource_id = state_id if state_id is not None else receipt.get(key)
+        if resource_id is None and key not in receipt and recover_untracked and len(listed_ids) == 1:
+            resource_id = next(iter(listed_ids))
+        if listed_ids - {resource_id}:
+            raise RuntimeError(f"Standalone Gold {kind} is ambiguous or outside verified bundle state")
+        ids[key] = resource_id
+        if resource_id is None:
+            continue
+        if not valid_id(resource_id):
+            raise RuntimeError(f"Invalid standalone Gold {kind} ID")
+        try:
+            resource = getter(resource_id)
+        except NotFound:
+            if resource_id in listed_ids and state_id != resource_id and key not in receipt:
+                raise RuntimeError(f"Cannot verify discovered standalone Gold {kind}")
+            continue
+        if state_id != resource_id and not recover_untracked:
+            raise RuntimeError(f"Live standalone Gold {kind} is missing from bundle state")
+        if kind == "pipeline":
+            spec = resource.spec
+            owned = (
+                resource.pipeline_id == resource_id and resource.name == state["name"]
+                and spec is not None and spec.catalog == uc_catalog_name
+                and (spec.schema or spec.target) == uc_schema_name
+                and (spec.configuration or {}).get(STANDALONE_GOLD_OWNER_KEY) == owner
+            )
+        else:
+            settings = resource.settings
+            owned = (
+                str(resource.job_id) == resource_id and settings is not None
+                and settings.name == state["name"]
+                and (settings.tags or {}).get(STANDALONE_GOLD_OWNER_KEY) == owner
+            )
+        if not owned:
+            raise RuntimeError(f"Standalone Gold {kind} does not match the ownership record")
+        if state_id is None:
+            untracked[key] = resource_id
+    return ids, untracked
+
+
+def _drop_gold_materializations(namespace, pipeline_id, models):
+    """Drop hidden Delta tables for this verified pipeline and its known models."""
+    import re
+
+    if not pipeline_id or not models:
+        return
+    catalog, schema = namespace.split(".", 1)
+    if not _is_demo_uuid(pipeline_id) or not all(
+        re.fullmatch(r"[A-Za-z0-9_]+", value) for value in (catalog, schema, *models)
+    ):
+        raise RuntimeError("Cannot verify Gold materialization names for cleanup")
+    prefix = f"__materialization_mat_{pipeline_id.replace('-', '_')}_"
+    expected = re.compile(re.escape(prefix) + "(?:" + "|".join(map(re.escape, models)) + r")_[0-9]+")
+    tables = spark.sql(
+        f"SELECT table_name FROM `{catalog}`.information_schema.tables "
+        "WHERE table_schema = :schema AND table_type = 'MANAGED' AND data_source_format = 'DELTA' "
+        "AND startswith(table_name, :prefix)",
+        args={"schema": schema.lower(), "prefix": prefix},
+    ).collect()
+    for (name,) in tables:
+        if expected.fullmatch(name):
+            spark.sql(f"DROP TABLE IF EXISTS `{catalog}`.`{schema}`.`{name}`").collect()
+            print(f"  Dropped owned Gold backing table: {name}")
+
+
+def _destroy_standalone_gold_bundle(record, cli, bundle, *, receipt, save_receipt, verify_schema):
+    """Verify ownership and save identities before a potentially partial destroy."""
+    if receipt is not None and not (
+        isinstance(receipt, dict) and receipt.get("owner") == record["owner"]
+        and (receipt.get("pipeline_id") is None or _is_demo_uuid(receipt["pipeline_id"]))
+        and (receipt.get("output_id") is None or (
+            receipt.get("pipeline_id") and _is_demo_uuid(receipt["output_id"])
+        ))
+        and (receipt.get("job_id") is None or _is_standalone_gold_job_id(receipt["job_id"]))
+    ):
+        raise RuntimeError("Invalid standalone Gold cleanup receipt")
+
+    input_table = f"{record['schema']}.standalone_gold_transactions"
+    output = f"{record['schema']}.customer_sales"
+    if verify_schema():
+        _verify_standalone_gold_input(input_table, record["owner"])
+    pipeline, job = _standalone_gold_state(cli, bundle)
+    ids, untracked = _verify_standalone_gold_resources(
+        record, pipeline, job, receipt or {}, recover_untracked=True,
+    )
+    output_id = None
+    if verify_schema():
+        output_id = _verified_gold_output(output, ids["pipeline_id"], recorded_id=(receipt or {}).get("output_id"))
+    if receipt is not None and output_id is not None and output_id != receipt.get("output_id"):
+        raise RuntimeError("Standalone Gold output changed since the cleanup attempt")
+    if receipt is None:
+        save_receipt({"owner": record["owner"], "output_id": output_id, **ids})
+    # A successful API create may precede the CLI's state checkpoint.
+    # It cannot destroy what it never recorded. Remove only resources
+    # independently verified above, and journal their IDs before deleting.
+    if "job_id" in untracked:
+        try:
+            w.jobs.delete(int(untracked["job_id"]))
+        except NotFound:
+            pass
+    _standalone_gold_bundle_command(cli, bundle, "destroy", "--auto-approve")
+    if "pipeline_id" in untracked:
+        try:
+            w.pipelines.delete(untracked["pipeline_id"], cascade=False)
+        except NotFound:
+            pass
+    for resource_id, getter in (
+        (ids["pipeline_id"], w.pipelines.get),
+        (ids["job_id"], lambda jid: w.jobs.get(int(jid))),
+    ):
+        if resource_id is not None:
+            try:
+                getter(resource_id)
+            except NotFound:
+                continue
+            raise RuntimeError("A standalone Gold bundle resource still exists after destroy")
+    if verify_schema():
+        _verify_standalone_gold_input(input_table, record["owner"])
+        _drop_gold_output(output, ids["pipeline_id"], output_id)
+        if (receipt or {}).get("output_id") or output_id:
+            _drop_gold_materializations(record["schema"], ids["pipeline_id"], ("customer_sales",))
+# END STANDALONE GOLD HELPERS
+
+
+def _standalone_gold_record_path():
+    return f"{uc_volume_path}/standalone_gold_ownership.json"
+
+
+def _standalone_gold_record(schema_id):
+    with open(_standalone_gold_record_path()) as fh:
+        return _verify_standalone_gold_record(json.load(fh), _demo_schema_fqn(uc_schema_name), schema_id)
+
+
+def _standalone_gold_recovery_record(schema_id):
+    try:
+        return _standalone_gold_record(schema_id)
+    except FileNotFoundError:
+        # Older Stage 14 used no marker and seeded the input before deploy.
+        # Do not silently drop the inputs for a legacy deployment.
+        namespace = _demo_schema_fqn(uc_schema_name)
+        legacy_name = f"sdp_meta_customer_sales_{schema_id}"
+        if any(_get_gold_table(f"{namespace}.{name}") is not None
+               for name in ("standalone_gold_transactions", "customer_sales")) or any(
+            w.pipelines.list_pipelines(filter=f"name LIKE '%{legacy_name} - gold'")
+        ) or any(
+            (job.settings.name or "").endswith(f"{legacy_name} - pipelines")
+            for job in w.jobs.list() if job.settings is not None
+        ):
+            raise RuntimeError("Unrecorded standalone Gold resources require manual cleanup")
+        return None
+
+
+def _cleanup_standalone_gold(schema_id, *, cli=None, bundle=None):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    record = _standalone_gold_recovery_record(schema_id)
+    if record is None:
+        return
+    if bundle is None:
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            bundle = _prepare_standalone_gold_bundle(root, record, show_files=False)
+            _cleanup_standalone_gold(schema_id, cli=_install_standalone_gold_cli(root), bundle=bundle)
+            return
+
+    receipt_path = _standalone_gold_record_path() + ".cleanup"
+    try:
+        with open(receipt_path) as fh:
+            receipt = json.load(fh)
+    except FileNotFoundError:
+        receipt = None
+
+    def save_receipt(data):
+        with open(receipt_path, "x") as fh:
+            json.dump(data, fh)
+
+    def verify_schema():
+        schema = _verified_demo_schema(record["schema"], schema_id)
+        if schema is None:
+            raise RuntimeError("Standalone Gold config schema is missing")
+        return schema
+
+    _destroy_standalone_gold_bundle(
+        record, cli, bundle, receipt=receipt, save_receipt=save_receipt, verify_schema=verify_schema,
+    )
+
+
+def _run_standalone_gold():
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    schema_fqn = _demo_schema_fqn(uc_schema_name)
+    schema_ids = _read_demo_schema_record()
+    if not schema_ids or _verified_demo_schema(schema_fqn, schema_ids[uc_schema_name]) is None:
+        raise RuntimeError("Standalone Gold requires the demo-owned config schema")
+    schema_id = schema_ids[uc_schema_name]
+    input_table = f"{schema_fqn}.standalone_gold_transactions"
+    try:
+        record = _standalone_gold_record(schema_id)
+        if cleanup:
+            print("Standalone Gold already has a deployment record; final cleanup will process it.")
+            return
+        if os.path.exists(_standalone_gold_record_path() + ".cleanup"):
+            raise RuntimeError("Standalone Gold cleanup already started; finish cleanup before redeploying")
+        new_record = False
+    except FileNotFoundError:
+        _cleanup_standalone_gold(schema_id)
+        principal = w.current_user.me()
+        if not all(isinstance(value, str) and value for value in (principal.id, principal.user_name)):
+            raise RuntimeError("Cannot determine the standalone Gold deployment identity")
+        record = {
+            "workspace": w.config.host.rstrip("/"),
+            "schema": schema_fqn,
+            "schema_id": schema_id,
+            "owner": str(uuid4()),
+            "principal_id": principal.id,
+            "principal_name": principal.user_name,
+        }
+        new_record = True
+    with TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        try:
+            bundle = _prepare_standalone_gold_bundle(root, record)
+        except ModuleNotFoundError as exc:
+            if exc.name not in (
+                "databricks.labs.sdp_meta.gold_bundle", "databricks.labs.sdp_meta.gold_model_spec",
+            ):
+                raise
+            print("Standalone Gold requires an SDP-META build with the standalone Gold commands.")
+            return
+        cli = _install_standalone_gold_cli(root)
+        _standalone_gold_bundle_command(cli, bundle, "validate")
+        if new_record:
+            # Establish the recovery record before the seed or a remote
+            # mutation, including a deploy that fails partway through.
+            with open(_standalone_gold_record_path(), "x") as fh:
+                json.dump(record, fh)
+        # A fixture owned by the demo, not by the Gold pipeline. Keep it
+        # separate from Bronze/Silver and do not overwrite an existing table.
+        try:
+            _verify_standalone_gold_input(input_table, record["owner"])
+            _seed_standalone_gold(input_table, owner=record["owner"])
+            _verify_standalone_gold_input(input_table, record["owner"])
+            if not new_record:
+                pipeline, job = _standalone_gold_state(cli, bundle)
+                _verify_standalone_gold_resources(record, pipeline, job, {})
+            _standalone_gold_bundle_command(cli, bundle, "deploy", "--auto-approve")
+            _standalone_gold_bundle_command(cli, bundle, "run", "pipelines")
+            _verify_standalone_gold(f"{schema_fqn}.customer_sales")
+        except Exception as run_error:
+            if cleanup:
+                try:
+                    _cleanup_standalone_gold(schema_id, cli=cli, bundle=bundle)
+                except Exception as cleanup_error:
+                    raise RuntimeError(
+                        f"Standalone Gold cleanup failed; ownership record retained for retry: {cleanup_error}"
+                    ) from run_error
+            raise
+
+
+# COMMAND ----------
+
+if gold_enabled:
+    _run_standalone_gold()
+else:
+    print("Skipping Stage 14: gold_enabled=false.")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Try the authoring workflow on your own tables
+# MAGIC
+# MAGIC From a terminal with the updated SDP-META Labs CLI, replace the example
+# MAGIC catalog, schema, and source table below with yours:
+# MAGIC
+# MAGIC ```bash
+# MAGIC databricks labs sdp-meta bundle-init-gold --name customer_sales_gold \
+# MAGIC   --catalog analytics --schema customer_gold_dev
+# MAGIC cd customer_sales_gold
+# MAGIC databricks labs sdp-meta gold-init --name customer_sales \
+# MAGIC   --uc-inputs curated.sales.transactions --grain customer_id \
+# MAGIC   --description "Count transactions per customer, one row per customer with transactions."
+# MAGIC ```
+# MAGIC
+# MAGIC Give `gold/specs/customer_sales.yml` to the **SDP-META Gold builder skill**
+# MAGIC to draft native SQL, then review and save it at
+# MAGIC `gold/models/customer_sales.sql`. For hand-written SQL, use
+# MAGIC `--mode bring_your_own` when creating the contract, or skip the optional
+# MAGIC contract entirely. Validate and, if you want to run the bundle, deploy:
+# MAGIC
+# MAGIC ```bash
+# MAGIC databricks labs sdp-meta gold-validate \
+# MAGIC   --spec gold/specs/customer_sales.yml --require-model=true
+# MAGIC databricks labs sdp-meta bundle-validate
+# MAGIC databricks bundle deploy --target dev
+# MAGIC databricks bundle run pipelines --target dev
+# MAGIC ```
+# MAGIC
+# MAGIC Run Gold only after the external tables are ready. The pipeline identity
+# MAGIC needs read access to the inputs and write access to the Gold schema.
+# MAGIC The notebook example keeps both its seed input and result in the run's
+# MAGIC config schema. Final cleanup first destroys the verified standalone
+# MAGIC bundle, including when you return to clean up a previous demo run.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ---
 # MAGIC ## Summary
 # MAGIC
 # MAGIC | Feature | How It Was Used |
@@ -3979,6 +5559,9 @@ else:
 # MAGIC | **Pipeline Sink** | Write to external delta table via `dp.create_sink` |
 # MAGIC | **Multi-Source AUTO CDC** | N `dp.create_auto_cdc_flow` calls → one unified silver streaming table ([#294](https://github.com/databrickslabs/sdp-meta/issues/294)) |
 # MAGIC | **Row-level filtering** | `bronze_row_filter` / `silver_row_filter` → UC `ROW FILTER` ([#303](https://github.com/databrickslabs/sdp-meta/issues/303)) |
+# MAGIC | **Auto Loader schema inference & evolution** | No `source_schema_path`; hinted types, additive columns, and rescued incompatible values |
+# MAGIC | **Native SQL Gold** | Separate pipeline over managed Silver, with dependencies inferred from SQL |
+# MAGIC | **Standalone Gold and YAML authoring** | YAML brief → reviewed SQL → deployed Gold-only bundle; verifies exact results using an independent Unity Catalog input |
 # MAGIC
 # MAGIC ### Learn More
 # MAGIC - [Full Documentation](https://databrickslabs.github.io/sdp-meta/)
@@ -4111,18 +5694,70 @@ else:
         f"{uc_catalog_name}.{silver_schema}.snap_stores", 2
     )
 
-    # 4. Quarantine — for each domain we wrote 2 hardcoded bad rows
-    # (lines ~963-983). Some may be DQE-dropped vs quarantined
-    # depending on the DQE rules in ``demo/conf/json/dqe/``, so we
-    # only assert ``>= 1``. An empty quarantine table after we
-    # explicitly seeded bad data means quarantine routing is broken.
+    # 4. Seeded bad records must appear in quarantine, or in Bronze
+    # with diagnostics when annotation is selected.
     for domain in ("customers", "transactions", "products", "stores"):
-        _expect_nonempty(
-            f"{uc_catalog_name}.{bronze_schema}"
-            f".{domain}_quarantine"
+        bronze_fqn = f"{uc_catalog_name}.{bronze_schema}.{domain}"
+        quarantine_fqn = f"{bronze_fqn}_quarantine"
+        if dqx_annotates:
+            if spark.catalog.tableExists(quarantine_fqn):
+                failures.append(f"{quarantine_fqn}: unexpected in DQX annotation mode")
+            if not spark.table(bronze_fqn).where("COALESCE(size(_errors), 0) > 0").take(1):
+                failures.append(f"{bronze_fqn}: no annotated rows with errors")
+        else:
+            _expect_nonempty(quarantine_fqn)
+
+    # 5. Silver DQE without quarantine metadata — both flows contain
+    # drop rules but no quarantine rules or targets. Onboarding must
+    # retain the DQE without requiring quarantine metadata.
+    try:
+        optional_rows = {
+            row.dataFlowId: row
+            for row in spark.sql(
+                f"""
+                SELECT dataFlowId, dataQualityExpectations,
+                       quarantineTargetDetails
+                FROM {uc_catalog_name}.{uc_schema_name}.silver_dataflowspec
+                WHERE dataFlowId IN ('100', '101')
+                """
+            ).collect()
+        }
+        if set(optional_rows) != {"100", "101"}:
+            failures.append(
+                "Silver DQE without quarantine: expected DataflowSpecs "
+                "100 and 101"
+            )
+        else:
+            customer_dqe = json.loads(
+                optional_rows["100"].dataQualityExpectations
+            )
+            transaction_dqe = json.loads(
+                optional_rows["101"].dataQualityExpectations
+            )
+            if customer_dqe.get("expect_or_quarantine"):
+                failures.append(
+                    "customers Silver DQE unexpectedly enables quarantine"
+                )
+            if transaction_dqe.get("expect_or_quarantine"):
+                failures.append(
+                    "transactions Silver DQE unexpectedly enables quarantine"
+                )
+            if optional_rows["100"].quarantineTargetDetails:
+                failures.append(
+                    "customers Silver quarantine metadata "
+                    "should remain empty"
+                )
+            if optional_rows["101"].quarantineTargetDetails:
+                failures.append(
+                    "transactions Silver quarantine metadata "
+                    "should remain empty"
+                )
+    except Exception as exc:
+        failures.append(
+            f"Silver DQE without quarantine validation failed: {exc}"
         )
 
-    # 5. Customers / transactions / products / stores — count varies
+    # 6. Customers / transactions / products / stores — count varies
     # with ``data_source``: ``github`` uses fixed CSVs from the
     # repo, ``dbdatagen`` uses random synthetic data with no fixed
     # seed. Existence + non-empty is the strongest universal check;
@@ -4137,7 +5772,73 @@ else:
             f"{uc_catalog_name}.{silver_schema}.{domain}"
         )
 
-    # 6. Multi-source AUTO CDC (Stage 11) — every region seeds the
+    # 6. Selected quality engine — prove onboarding persisted the requested
+    # immutable snapshot and that the runtime produced diagnostic columns.
+    main_domains = {"customers", "transactions", "products", "stores"}
+    quality_rows = (
+        spark.table(
+            f"{uc_catalog_name}.{uc_schema_name}.bronze_dataflowspec"
+        )
+        .select("targetDetails", "qualityConfig")
+        .collect()
+    )
+    main_quality_rows = [
+        row for row in quality_rows
+        if row.targetDetails.get("table") in main_domains
+    ]
+    if len(main_quality_rows) != len(main_domains):
+        failures.append(
+            "bronze_dataflowspec: expected quality metadata for "
+            f"{len(main_domains)} main feeds, got {len(main_quality_rows)}"
+        )
+    for row in main_quality_rows:
+        table = row.targetDetails.get("table")
+        raw_config = row.qualityConfig
+        if quality_engine == "legacy":
+            if raw_config:
+                failures.append(
+                    f"{table}: legacy mode unexpectedly persisted qualityConfig"
+                )
+            continue
+        if not raw_config:
+            failures.append(
+                f"{table}: missing qualityConfig for {quality_engine}"
+            )
+            continue
+        persisted = json.loads(raw_config)
+        persisted_engine = persisted.get("engine")
+        if persisted_engine != quality_engine:
+            failures.append(
+                f"{table}: qualityConfig engine={persisted_engine!r}, "
+                f"expected {quality_engine!r}"
+            )
+        if quality_engine == "dqx":
+            # DQX snapshots predating annotation always used split output.
+            persisted_mode = persisted["engine_options"].get("output_mode", "quarantine")
+            if persisted_mode != dqx_output_mode:
+                failures.append(
+                    f"{table}: qualityConfig output mode={persisted_mode!r}, "
+                    f"expected {dqx_output_mode!r}"
+                )
+
+    if quality_engine in ("lakeflow", "dqx"):
+        expected_diagnostics = (
+            {"_errors"}
+            if quality_engine == "lakeflow"
+            else {"_errors", "_warnings"}
+        )
+        for domain in main_domains:
+            table_fqn = f"{uc_catalog_name}.{bronze_schema}.{domain}"
+            if not dqx_annotates:
+                table_fqn += "_quarantine"
+            actual_columns = set(spark.table(table_fqn).columns)
+            missing_diagnostics = expected_diagnostics - actual_columns
+            if missing_diagnostics:
+                failures.append(
+                    f"{table_fqn}: missing {quality_engine} diagnostic "
+                    f"columns {sorted(missing_diagnostics)}"
+                )
+    # 7. Multi-source AUTO CDC (Stage 11) — every region seeds the
     # SAME shape: 3 INSERTs + 1 UPDATE + 1 DELETE = 5 raw bronze
     # rows. The silver target is SCD-1 with apply_as_deletes, so the
     # final live row count = (3 regions × 3 inserted) − (3 regions ×
@@ -4157,6 +5858,52 @@ else:
         6,
     )
 
+    # 8. Auto Loader inference/evolution (Stage 13) — deterministic
+    # Phase 1 (3 rows) + Phase 2 (2 rows) yields exactly 5 rows. The
+    # evolved column must be present on both Phase 2 rows, and the
+    # incompatible hinted decimal must produce rescued data.
+    inferred_smoke_fqn = (
+        f"{uc_catalog_name}.{bronze_schema}.events_inferred"
+    )
+    _expect_exact(inferred_smoke_fqn, 5)
+    try:
+        inferred_smoke = spark.sql(f"""
+            SELECT
+                count_if(device_type IS NOT NULL)
+                    AS evolved_column_rows,
+                count_if(_rescued_data IS NOT NULL)
+                    AS rescued_rows
+            FROM {inferred_smoke_fqn}
+        """).first()
+        if inferred_smoke.evolved_column_rows != 2:
+            failures.append(
+                f"{inferred_smoke_fqn}: expected device_type on "
+                "exactly 2 rows, got "
+                f"{inferred_smoke.evolved_column_rows}"
+            )
+        if inferred_smoke.rescued_rows != 1:
+            failures.append(
+                f"{inferred_smoke_fqn}: expected exactly one "
+                "non-null _rescued_data value, got "
+                f"{inferred_smoke.rescued_rows}"
+            )
+        else:
+            rescued_smoke_payload = spark.sql(f"""
+                SELECT _rescued_data
+                FROM {inferred_smoke_fqn}
+                WHERE _rescued_data IS NOT NULL
+            """).first()._rescued_data
+            if "not-a-decimal" not in rescued_smoke_payload:
+                failures.append(
+                    f"{inferred_smoke_fqn}: rescued payload did not "
+                    "preserve not-a-decimal"
+                )
+    except Exception as exc:
+        failures.append(
+            f"{inferred_smoke_fqn}: schema evolution validation "
+            f"failed: {exc}"
+        )
+
     if failures:
         raise AssertionError(
             "Demo final validation failed "
@@ -4171,10 +5918,16 @@ else:
 # MAGIC ---
 # MAGIC ## Cleanup (Optional)
 # MAGIC
-# MAGIC Drops every per-run resource the demo created -- pipelines,
-# MAGIC runner notebooks, and per-run schemas (bronze, silver, pipeline
-# MAGIC target, config). Controlled by the `cleanup` widget; safe to
-# MAGIC re-run interactively (each step is wrapped in try/except).
+# MAGIC Drops per-run pipelines, runner notebooks, and schemas only when
+# MAGIC the run's schema and pipeline ownership can be verified. Legacy,
+# MAGIC incomplete, or mismatched pipeline records are left for manual
+# MAGIC review along with the config volume. Gold is cleaned up only when
+# MAGIC enabled and independently verified; its schema is dropped only
+# MAGIC when empty. Controlled by the `cleanup` widget.
+# MAGIC On failure, leave the notebook session attached, correct the reported
+# MAGIC problem, and rerun this cell with `cleanup=true`. If the run failed
+# MAGIC before the Gold helper cells ran, run the definition-only cells at the
+# MAGIC start of Stages 13 and 14 first.
 # MAGIC
 # MAGIC Intentionally **does NOT drop the UC catalog** -- the catalog
 # MAGIC is user-supplied (via the `uc_catalog_name` widget), is shared
@@ -4184,28 +5937,87 @@ else:
 
 # COMMAND ----------
 
+def _cleanup_gold_resources(*, raise_on_error=False):
+    """Return whether other cleanup may remove the config ownership record."""
+    try:
+        if not gold_enabled:
+            # Keep the config volume if it has Gold ownership evidence.
+            # Do not touch Gold's pipeline, schema, or workspace files.
+            try:
+                os.stat(gold_pipeline_id_file)
+            except FileNotFoundError:
+                return True
+            raise RuntimeError("gold_enabled=false but Gold ownership evidence exists; enable Gold for the retry")
+
+        record = _read_gold_record()
+        if record is None:
+            print("  Skipping Gold cleanup: no ownership record")
+            return True
+
+        pipeline = _owned_gold_pipeline(record)
+        schema = _owned_gold_schema(record)
+        owned_files = []
+        if record["fallback_files"]:
+            fallback_root = _gold_fallback_root(record)
+            if record.get("fallback_root") != fallback_root:
+                raise RuntimeError("Fallback Gold directory does not match the ownership record")
+            for name, object_id in record["fallback_files"].items():
+                path = f"{fallback_root}/{name}"
+                try:
+                    status = w.workspace.get_status(path)
+                except NotFound:
+                    continue
+                if status.object_id != object_id:
+                    raise RuntimeError(f"Fallback Gold model {path} no longer matches its saved ID")
+                owned_files.append(path)
+
+        outputs = {}
+        saved_outputs = record.get("outputs", {})
+        if schema is not None:
+            # Drop the dependent view before its upstream customer_360.
+            for model in ("high_value_customers", "customer_360", "product_performance", "store_performance"):
+                outputs[model] = _verified_gold_output(
+                    f"{_gold_schema_fqn()}.{model}", record.get("pipeline_id"), recorded_id=saved_outputs.get(model),
+                )
+        # If detaching the pipeline clears a view's pipeline metadata,
+        # its previously verified immutable table ID remains evidence.
+        verified_outputs = {**saved_outputs, **{name: table_id for name, table_id in outputs.items() if table_id}}
+        if verified_outputs != saved_outputs:
+            record["outputs"] = verified_outputs
+            _write_gold_record(record)
+        if pipeline is not None:
+            try:
+                # Do not let pipeline deletion cascade outside the four
+                # expected model names, even if its libraries changed.
+                w.pipelines.delete(pipeline_id=pipeline.pipeline_id, cascade=False)
+            except NotFound:
+                pass
+            print(f"  Deleted owned Gold pipeline: {pipeline.pipeline_id}")
+        if outputs and _owned_gold_schema(record) is not None:
+            for model, table_id in outputs.items():
+                _drop_gold_output(f"{_gold_schema_fqn()}.{model}", record.get("pipeline_id"), table_id)
+            _drop_gold_materializations(_gold_schema_fqn(), record.get("pipeline_id"), tuple(verified_outputs))
+        for path in owned_files:
+            try:
+                w.workspace.delete(path, recursive=False)
+            except NotFound:
+                continue
+            print(f"  Deleted owned fallback Gold model: {path}")
+        if _owned_gold_schema(record) is not None:
+            # Do not force-drop: even a demo-created schema may now hold
+            # tables created by something else.
+            w.schemas.delete(_gold_schema_fqn(), force=False)
+            print(f"  Dropped empty Gold schema: {_gold_schema_fqn()}")
+        return True
+    except Exception as exc:
+        if raise_on_error:
+            raise
+        print(f"  Gold cleanup could not safely complete: {exc}")
+        return False
+
+
 def _cleanup_demo_resources():
-    """Drop every per-run resource the demo created.
-
-    Resolution order matches the demo's creation order, reversed:
-
-    1. Pipelines -- read pipeline IDs from the per-run pid files we
-       wrote into ``uc_volume_path`` during pipeline creation. Falls
-       back to a name-based lookup (``sdp_meta_demo_*_<schema>``) when
-       the pid file is missing (e.g. cleanup re-run after the volume
-       was already dropped).
-    2. Runner notebooks -- ``runner_notebook_path`` and
-       ``snapshot_runner_path``. The sink pipeline reuses
-       ``runner_notebook_path``, so it's covered by the same delete.
-    3. Per-run schemas -- ``bronze_schema``, ``silver_schema``,
-       ``pipeline_target_schema``, ``uc_schema_name``. Each ``DROP
-       SCHEMA ... CASCADE`` removes every table, view, and (for
-       ``uc_schema_name``) the per-run config volume.
-
-    Each step is independent and errors are swallowed with a print so
-    a partial demo failure (e.g. snapshot pipeline never ran) doesn't
-    block cleanup of everything else.
-    """
+    """Verify the run's schema IDs before cleaning up its resources."""
     print("=" * 78)
     print(
         f"Cleanup: dropping per-run resources for "
@@ -4213,66 +6025,101 @@ def _cleanup_demo_resources():
     )
     print("=" * 78)
 
-    pipeline_specs = [
-        ("main", pipeline_id_file, pipeline_name),
-        (
-            "snapshot",
-            snapshot_pipeline_id_file,
-            f"sdp_meta_demo_snapshot_{uc_schema_name}",
-        ),
-        ("sink", sink_pipeline_id_file, sink_pipeline_name),
-        (
-            "multi-source CDC",
-            msc_pipeline_id_file,
-            msc_pipeline_name,
-        ),
-    ]
-    for label, pid_file, name in pipeline_specs:
-        pid = None
-        try:
-            with open(pid_file, "r") as fh:
-                pid = fh.read().strip()
-        except Exception:
-            for p in w.pipelines.list_pipelines():
-                if p.name == name:
-                    pid = p.pipeline_id
-                    break
-        if not pid:
-            print(f"  Skipping {label} pipeline: not found ({name})")
-            continue
-        try:
-            w.pipelines.delete(pipeline_id=pid)
-            print(f"  Deleted {label} pipeline: {pid} ({name})")
-        except Exception as exc:
-            print(f"  Could not delete {label} pipeline {pid}: {exc}")
+    incomplete = "Demo cleanup did not complete; preserving any remaining ownership records for review or retry"
+    try:
+        schema_ids = _read_demo_schema_record()
+        if schema_ids is None:
+            raise RuntimeError("no schema ownership record")
+        # Missing output schemas are OK after partial cleanup, but a
+        # missing or replaced config schema cannot anchor this run.
+        for name in _non_gold_demo_schemas():
+            schema = _verified_demo_schema(_demo_schema_fqn(name), schema_ids[name])
+            if name == uc_schema_name and schema is None:
+                raise RuntimeError("recorded config schema is missing")
+        config_schema_id = schema_ids[uc_schema_name]
+        if gold_enabled:
+            _cleanup_standalone_gold(config_schema_id)
+        else:
+            # Do this before any deletion. The config schema holds both
+            # recovery records and the standalone Gold inputs and outputs.
+            try:
+                os.stat(gold_pipeline_id_file)
+            except FileNotFoundError:
+                if _standalone_gold_recovery_record(config_schema_id) is not None:
+                    raise RuntimeError("gold_enabled=false but standalone Gold ownership evidence exists; "
+                                       "enable Gold for the retry")
+            else:
+                raise RuntimeError("gold_enabled=false but integrated Gold ownership evidence exists; "
+                                   "enable Gold for the retry")
+    except Exception as exc:
+        raise RuntimeError(f"{incomplete}: {exc}") from exc
 
-    for nb_path in [runner_notebook_path, snapshot_runner_path]:
+    failures = []
+    for role in NON_GOLD_PIPELINE_FILES:
         try:
-            w.workspace.delete(nb_path)
-            print(f"  Deleted runner notebook: {nb_path}")
+            _, record = _read_non_gold_pipeline_record(role, schema_ids[uc_schema_name])
+            if record is None:
+                continue
+            pipeline = _owned_non_gold_pipeline(record)
+            if pipeline is not None:
+                try:
+                    w.pipelines.delete(pipeline_id=pipeline.pipeline_id)
+                except NotFound:
+                    continue
+                print(f"  Deleted owned {role} pipeline: {pipeline.pipeline_id}")
         except Exception as exc:
-            print(f"  Could not delete notebook {nb_path}: {exc}")
+            failures.append(f"could not safely clean up the {role} pipeline: {exc}")
 
-    for schema in [
-        bronze_schema,
-        silver_schema,
-        pipeline_target_schema,
-        uc_schema_name,
-    ]:
-        fqn = f"{uc_catalog_name}.{schema}"
+    if failures:
+        raise RuntimeError(f"{incomplete}: " + "; ".join(failures))
+
+    if gold_enabled:
         try:
-            spark.sql(f"DROP SCHEMA IF EXISTS {fqn} CASCADE")
-            print(f"  Dropped schema: {fqn}")
+            if not _cleanup_gold_resources(raise_on_error=True):
+                raise RuntimeError("ownership verification did not complete")
         except Exception as exc:
-            print(f"  Could not drop schema {fqn}: {exc}")
+            raise RuntimeError(f"{incomplete}: integrated Gold cleanup was blocked or failed: {exc}") from exc
 
+    # Use durable receipts, not session variables or the old shared paths.
+    for role in ("main", "snapshot"):
+        try:
+            _, nb_path, record = _read_demo_runner(role, config_schema_id)
+            if record is not None and _owned_demo_runner(nb_path, record):
+                w.workspace.delete(nb_path, recursive=False)
+                print(f"  Deleted runner notebook: {nb_path}")
+        except NotFound:
+            pass
+        except Exception as exc:
+            failures.append(f"could not delete {role} runner notebook: {exc}")
+
+    # Drop config last: its volume stores the ownership records, which
+    # are needed to retry cleanup if anything prevents a schema drop.
+    for name in (*_non_gold_demo_schemas()[1:], uc_schema_name):
+        if name == uc_schema_name and failures:
+            break
+        fqn = _demo_schema_fqn(name)
+        try:
+            # The delete API uses the name, so verify the ID again at
+            # the point of deletion, after pipeline/workspace cleanup.
+            schema = _verified_demo_schema(fqn, schema_ids[name])
+            if schema is not None:
+                w.schemas.delete(fqn, force=True)
+                print(f"  Dropped owned schema: {fqn}")
+            elif name == uc_schema_name:
+                raise RuntimeError("recorded config schema is missing")
+        except Exception as exc:
+            failures.append(f"could not drop schema {fqn}: {exc}")
+
+    if failures:
+        raise RuntimeError(f"{incomplete}: " + "; ".join(failures))
     print(
         f"Cleanup complete for run schema={uc_schema_name} "
         f"(catalog {uc_catalog_name} preserved)."
     )
 
 
-if cleanup:
+if dbutils.widgets.get("cleanup").lower() == "true":
+    gold_enabled = dbutils.widgets.get("gold_enabled").lower() == "true"
     _cleanup_demo_resources()
 else:
     print(

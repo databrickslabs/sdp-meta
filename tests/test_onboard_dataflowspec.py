@@ -1,5 +1,6 @@
 """Test OnboardDataflowSpec class."""
 import copy
+import dataclasses
 import json
 import os
 import shutil
@@ -7,9 +8,69 @@ import tempfile
 import yaml
 from tests.utils import SDPFrameworkTestCase
 from databricks.labs.sdp_meta.onboard_dataflowspec import OnboardDataflowspec
-from databricks.labs.sdp_meta.dataflow_spec import BronzeDataflowSpec, SilverDataflowSpec
+from databricks.labs.sdp_meta.dataflow_spec import (
+    BronzeDataflowSpec,
+    DQE_CONTRACT_VERSION,
+    SilverDataflowSpec,
+)
 from unittest.mock import MagicMock, patch
-from pyspark.sql import DataFrame
+from pyspark.sql import DataFrame, Row
+
+
+_V0010_BRONZE_SPEC_SCHEMA_DDL = """
+    dataFlowId STRING,
+    dataFlowGroup STRING,
+    sourceFormat STRING,
+    sourceDetails MAP<STRING, STRING>,
+    readerConfigOptions MAP<STRING, STRING>,
+    targetFormat STRING,
+    targetDetails MAP<STRING, STRING>,
+    tableProperties MAP<STRING, STRING>,
+    schema STRING,
+    partitionColumns ARRAY<STRING>,
+    cdcApplyChanges STRING,
+    applyChangesFromSnapshot STRING,
+    dataQualityExpectations STRING,
+    quarantineTargetDetails MAP<STRING, STRING>,
+    quarantineTableProperties MAP<STRING, STRING>,
+    appendFlows STRING,
+    appendFlowsSchemas MAP<STRING, STRING>,
+    version STRING,
+    createDate TIMESTAMP,
+    createdBy STRING,
+    updateDate TIMESTAMP,
+    updatedBy STRING,
+    clusterBy ARRAY<STRING>,
+    sinks STRING
+"""
+
+_V0010_SILVER_SPEC_SCHEMA_DDL = """
+    dataFlowId STRING,
+    dataFlowGroup STRING,
+    sourceFormat STRING,
+    sourceDetails MAP<STRING, STRING>,
+    readerConfigOptions MAP<STRING, STRING>,
+    targetFormat STRING,
+    targetDetails MAP<STRING, STRING>,
+    tableProperties MAP<STRING, STRING>,
+    selectExp ARRAY<STRING>,
+    whereClause ARRAY<STRING>,
+    partitionColumns ARRAY<STRING>,
+    cdcApplyChanges STRING,
+    applyChangesFromSnapshot STRING,
+    dataQualityExpectations STRING,
+    quarantineTargetDetails MAP<STRING, STRING>,
+    quarantineTableProperties MAP<STRING, STRING>,
+    appendFlows STRING,
+    appendFlowsSchemas MAP<STRING, STRING>,
+    version STRING,
+    createDate TIMESTAMP,
+    createdBy STRING,
+    updateDate TIMESTAMP,
+    updatedBy STRING,
+    clusterBy ARRAY<STRING>,
+    sinks STRING
+"""
 
 
 class OnboardDataflowspecTests(SDPFrameworkTestCase):
@@ -26,6 +87,289 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
         """
         params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
         return OnboardDataflowspec(self.spark, params)
+
+    def _rewrite_spec_table_with_legacy_schema(
+        self, table_name, legacy_schema_ddl, path=None
+    ):
+        legacy_schema = self.spark.createDataFrame(
+            [], schema=legacy_schema_ddl
+        ).schema
+        current = self.spark.table(table_name).select(
+            *legacy_schema.fieldNames()
+        )
+        rows = current.collect()
+        self.spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+        legacy = self.spark.createDataFrame(rows, legacy_schema)
+        if path is None:
+            legacy.write.format("delta").saveAsTable(table_name)
+            return
+        shutil.rmtree(path, ignore_errors=True)
+        legacy.write.format("delta").save(path)
+        database, table = table_name.rsplit(".", 1)
+        self.deltaPipelinesMetaStoreOps.register_table_in_metastore(
+            database, table, path
+        )
+
+    def _assert_append_onboarding_evolves_v0010_schema(self, uc_enabled):
+        params = copy.deepcopy(
+            self.onboarding_bronze_silver_params_uc_map
+            if uc_enabled
+            else self.onboarding_bronze_silver_params_map
+        )
+        params.pop("uc_enabled", None)
+        onboarder = OnboardDataflowspec(
+            self.spark, params, uc_enabled=uc_enabled
+        )
+        onboarder.onboard_dataflow_specs()
+
+        database = params["database"]
+        bronze_table = f"{database}.{params['bronze_dataflowspec_table']}"
+        silver_table = f"{database}.{params['silver_dataflowspec_table']}"
+        original_bronze = {
+            row["dataFlowId"]: row.asDict()
+            for row in self.spark.table(bronze_table).collect()
+        }
+        original_silver = {
+            row["dataFlowId"]: row.asDict()
+            for row in self.spark.table(silver_table).collect()
+        }
+        self._rewrite_spec_table_with_legacy_schema(
+            bronze_table,
+            _V0010_BRONZE_SPEC_SCHEMA_DDL,
+            None if uc_enabled else params["bronze_dataflowspec_path"],
+        )
+        self._rewrite_spec_table_with_legacy_schema(
+            silver_table,
+            _V0010_SILVER_SPEC_SCHEMA_DDL,
+            None if uc_enabled else params["silver_dataflowspec_path"],
+        )
+
+        with open(self.onboarding_json_file, "r") as source:
+            payload = json.load(source)
+        new_row = copy.deepcopy(payload[0])
+        new_row["data_flow_id"] = "schema-evolution-new"
+        new_row["bronze_cluster_by_auto"] = True
+        new_row["silver_cluster_by_auto"] = True
+        payload.append(new_row)
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False
+        ) as target:
+            json.dump(payload, target)
+            onboarding_path = target.name
+        self.addCleanup(
+            lambda: os.path.exists(onboarding_path)
+            and os.remove(onboarding_path)
+        )
+
+        params["overwrite"] = "False"
+        params["onboarding_file_path"] = onboarding_path
+        for _ in range(2):
+            OnboardDataflowspec(
+                self.spark, params, uc_enabled=uc_enabled
+            ).onboard_dataflow_specs()
+
+        bronze = self.spark.table(bronze_table)
+        silver = self.spark.table(silver_table)
+        self.assertEqual(
+            set(bronze.columns),
+            {field.name for field in dataclasses.fields(BronzeDataflowSpec)},
+        )
+        self.assertEqual(
+            set(silver.columns),
+            {field.name for field in dataclasses.fields(SilverDataflowSpec)},
+        )
+        bronze_rows = {
+            row["dataFlowId"]: row.asDict() for row in bronze.collect()
+        }
+        silver_rows = {
+            row["dataFlowId"]: row.asDict() for row in silver.collect()
+        }
+        self.assertEqual(len(bronze_rows), 4)
+        self.assertEqual(len(silver_rows), 4)
+        self.assertTrue(
+            bronze_rows["schema-evolution-new"]["clusterByAuto"]
+        )
+        self.assertTrue(
+            silver_rows["schema-evolution-new"]["clusterByAuto"]
+        )
+        for field in ("createDate", "createdBy"):
+            self.assertEqual(
+                bronze_rows["100"][field], original_bronze["100"][field]
+            )
+            self.assertEqual(
+                silver_rows["100"][field], original_silver["100"][field]
+            )
+
+    @staticmethod
+    def _row(values):
+        row = MagicMock()
+        row.asDict.return_value = values
+        return row
+
+    def test_validated_sinks_rejects_missing_required_keys(self):
+        onboarder = self._make_onboarder()
+        with self.assertRaisesRegex(Exception, "Missing sink details keys"):
+            onboarder.get_validated_sinks_details([self._row({"name": "sink"})])
+
+    def test_validated_sinks_rejects_unsupported_format(self):
+        onboarder = self._make_onboarder()
+        sink = self._row({
+            "name": "sink",
+            "format": "parquet",
+            "options": self._row({"path": "/tmp/out"}),
+        })
+        with self.assertRaisesRegex(Exception, "not supported"):
+            onboarder.get_validated_sinks_details([sink])
+
+    def test_validated_delta_sink_requires_path_or_table(self):
+        onboarder = self._make_onboarder()
+        sink = self._row({
+            "name": "sink",
+            "format": "delta",
+            "options": self._row({"checkpointLocation": "/tmp/checkpoint"}),
+        })
+        with self.assertRaisesRegex(Exception, "Missing delta sink options"):
+            onboarder.get_validated_sinks_details([sink])
+
+    def test_validated_sinks_normalizes_and_serializes(self):
+        onboarder = self._make_onboarder()
+        sinks = [
+            self._row({
+                "name": "DELTA_SINK",
+                "format": "DELTA",
+                "options": self._row({"path": "/tmp/out", "unused": None}),
+                "select_exp": ["id"],
+                "where_clause": ["id > 0"],
+            }),
+            self._row({
+                "name": "KAFKA_SINK",
+                "format": "kafka",
+                "options": self._row({"topic": "events"}),
+            }),
+        ]
+
+        result = json.loads(onboarder.get_validated_sinks_details(sinks))
+
+        self.assertEqual(result[0]["name"], "delta_sink")
+        self.assertEqual(result[0]["format"], "delta")
+        self.assertEqual(json.loads(result[0]["options"]), {"path": "/tmp/out"})
+        self.assertEqual(result[1]["format"], "kafka")
+
+    def test_bronze_source_details_maps_metadata_and_schema(self):
+        onboarder = self._make_onboarder()
+        onboarder.bronze_schema_mapper = MagicMock(return_value="mapped-schema")
+        source_metadata = self._row({
+            "select_metadata_cols": self._row({
+                "file_name": "_metadata.file_name",
+                "unused": None,
+            }),
+            "include_autoloader_metadata_column": True,
+        })
+        onboarding_row = {
+            "source_format": "cloudFiles",
+            "bronze_reader_options": self._row({"cloudFiles.format": "json"}),
+            "source_details": self._row({
+                "source_path_dev": "/tmp/input",
+                "source_catalog_dev": "main",
+                "source_database": "raw",
+                "source_table": "events",
+                "source_metadata": source_metadata,
+                "source_schema_path": "/tmp/schema.ddl",
+            }),
+        }
+
+        details, options, schema = (
+            onboarder.get_bronze_source_details_reader_options_schema(
+                onboarding_row, "dev"
+            )
+        )
+
+        self.assertEqual(details["path"], "/tmp/input")
+        self.assertEqual(details["catalog"], "main")
+        self.assertEqual(details["source_database"], "raw")
+        self.assertEqual(options, {"cloudFiles.format": "json"})
+        self.assertEqual(schema, "mapped-schema")
+        self.assertEqual(
+            json.loads(details["source_metadata"]),
+            {
+                "select_metadata_cols": {
+                    "file_name": "_metadata.file_name"
+                },
+                "include_autoloader_metadata_column": True,
+            },
+        )
+        onboarder.bronze_schema_mapper.assert_called_once_with(
+            "/tmp/schema.ddl", self.spark
+        )
+
+    def test_append_flow_source_metadata_is_json_encoded(self):
+        onboarder = self._make_onboarder()
+        onboarding_row = {
+            "bronze_append_flows": [
+                Row(
+                    name="events_append",
+                    create_streaming_table=False,
+                    source_format="cloudFiles",
+                    source_details=Row(
+                        source_path_dev="/tmp/append",
+                        source_metadata=Row(
+                            select_metadata_cols=Row(
+                                file_path="_metadata.file_path"
+                            )
+                        ),
+                    ),
+                )
+            ]
+        }
+
+        encoded, schemas = onboarder.get_append_flows_json(
+            onboarding_row, "bronze", "dev"
+        )
+
+        append_flow = json.loads(encoded)[0]
+        source_metadata = append_flow["source_details"]["source_metadata"]
+        self.assertIsInstance(source_metadata, str)
+        self.assertEqual(
+            json.loads(source_metadata),
+            {
+                "select_metadata_cols": {
+                    "file_path": "_metadata.file_path"
+                }
+            },
+        )
+        self.assertEqual(
+            append_flow["source_details"]["path"], "/tmp/append"
+        )
+        self.assertEqual(schemas, {})
+
+    def test_snapshot_source_requires_format(self):
+        onboarder = self._make_onboarder()
+        onboarding_row = {
+            "source_format": "snapshot",
+            "bronze_reader_options": {},
+            "source_details": self._row({"source_path_dev": "/tmp/input"}),
+        }
+        with self.assertRaisesRegex(Exception, "snapshot_format is missing"):
+            onboarder.get_bronze_source_details_reader_options_schema(
+                onboarding_row, "dev"
+            )
+
+    def test_non_uc_snapshot_source_requires_path(self):
+        onboarder = self._make_onboarder()
+        onboarder.uc_enabled = False
+        onboarding_row = {
+            "source_format": "snapshot",
+            "bronze_reader_options": {},
+            "source_details": self._row({
+                "snapshot_format": "delta",
+                "source_database": "raw",
+                "source_table": "events",
+            }),
+        }
+        with self.assertRaisesRegex(Exception, "source_path_dev is missing"):
+            onboarder.get_bronze_source_details_reader_options_schema(
+                onboarding_row, "dev"
+            )
 
     def test_onboard_yml_bronze_dataflow_spec(self):
         """Test onboarding bronze dataflow spec from YAML file."""
@@ -256,6 +600,24 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def test_combined_onboarding_does_not_write_when_silver_transformation_is_invalid(self):
+        """A Silver preparation error must leave both spec destinations untouched."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            onboarding_path = self._stage_silver_yaml_onboarding(
+                tmp_dir, "target_table: customers\n"
+            )
+            params = dict(
+                self.onboarding_bronze_silver_params_map,
+                onboarding_file_path=onboarding_path,
+            )
+            with self.assertRaisesRegex(ValueError, "must contain a list"):
+                OnboardDataflowspec(self.spark, params).onboard_dataflow_specs()
+
+            for layer in ("bronze", "silver"):
+                self.assertFalse(os.path.exists(params[f"{layer}_dataflowspec_path"]))
+                table = f"{params['database']}.{params[f'{layer}_dataflowspec_table']}"
+                self.assertFalse(self.spark.catalog.tableExists(table))
+
     def test_load_structured_file_json(self):
         """_load_structured_file should parse JSON files."""
         onboard_dfs = OnboardDataflowspec(
@@ -315,6 +677,253 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
         )
         self.assertEqual(json.loads(json_dqe), json.loads(yaml_dqe))
 
+    def test_legacy_data_quality_fixture_outputs_match_golden(self):
+        """Every legacy DQE fixture must retain its persisted onboarding output."""
+        onboard_dfs = OnboardDataflowspec(
+            self.spark, copy.deepcopy(self.onboarding_bronze_silver_params_map)
+        )
+        fixture_root = "tests/resources/dqe"
+        golden_path = f"{fixture_root}/golden/legacy_onboarding_outputs.json"
+        with open(golden_path, encoding="utf-8") as handle:
+            golden = json.load(handle)
+
+        discovered = set()
+        for directory, _, files in os.walk(fixture_root):
+            if os.path.basename(directory) == "golden":
+                continue
+            for filename in files:
+                if filename.lower().endswith((".json", ".yml", ".yaml")):
+                    discovered.add(
+                        os.path.relpath(os.path.join(directory, filename), fixture_root)
+                    )
+
+        self.assertEqual(discovered, set(golden["fixtures"]))
+        for relative_path, profile_name in golden["fixtures"].items():
+            with self.subTest(fixture=relative_path):
+                actual = onboard_dfs._OnboardDataflowspec__get_data_quality_expecations(
+                    f"{fixture_root}/{relative_path}"
+                )
+                self.assertEqual(json.loads(actual), golden["profiles"][profile_name])
+
+    def test_validate_legacy_quarantine_target_for_bronze_and_silver(self):
+        """Incomplete legacy targets warn but remain upgrade-compatible."""
+        rules = json.dumps(
+            {"expect_or_quarantine": {"invalid_id": "id IS NULL"}}
+        )
+        validate = OnboardDataflowspec._OnboardDataflowspec__validate_quarantine_target
+
+        for layer in ("bronze", "silver"):
+            field = f"{layer}_quarantine_table"
+            database_field = f"{layer}_database_quarantine_dev"
+            for missing_value in (None, "", "   "):
+                with self.subTest(layer=layer, value=missing_value):
+                    with self.assertLogs(
+                        "databricks.labs.sdp_meta", level="WARNING"
+                    ) as logs:
+                        validate(
+                            layer,
+                            "dev",
+                            {
+                                "data_flow_id": "42",
+                                field: missing_value,
+                                database_field: "quarantine",
+                            },
+                            rules,
+                            True,
+                        )
+                    self.assertIn(field, "\n".join(logs.output))
+
+            validate(
+                layer,
+                "dev",
+                {
+                    "data_flow_id": "42",
+                    field: "invalid_rows",
+                    database_field: "quarantine",
+                },
+                rules,
+                True,
+            )
+            with self.assertLogs(
+                "databricks.labs.sdp_meta", level="WARNING"
+            ) as logs:
+                validate(
+                    layer,
+                    "dev",
+                    {"data_flow_id": "42", field: "invalid_rows"},
+                    rules,
+                    True,
+                )
+            self.assertIn(database_field, "\n".join(logs.output))
+            path_field = f"{layer}_quarantine_table_path_dev"
+            validate(
+                layer,
+                "dev",
+                {
+                    "data_flow_id": "42",
+                    field: "invalid_rows",
+                    database_field: "quarantine",
+                },
+                rules,
+                False,
+            )
+            validate(
+                layer,
+                "dev",
+                {
+                    "data_flow_id": "42",
+                    field: "invalid_rows",
+                    database_field: "quarantine",
+                    path_field: "/tmp/quarantine",
+                },
+                rules,
+                False,
+            )
+
+    def test_validate_legacy_quarantine_target_ignores_other_rule_groups(self):
+        """Legacy rules without quarantine do not require a quarantine target."""
+        validate = OnboardDataflowspec._OnboardDataflowspec__validate_quarantine_target
+        validate(
+            "bronze",
+            "dev",
+            {"data_flow_id": "42", "bronze_quarantine_table": ""},
+            json.dumps({"expect_or_drop": {"valid_id": "id IS NOT NULL"}}),
+            True,
+        )
+
+    def test_onboard_bronze_persists_lakeflow_quality_snapshot(self):
+        """New quality fields are parsed and persisted in qualityConfig."""
+        params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
+        params["onboarding_file_path"] = (
+            "tests/resources/onboarding_quality_lakeflow.json"
+        )
+        params["bronze_dataflowspec_table"] = "bronze_quality_dataflowspec"
+        with tempfile.TemporaryDirectory() as directory:
+            params["bronze_dataflowspec_path"] = (
+                f"{directory}/bronze_quality_dataflowspec"
+            )
+            del params["silver_dataflowspec_table"]
+            del params["silver_dataflowspec_path"]
+
+            OnboardDataflowspec(self.spark, params).onboard_bronze_dataflow_spec()
+
+            row = self.spark.read.format("delta").load(
+                params["bronze_dataflowspec_path"]
+            ).first()
+            config = json.loads(row["qualityConfig"])
+            self.assertEqual(config["engine"], "lakeflow")
+            self.assertEqual(row["dqeContract"], DQE_CONTRACT_VERSION)
+            self.assertEqual(
+                row["quarantineTargetDetails"]["table"],
+                "quality_customers_quarantine",
+            )
+            self.assertFalse(config["engine_options"]["analysis_required"])
+
+    def test_onboard_eventhub_bronze_defers_quality_analysis(self):
+        """Kafka/Event Hubs payload columns are nested at runtime.
+
+        The payload schema declares top-level ``id``/``email``, but the
+        bronze view exposes them under ``parsed_records``. Onboarding must
+        not accept the rules as analyzed against the payload schema.
+        """
+        with open(
+            "tests/resources/onboarding_quality_lakeflow.json",
+            encoding="utf-8",
+        ) as handle:
+            onboarding = json.load(handle)
+        row = onboarding[0]
+        row["source_format"] = "eventhub"
+        row["source_details"] = {
+            "source_schema_path": "tests/resources/schema/customer_schema.ddl",
+            "eventhub.accessKeyName": "iotIngestionAccessKey",
+            "eventhub.name": "iot",
+            "eventhub.accessKeySecretName": "iotIngestionAccessKey",
+            "eventhub.secretsScopeName": "eventhubs_creds",
+            "kafka.sasl.mechanism": "PLAIN",
+            "kafka.security.protocol": "SASL_SSL",
+            "kafka.bootstrap.servers": "standard.servicebus.windows.net:9093",
+        }
+        row["bronze_reader_options"] = {"startingOffsets": "latest"}
+
+        params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
+        params["bronze_dataflowspec_table"] = "bronze_eventhub_quality_spec"
+        del params["silver_dataflowspec_table"]
+        del params["silver_dataflowspec_path"]
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", encoding="utf-8"
+        ) as onboarding_file, tempfile.TemporaryDirectory() as directory:
+            json.dump(onboarding, onboarding_file)
+            onboarding_file.flush()
+            params["onboarding_file_path"] = onboarding_file.name
+            params["bronze_dataflowspec_path"] = (
+                f"{directory}/bronze_eventhub_quality_spec"
+            )
+
+            OnboardDataflowspec(self.spark, params).onboard_bronze_dataflow_spec()
+
+            spec = self.spark.read.format("delta").load(
+                params["bronze_dataflowspec_path"]
+            ).first()
+            config = json.loads(spec["qualityConfig"])
+            self.assertEqual(spec["sourceFormat"], "eventhub")
+            self.assertTrue(config["engine_options"]["analysis_required"])
+
+    def test_bronze_quality_analysis_schema_by_source_format(self):
+        helper = (
+            OnboardDataflowspec
+            ._OnboardDataflowspec__bronze_quality_analysis_schema
+        )
+        schema = object()
+        self.assertIs(helper("cloudFiles", schema), schema)
+        self.assertIs(helper("delta", schema), schema)
+        self.assertIsNone(helper("kafka", schema))
+        self.assertIsNone(helper("Kafka", schema))
+        self.assertIsNone(helper("eventhub", schema))
+
+    def test_onboard_standard_bronze_stamps_dqe_contract(self):
+        """Rows without any quality configuration still receive the marker."""
+        with open(
+            "tests/resources/onboarding_quality_lakeflow.json",
+            encoding="utf-8",
+        ) as handle:
+            onboarding = json.load(handle)
+        row = onboarding[0]
+        for field in (
+            "bronze_quality_engine",
+            "bronze_quality_rules_path_dev",
+            "bronze_database_quarantine_dev",
+            "bronze_quarantine_table",
+            "bronze_quarantine_table_path_dev",
+        ):
+            row.pop(field, None)
+
+        params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
+        params["bronze_dataflowspec_table"] = "bronze_standard_dataflowspec"
+        del params["silver_dataflowspec_table"]
+        del params["silver_dataflowspec_path"]
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", encoding="utf-8"
+        ) as onboarding_file, tempfile.TemporaryDirectory() as directory:
+            json.dump(onboarding, onboarding_file)
+            onboarding_file.flush()
+            params["onboarding_file_path"] = onboarding_file.name
+            params["bronze_dataflowspec_path"] = (
+                f"{directory}/bronze_standard_dataflowspec"
+            )
+
+            OnboardDataflowspec(
+                self.spark, params
+            ).onboard_bronze_dataflow_spec()
+
+            persisted = self.spark.read.format("delta").load(
+                params["bronze_dataflowspec_path"]
+            ).first()
+            self.assertIsNone(persisted["qualityConfig"])
+            self.assertIsNone(persisted["dataQualityExpectations"])
+            self.assertEqual(
+                persisted["dqeContract"], DQE_CONTRACT_VERSION
+            )
+
     def test_get_data_quality_expectations_unsupported_no_longer_silently_drops(self):
         """The previous bug: non-.json file extensions silently returned None and dropped DQ rules."""
         onboard_dfs = OnboardDataflowspec(
@@ -323,6 +932,193 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
         with self.assertRaises(ValueError):
             onboard_dfs._OnboardDataflowspec__get_data_quality_expecations(
                 "tests/resources/schema.ddl"
+            )
+
+    def test_has_quarantine_expectations_rejects_empty_and_non_mapping_values(self):
+        has_quarantine_expectations = (
+            OnboardDataflowspec._OnboardDataflowspec__has_quarantine_expectations
+        )
+
+        self.assertFalse(has_quarantine_expectations(None))
+        self.assertFalse(has_quarantine_expectations(json.dumps([])))
+
+    def test_empty_dqe_paths_do_not_require_quarantine_fields(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with open(self.onboarding_json_file, "r") as source:
+                onboarding_row = copy.deepcopy(json.load(source)[0])
+            for field_name in list(onboarding_row):
+                if "quarantine" in field_name:
+                    del onboarding_row[field_name]
+            onboarding_row["bronze_data_quality_expectations_json_dev"] = ""
+            onboarding_row["silver_data_quality_expectations_json_dev"] = ""
+
+            onboarding_path = os.path.join(tmp_dir, "onboarding.json")
+            with open(onboarding_path, "w") as target:
+                json.dump([onboarding_row], target)
+
+            params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
+            params["onboarding_file_path"] = onboarding_path
+            onboarder = OnboardDataflowspec(self.spark, params)
+            onboarding_df = onboarder._OnboardDataflowspec__get_onboarding_file_dataframe(
+                onboarding_path
+            )
+
+            bronze_row = onboarder._OnboardDataflowspec__get_bronze_dataflow_spec_dataframe(
+                onboarding_df, "dev"
+            ).collect()[0]
+            silver_row = onboarder._OnboardDataflowspec__get_silver_dataflow_spec_dataframe(
+                onboarding_df, "dev"
+            ).collect()[0]
+
+            self.assertIsNone(bronze_row.dataQualityExpectations)
+            self.assertEqual(bronze_row.quarantineTargetDetails, {})
+            self.assertIsNone(silver_row.dataQualityExpectations)
+            self.assertIsNone(silver_row.quarantineTargetDetails)
+
+    def _stage_onboarding_with_dqe_without_quarantine(
+        self, tmp_dir, extension, dqe_payload
+    ):
+        with open(self.onboarding_json_file, "r") as source:
+            onboarding_row = copy.deepcopy(json.load(source)[0])
+        for field_name in list(onboarding_row):
+            if "quarantine" in field_name:
+                del onboarding_row[field_name]
+
+        dqe_path = os.path.join(tmp_dir, f"expectations.{extension}")
+        onboarding_path = os.path.join(tmp_dir, f"onboarding.{extension}")
+        with open(dqe_path, "w") as target:
+            if extension == "json":
+                json.dump(dqe_payload, target)
+            else:
+                yaml.safe_dump(dqe_payload, target, sort_keys=False)
+
+        onboarding_row["bronze_data_quality_expectations_json_dev"] = dqe_path
+        onboarding_row["silver_data_quality_expectations_json_dev"] = dqe_path
+        with open(onboarding_path, "w") as target:
+            if extension == "json":
+                json.dump([onboarding_row], target)
+            else:
+                yaml.safe_dump([onboarding_row], target, sort_keys=False)
+        return onboarding_path
+
+    def test_dqe_without_quarantine_rules_does_not_require_quarantine_fields(self):
+        dqe_payloads = {
+            "expect": {"expect": {"observed_id": "id IS NOT NULL"}},
+            "expect_or_drop": {
+                "expect_or_drop": {"valid_id": "id IS NOT NULL"}
+            },
+            "expect_or_fail": {
+                "expect_or_fail": {"required_id": "id IS NOT NULL"}
+            },
+            "empty_expect_or_quarantine": {"expect_or_quarantine": {}},
+        }
+        for extension in ("json", "yml"):
+            for case_name, dqe_payload in dqe_payloads.items():
+                with self.subTest(extension=extension, case=case_name):
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        onboarding_path = (
+                            self._stage_onboarding_with_dqe_without_quarantine(
+                                tmp_dir,
+                                extension,
+                                dqe_payload,
+                            )
+                        )
+                        params = copy.deepcopy(
+                            self.onboarding_bronze_silver_params_map
+                        )
+                        params["onboarding_file_path"] = onboarding_path
+                        onboarder = OnboardDataflowspec(self.spark, params)
+                        onboarding_df = onboarder._OnboardDataflowspec__get_onboarding_file_dataframe(
+                            onboarding_path
+                        )
+
+                        bronze_row = onboarder._OnboardDataflowspec__get_bronze_dataflow_spec_dataframe(
+                            onboarding_df, "dev"
+                        ).collect()[0]
+                        silver_row = onboarder._OnboardDataflowspec__get_silver_dataflow_spec_dataframe(
+                            onboarding_df, "dev"
+                        ).collect()[0]
+
+                        self.assertEqual(
+                            json.loads(bronze_row.dataQualityExpectations),
+                            dqe_payload,
+                        )
+                        self.assertEqual(
+                            json.loads(silver_row.dataQualityExpectations),
+                            dqe_payload,
+                        )
+                        self.assertEqual(
+                            bronze_row.quarantineTargetDetails, {}
+                        )
+                        self.assertIsNone(
+                            silver_row.quarantineTargetDetails
+                        )
+
+    def test_reonboarded_legacy_quarantine_remains_compatible(self):
+        dqe_payload = {
+            "expect_or_quarantine": {"valid_id": "id IS NOT NULL"}
+        }
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            onboarding_path = (
+                self._stage_onboarding_with_dqe_without_quarantine(
+                    tmp_dir, "json", dqe_payload
+                )
+            )
+            params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
+            params["onboarding_file_path"] = onboarding_path
+            onboarder = OnboardDataflowspec(self.spark, params)
+            onboarding_df = onboarder._OnboardDataflowspec__get_onboarding_file_dataframe(
+                onboarding_path
+            )
+
+            for layer in ("bronze", "silver"):
+                build_specs = getattr(
+                    onboarder,
+                    "_OnboardDataflowspec__get_"
+                    f"{layer}_dataflow_spec_dataframe",
+                )
+                with self.subTest(layer=layer):
+                    with self.assertLogs("databricks.labs.sdp_meta", level="WARNING") as logged:
+                        rows = build_specs(onboarding_df, "dev").collect()
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["dqeContract"], DQE_CONTRACT_VERSION)
+                    self.assertIn(f"{layer}_quarantine_table", "\n".join(logged.output))
+
+    def test_optional_quarantine_metadata_is_preserved_without_dqe(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with open(self.onboarding_json_file, "r") as source:
+                onboarding_row = copy.deepcopy(json.load(source)[0])
+            onboarding_row.pop(
+                "bronze_data_quality_expectations_json_dev", None
+            )
+            onboarding_row.pop(
+                "silver_data_quality_expectations_json_dev", None
+            )
+            onboarding_path = os.path.join(tmp_dir, "onboarding.json")
+            with open(onboarding_path, "w") as target:
+                json.dump([onboarding_row], target)
+
+            params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
+            params["onboarding_file_path"] = onboarding_path
+            onboarder = OnboardDataflowspec(self.spark, params)
+            onboarding_df = onboarder._OnboardDataflowspec__get_onboarding_file_dataframe(
+                onboarding_path
+            )
+
+            bronze_row = onboarder._OnboardDataflowspec__get_bronze_dataflow_spec_dataframe(
+                onboarding_df, "dev"
+            ).collect()[0]
+            silver_row = onboarder._OnboardDataflowspec__get_silver_dataflow_spec_dataframe(
+                onboarding_df, "dev"
+            ).collect()[0]
+
+            self.assertEqual(
+                bronze_row.quarantineTargetDetails["table"],
+                onboarding_row["bronze_quarantine_table"],
+            )
+            self.assertEqual(
+                silver_row.quarantineTargetDetails["table"],
+                onboarding_row["silver_quarantine_table"],
             )
 
     def test_validate_params_for_onboardBronzeDataflowSpec(self):
@@ -402,19 +1198,17 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
         self.assertNotIn('bronze_dataflowspec_path', onboardDataFlowSpecs.bronze_dict_obj)
         self.assertNotIn('silver_dataflowspec_path', onboardDataFlowSpecs.silver_dict_obj)
 
-    @patch.object(OnboardDataflowspec, 'onboard_bronze_dataflow_spec', new_callable=MagicMock())
-    @patch.object(OnboardDataflowspec, 'onboard_silver_dataflow_spec', new_callable=MagicMock())
-    def test_onboardDataFlowSpecs_validate_with_uc_enabled(self, mock_bronze, mock_silver):
-        """Test for onboardDataflowspec."""
-        mock_bronze.return_value = None
-        mock_silver.return_value = None
+    @patch.object(OnboardDataflowspec, '_OnboardDataflowspec__write_bronze_dataflow_spec')
+    @patch.object(OnboardDataflowspec, '_OnboardDataflowspec__write_silver_dataflow_spec')
+    def test_onboardDataFlowSpecs_validate_with_uc_enabled(self, write_silver, write_bronze):
+        """Combined UC onboarding passes both prepared specs to persistence."""
         bronze_silver_params_map = copy.deepcopy(self.onboarding_bronze_silver_params_uc_map)
         del bronze_silver_params_map["uc_enabled"]
         OnboardDataflowspec(self.spark,
                             bronze_silver_params_map,
                             uc_enabled=True).onboard_dataflow_specs()
-        assert mock_bronze.called
-        assert mock_silver.called
+        write_bronze.assert_called_once()
+        write_silver.assert_called_once()
 
     def test_onboardDataFlowSpecs_pre_validates_uc_names_and_aggregates_errors(self):
         """Pre-flight UC validation must surface every bad row at once.
@@ -1091,6 +1885,35 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def test_combined_preflight_does_not_treat_silver_source_as_bronze_row(self):
+        """A silver-only source row remains valid when onboarding both layers."""
+        rows = [{
+            "data_flow_id": "446S1",
+            "data_flow_group": "silver_group",
+            "source_format": "delta",
+            "source_details": {
+                "source_database": "raw",
+                "source_table": "orders",
+            },
+            "silver_database_dev": "main.silver",
+            "silver_table": "orders",
+            "silver_transformation_json_dev": "/tmp/xform.json",
+        }]
+        tmp_dir = tempfile.mkdtemp(prefix="sdp_meta_i446_silver_")
+        try:
+            onboarding_file = os.path.join(tmp_dir, "onboarding.json")
+            with open(onboarding_file, "w") as f:
+                json.dump(rows, f)
+            params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
+            params["onboarding_file_path"] = onboarding_file
+            onboarder = OnboardDataflowspec(self.spark, params)
+
+            onboarder._OnboardDataflowspec__pre_validate_onboarding_uc_names(
+                layers=("bronze", "silver")
+            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
     def test_issue343_empty_required_field_rejected(self):
         """Empty ``<layer>_database_<env>`` / ``<layer>_table`` \u2192 400.
 
@@ -1489,6 +2312,16 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
             if bronze_row.dataFlowId == "103":
                 self.assertEqual(bronze_row.readerConfigOptions.get("maxOffsetsPerTrigger"), "60000")
 
+    def test_append_onboarding_evolves_v0010_path_spec_schemas(self):
+        self._assert_append_onboarding_evolves_v0010_schema(
+            uc_enabled=False
+        )
+
+    def test_append_onboarding_evolves_v0010_uc_spec_schemas(self):
+        self._assert_append_onboarding_evolves_v0010_schema(
+            uc_enabled=True
+        )
+
     def test_onboardDataflowSpec_with_multiple_partitions(self):
         """Test for onboardDataflowspec with multiple partitions for bronze layer."""
         onboarding_params_map = copy.deepcopy(self.onboarding_bronze_silver_params_uc_map)
@@ -1822,6 +2655,35 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
         self.assertIn("silver_cdc_apply_changes_flows", str(ctx.exception))
         self.assertIn("use one or the other", str(ctx.exception))
 
+    def test_cdc_flows_rejects_quarantine_expectations(self):
+        """Multi-source CDC cannot route expect_or_quarantine rows yet."""
+        with open(self.onboarding_silver_cdc_flows_json_file) as source:
+            data = json.load(source)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            dqe_path = os.path.join(tmp_dir, "expectations.json")
+            onboarding_path = os.path.join(tmp_dir, "onboarding.json")
+            with open(dqe_path, "w") as dqe_file:
+                json.dump(
+                    {
+                        "expect_or_quarantine": {
+                            "amount_non_negative": "amount >= 0"
+                        }
+                    },
+                    dqe_file,
+                )
+            data[0]["silver_data_quality_expectations_json_dev"] = dqe_path
+            with open(onboarding_path, "w") as onboarding_file:
+                json.dump(data, onboarding_file)
+
+            params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
+            params["onboarding_file_path"] = onboarding_path
+            onboarder = OnboardDataflowspec(self.spark, params)
+            with self.assertRaisesRegex(
+                ValueError, "does not support expect_or_quarantine"
+            ):
+                onboarder.onboard_dataflow_specs()
+
     def test_cdc_flows_pre_validate_duplicate_flow_names(self):
         """Pre-flight validation rejects duplicate ``flow.name`` within a
         group — the runtime would silently let one flow's view name
@@ -1940,22 +2802,6 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
             ["customers_clean", "customers_germany", "customers_japan", "customers_uk"],
         )
 
-    def test_onboard_bronze_silver_with_v7(self):
-        local_params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
-        local_params["onboarding_file_path"] = self.onboarding_json_v7_file
-        onboardDataFlowSpecs = OnboardDataflowspec(self.spark, local_params)
-        onboardDataFlowSpecs.onboard_dataflow_specs()
-        bronze_dataflowSpec_df = self.read_dataflowspec(
-            self.onboarding_bronze_silver_params_map['database'],
-            self.onboarding_bronze_silver_params_map['bronze_dataflowspec_table'])
-        bronze_dataflowSpec_df.show(truncate=False)
-        silver_dataflowSpec_df = self.read_dataflowspec(
-            self.onboarding_bronze_silver_params_map['database'],
-            self.onboarding_bronze_silver_params_map['silver_dataflowspec_table'])
-        silver_dataflowSpec_df.show(truncate=False)
-        self.assertEqual(bronze_dataflowSpec_df.count(), 3)
-        self.assertEqual(silver_dataflowSpec_df.count(), 3)
-
     def test_onboard_bronze_create_sink(self):
         local_params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
         local_params["onboarding_file_path"] = self.onboarding_sink_json_file
@@ -1983,54 +2829,6 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
             "silver_dataflowspec_sink")
         silver_dataflowSpec_df.show(truncate=False)
         self.assertEqual(silver_dataflowSpec_df.count(), 1)
-
-    def test_onboard_bronze_silver_with_v8(self):
-        local_params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
-        local_params["onboarding_file_path"] = self.onboarding_json_v8_file
-        onboardDataFlowSpecs = OnboardDataflowspec(self.spark, local_params)
-        onboardDataFlowSpecs.onboard_dataflow_specs()
-        bronze_dataflowSpec_df = self.read_dataflowspec(
-            self.onboarding_bronze_silver_params_map['database'],
-            self.onboarding_bronze_silver_params_map['bronze_dataflowspec_table'])
-        bronze_dataflowSpec_df.show(truncate=False)
-        silver_dataflowSpec_df = self.read_dataflowspec(
-            self.onboarding_bronze_silver_params_map['database'],
-            self.onboarding_bronze_silver_params_map['silver_dataflowspec_table'])
-        silver_dataflowSpec_df.show(truncate=False)
-        self.assertEqual(bronze_dataflowSpec_df.count(), 3)
-        self.assertEqual(silver_dataflowSpec_df.count(), 3)
-
-    def test_onboard_bronze_silver_with_v9(self):
-        local_params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
-        local_params["onboarding_file_path"] = self.onboarding_json_v9_file
-        onboardDataFlowSpecs = OnboardDataflowspec(self.spark, local_params)
-        onboardDataFlowSpecs.onboard_dataflow_specs()
-        bronze_dataflowSpec_df = self.read_dataflowspec(
-            self.onboarding_bronze_silver_params_map['database'],
-            self.onboarding_bronze_silver_params_map['bronze_dataflowspec_table'])
-        bronze_dataflowSpec_df.show(truncate=False)
-        silver_dataflowSpec_df = self.read_dataflowspec(
-            self.onboarding_bronze_silver_params_map['database'],
-            self.onboarding_bronze_silver_params_map['silver_dataflowspec_table'])
-        silver_dataflowSpec_df.show(truncate=False)
-        self.assertEqual(bronze_dataflowSpec_df.count(), 3)
-        self.assertEqual(silver_dataflowSpec_df.count(), 3)
-
-    def test_onboard_bronze_silver_with_v10(self):
-        local_params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
-        local_params["onboarding_file_path"] = self.onboarding_json_v10_file
-        onboardDataFlowSpecs = OnboardDataflowspec(self.spark, local_params)
-        onboardDataFlowSpecs.onboard_dataflow_specs()
-        bronze_dataflowSpec_df = self.read_dataflowspec(
-            self.onboarding_bronze_silver_params_map['database'],
-            self.onboarding_bronze_silver_params_map['bronze_dataflowspec_table'])
-        bronze_dataflowSpec_df.show(truncate=False)
-        silver_dataflowSpec_df = self.read_dataflowspec(
-            self.onboarding_bronze_silver_params_map['database'],
-            self.onboarding_bronze_silver_params_map['silver_dataflowspec_table'])
-        silver_dataflowSpec_df.show(truncate=False)
-        self.assertEqual(bronze_dataflowSpec_df.count(), 5)
-        self.assertEqual(silver_dataflowSpec_df.count(), 5)
 
     def test_onboard_apply_changes_from_snapshot_positive(self):
         """Test for onboardDataflowspec."""

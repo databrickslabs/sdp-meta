@@ -51,7 +51,8 @@ Configure `source_metadata` inside `source_details`. See [Autoloader — File me
 
 **Q: What is the new CLI command? I was using `databricks labs dlt-meta`.**
 
-The command is now `databricks labs sdp-meta`. The old `dlt-meta` commands are forwarded automatically with a deprecation banner, so existing scripts keep working — but update them before v0.2.0 when the forwarding is removed.
+The command is `databricks labs sdp-meta`. Version 0.2.0 no longer forwards
+the old command, so update scripts before upgrading.
 
 ```bash
 # Before
@@ -67,7 +68,12 @@ The install command also changes: `databricks labs install sdp-meta`.
 
 **Q: My onboarding file was written for DLT-META. Is it compatible?**
 
-Yes — the onboarding file format (JSON or YAML) is fully backward-compatible. Field names are unchanged. The only things that need updating are config keys: `dlt_meta_schema` → `sdp_meta_schema` (the old key is still accepted with a logged warning until v0.2.0).
+Yes. Preserve the onboarding JSON/YAML and its dataflow fields. Before
+upgrading to v0.2.0, you should rename the workspace config keys:
+`dlt_meta_operation` → `sdp_meta_operation`, `dlt_meta_schema` →
+`sdp_meta_schema`, `dlt_meta_layer` → `sdp_meta_layer`, and
+`dlt_meta_onboard_group` → `sdp_meta_onboard_group`. Version 0.2.0 still reads
+the old keys with deprecation warnings and normalizes them in memory.
 
 **Q: My runner notebook uses `init_dlt_meta_pipeline.py`. Do I need to update it?**
 
@@ -75,19 +81,25 @@ Yes. The runner notebook was renamed to `init_sdp_meta_pipeline.py`. Re-run `dat
 
 **Q: My existing DLT-META pipelines are running in production. Will they break?**
 
-They keep running as-is — the pipeline graph is unchanged. However, if you upgrade the wheel to `databricks-labs-sdp-meta` you must also migrate away from Legacy Publishing Mode (see below) and update any `PythonWheelTask` `package_name` from `dlt_meta` to `databricks_labs_sdp_meta`. The safest upgrade path is: migrate to default publishing mode first → test in non-prod → upgrade the wheel → update the runner notebook.
+Do not replace a production pipeline just for the rename. Preserve its
+pipeline ID, tables, storage, and checkpoints, but update its wheel dependency,
+runner notebook, and configuration before starting it on v0.2.0. Change every
+`PythonWheelTask.package_name` from `dlt_meta` to
+`databricks_labs_sdp_meta`. Test the in-place update in non-production first.
 
-**Q: My pipeline runs in Legacy Publishing Mode (DPM). Can I upgrade to v0.1.0?**
+**Q: My pipeline runs in Legacy Publishing Mode. Can I upgrade to v0.2.0?**
 
-No — not yet. You must migrate to the default publishing mode first, then upgrade. Legacy DPM pipelines with custom schemas will fail at runtime in v0.1.0 with:
-```
-DLTAnalysisException: Materializing tables in custom schemas is not supported.
-```
-Follow the Databricks guide to [migrate to the default publishing mode](https://docs.databricks.com/aws/en/ldp/migrate-to-dpm#migrate-to-the-default-publishing-mode) before upgrading. Test in a non-production environment — the migration is one-way.
+Yes. SDP-META v0.2.0 supports updating an existing legacy-publishing-mode
+pipeline in place while retaining its pipeline ID, target schema, tables, and
+checkpoints. Update the wheel, runner, and configuration together and validate
+the upgrade in non-production. Migrating separately to
+[default publishing mode](https://docs.databricks.com/aws/en/ldp/migrate-to-dpm#migrate-to-the-default-publishing-mode)
+is optional and irreversible.
 
 **Q: My notebooks use `from src.dataflow_pipeline import DataflowPipeline`. Will they break?**
 
-No. A `sys.modules` shim maps all `src.*` imports to `databricks.labs.sdp_meta.*` automatically. Your notebooks keep working without changes. This shim will be removed in v0.2.0 — update imports before then.
+Yes, on v0.2.0. Replace `src.*` and `dlt_meta.*` imports with
+`databricks.labs.sdp_meta.*` imports before upgrading.
 
 **Q: My code uses `import dlt`. Does v0.1.0 still support this?**
 
@@ -117,9 +129,18 @@ No. Field names in the onboarding file (`bronze_cdc_apply_changes`, `silver_cdc_
 
 DBFS paths still work, but the recommended approach for Unity Catalog workspaces is UC Volumes (`/Volumes/catalog/schema/volume/...`). The CLI and DAB workflows default to UC Volumes for all file uploads. Migrate at your own pace — there is no forced cutover.
 
-**Q: What happened to the `dlt_meta_schema` config key?**
+**Q: What happened to the legacy `dlt_meta_*` workspace config keys?**
 
-It was renamed to `sdp_meta_schema` in v0.1.0. The old key is still accepted with a logged warning. Update it before v0.2.0.
+The `dlt_meta_operation`, `dlt_meta_schema`, `dlt_meta_layer`, and
+`dlt_meta_onboard_group` keys were renamed to their `sdp_meta_*` equivalents.
+Version 0.2.0 continues reading the old names with deprecation warnings. If
+both forms are present, the canonical key wins. Saving the configuration emits
+only `sdp_meta_*` names.
+
+Existing `onboarding_job_details.json` files containing `dlt_meta_schema` also
+remain deployable. The CLI logs a deprecation warning and prefers
+`sdp_meta_schema` when both keys are present; newly generated files use only
+the canonical key.
 
 **Q: My pipeline uses `database` as a single schema name (not `catalog.schema`). Does UC mode still work?**
 
@@ -180,7 +201,7 @@ Scaffolds a bundle with developer-friendly defaults (Autoloader + bronze_silver 
 
 **Q: What is `bundle-validate` checking beyond `databricks bundle validate`?**
 
-It catches SDP-META-specific authoring mistakes: unedited `<your-...>` or `__SET_ME__` placeholders in `databricks.yml` and onboarding files, mismatched `dataflow_group` references, `pipeline_mode` inconsistencies, and `wheel_source` vs `sdp_meta_dependency` drift.
+It catches SDP-META-specific authoring mistakes: unedited `<your-...>` or `__SET_ME__` placeholders in `databricks.yml` and onboarding files, per-pipeline `data_flow_group` and layer configuration errors, missing or duplicate pipeline-job wiring, invalid split dependencies, and `wheel_source` vs `sdp_meta_dependency` drift.
 
 **Q: How do I generate onboarding entries in bulk?**
 
@@ -215,7 +236,7 @@ It reads bundle defaults from `resources/variables.yml`, auto-increments `data_f
 
 **Q: Can a single bundle have multiple `data_flow_group` values?**
 
-Yes, but each group maps to a separate pipeline. The bundle template scaffolds one group by default. To add a second group, add a new pipeline resource in `resources/sdp_meta_pipelines.yml` with its own `bronze.group` / `silver.group` configuration key pointing at the new group name, then redeploy and re-run `onboarding`.
+Yes. The bundle template scaffolds one group by default. Run `databricks labs sdp-meta bundle-add-pipeline` to add a topology with its own `bronze.group` / `silver.group`, layer, mode, and optional target schemas. Add matching flows with `bundle-add-flow`, validate, redeploy, and re-run onboarding.
 
 **Q: How do I switch from PyPI to a local wheel (or vice versa)?**
 
@@ -225,7 +246,7 @@ Change `wheel_source` and `sdp_meta_dependency` in `resources/variables.yml`, th
 wheel_source:
   default: volume_path
 sdp_meta_dependency:
-  default: /Volumes/my_catalog/my_schema/my_volume/databricks_labs_sdp_meta-0.1.0-py3-none-any.whl
+  default: /Volumes/my_catalog/my_schema/my_volume/databricks_labs_sdp_meta-0.2.0-py3-none-any.whl
 ```
 Run `bundle-prepare-wheel` first to build and upload the wheel if you don't have the path yet.
 
@@ -242,17 +263,19 @@ Per-target catalog, schema, and variable overrides live under `targets.prod.vari
 
 ## Installation & PyPI
 
-**Q: What is the difference between `databricks-labs-sdp-meta` and `dlt-meta` on PyPI?**
+**Q: I was using `pip install dlt-meta`. What must I change for v0.2.0?**
 
-`databricks-labs-sdp-meta` is the primary package with all code. `dlt-meta` is an empty compatibility wrapper that declares `databricks-labs-sdp-meta` as a dependency — so `pip install dlt-meta` keeps working for existing users without any notebook changes.
+Uninstall the old distribution first, then install the canonical package:
 
-**Q: I was using `pip install dlt-meta`. Do I need to change anything?**
+```bash
+python -m pip uninstall -y dlt-meta
+python -m pip install databricks-labs-sdp-meta==0.2.0
+```
 
-No. `pip install dlt-meta==0.1.0` installs `databricks-labs-sdp-meta` as a dependency automatically. Your existing `from dlt_meta import ...` imports continue to work with a deprecation warning.
-
-**Q: When will the `dlt-meta` compatibility package be removed?**
-
-The compat package will be maintained through v0.1.x with no new features. `src.*` imports (v0.0.10 style) will be removed in v0.2.0. The `dlt-meta` package itself will be removed in a future major version. See the full [deprecation timeline](./operations/migration#deprecation-timeline).
+The uninstall-first order is mandatory because older installations can leave a
+`dlt_meta.pth` startup hook in the environment. Then update imports, commands,
+runner names, task package names, and configuration keys according to the
+[migration guide](./operations/migration).
 
 ---
 
@@ -260,7 +283,10 @@ The compat package will be maintained through v0.1.x with no new features. `src.
 
 **Q: What is the SDP-META MCP Agent?**
 
-An MCP (Model Context Protocol) server that exposes SDP-META operations to MCP-capable AI assistants (Claude Code, Cursor, Claude Desktop, and others). It lets you onboard, deploy, and inspect pipelines through natural language.
+An MCP (Model Context Protocol) server that lets MCP-capable AI assistants
+(Claude Code, Cursor, Claude Desktop, and others) scaffold, inspect, modify, and
+validate local SDP-META bundles through natural language. Live onboarding and
+deployment remain explicit CLI operations.
 
 **Q: How do I install the MCP Agent?**
 

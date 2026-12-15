@@ -2,9 +2,11 @@
 
 Goal
 ----
-A customer's existing pipeline running on SOURCE_VERSION must keep working
-unchanged when the wheel is swapped to TARGET_VERSION. No notebook edits,
-no onboarding redo, no DLT checkpoint resets, no extra wheels.
+A customer's existing pipeline running on SOURCE_VERSION must preserve its
+data, pipeline IDs, and checkpoints while being migrated in place to
+TARGET_VERSION. The v0.2.0 boundary requires replacing legacy runner
+notebooks, imports, wheel keys, and task package metadata; onboarding and
+checkpoint resets are not required.
 
 Two profiles ship out of the box -- see ``version_profiles.py``:
 
@@ -12,16 +14,7 @@ Two profiles ship out of the box -- see ``version_profiles.py``:
                     runner imports, ``dlt_meta_whl`` config key).
   * ``CURRENT``  -- v0.1.0 and later (databricks_labs_sdp_meta dist,
                     ``from databricks.labs.sdp_meta.*`` runner imports,
-                    ``sdp_meta_whl`` config key). The v0.1.0 main wheel
-                    BUNDLES a legacy-namespace compat surface: a real
-                    top-level ``src`` package (plus a ``dlt_meta``
-                    package), both re-exporting
-                    ``databricks.labs.sdp_meta.*``. So a LEGACY-source
-                    customer who flips their ``dlt_meta_whl`` config from
-                    a v0.0.10 wheel to a v0.1.0 wheel keeps working
-                    without any other change -- their
-                    ``from src.* import …`` resolves through the real
-                    ``src`` package via normal import machinery.
+                    ``sdp_meta_whl`` config key).
 
 Profile resolution is git-ref-prefix based. Pass ``--source_version`` and
 ``--target_version`` (any git tag, branch, or SHA the wheel builder can
@@ -41,10 +34,15 @@ Phase 1 (SOURCE wheel):
   6. Validate row counts and persist them for Phase 2.
 
 [Local: build TARGET wheel, upload to the SAME UC volume, then
- ``pipelines.update()`` each pipeline's configuration to swap the value
- behind the SOURCE profile's pipeline-config key from the SOURCE wheel
- path to the TARGET wheel path. Pipeline IDs DO NOT change, so DLT
- checkpoints (which are pipeline-scoped) are preserved.]
+ ``pipelines.update()`` each pipeline to use the TARGET profile's canonical
+ runner and configuration. Pipeline IDs DO NOT change, so DLT checkpoints
+ (which are pipeline-scoped) are preserved.]
+
+When the target profile or install spec changes, migrate the existing
+onboarding wheel-task metadata before Phase 2. After Phase 2 validates every
+SOURCE-persisted row, submit one cloned A1 onboarding task with
+``overwrite=False`` to verify the target entry point and dependencies. The
+optional append-onboarding path performs that verification itself.
 
 Phase 2 (TARGET wheel):
   1. Drop a small new batch of customers + transactions JSON files
@@ -57,52 +55,46 @@ Phase 2 (TARGET wheel):
      silver did not regress, dataflowspec persisted by SOURCE reads
      cleanly through TARGET's dataclasses.
 
-One config key, one wheel, one ``%pip install``
------------------------------------------------
-The runner notebook is the SOURCE profile's runner -- byte-for-byte the
-file the customer would have on the source version. It reads exactly
-ONE pipeline-config key (``dlt_meta_whl`` for LEGACY) and runs ONE
-``%pip install $dlt_meta_whl`` line. For LEGACY -> CURRENT cross-
-namespace upgrades the source runner's ``from src.* import …`` keeps
-resolving because the v0.1.0 wheel bundles a real top-level ``src``
-package: once ``%pip install`` lands the wheel, the runner's
-``from src.dataflow_pipeline import …`` walks normal import machinery,
-finds ``src/`` in site-packages, runs its ``__init__`` (which registers
-the ``src.<sub>`` -> ``databricks.labs.sdp_meta.<sub>`` aliases), and
-resolves. This does NOT depend on a ``.pth`` firing -- serverless
-``%pip install`` does not re-trigger ``site.py``'s ``.pth`` scan, which
-is exactly why resolution goes through a real package rather than a
-startup hook.
+Phase 1 preserves the historical source contract (including ``dlt-meta``,
+``dlt_meta_whl``, and the legacy runner where applicable). Phase 2 explicitly
+migrates the existing pipeline IDs to ``init_sdp_meta_pipeline.py``, the
+``sdp_meta_whl`` key, canonical imports, and ``databricks-labs-sdp-meta`` task
+metadata. This validates data, checkpoint, and persisted-spec continuity
+without retaining the removed compatibility packaging.
 
 Usage
 -----
 
-    # Default: v0.0.10 -> v0.1.0 (legacy -> current)
+    # Default: v0.0.10 -> main (pre-release canonical target)
     python integration_tests/run_backward_compat_tests.py \\
         --uc_catalog_name=<catalog>
 
-    # Future: v0.1.0 -> v0.1.1 (current -> current)
+    # Canonical migration: v0.1.1 -> v0.2.0 (shim era -> post-shim)
     python integration_tests/run_backward_compat_tests.py \\
         --uc_catalog_name=<catalog> \\
-        --source_version=v0.1.0 \\
-        --target_version=v0.1.1
+        --source_version=v0.1.1 \\
+        --target_version=v0.2.0
 
     # Custom branches with explicit profile pins
     python integration_tests/run_backward_compat_tests.py \\
         --uc_catalog_name=<catalog> \\
         --source_version=feature/legacy-bugfix --source_profile=legacy \\
-        --target_version=feature/sdp-meta     --target_profile=current
+        --target_version=feature/remove-shims --target_profile=current
+
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
+import csv
 import json
 import os
+import re
 import sys
+import time
 import traceback
 import uuid
-import warnings
 import webbrowser
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -123,6 +115,7 @@ from databricks.sdk.service.pipelines import (  # noqa: E402
     PipelineLibrary,
 )
 from databricks.sdk.service.workspace import ImportFormat, Language  # noqa: E402
+from packaging.utils import canonicalize_name  # noqa: E402
 
 from databricks.labs.sdp_meta.identifiers import validate_uc_identifier  # noqa: E402
 # Aliased to disambiguate from the class-level ``BCRunner.create_pipeline``
@@ -138,7 +131,6 @@ from integration_tests.version_profiles import (  # noqa: E402
     DEFAULT_TARGET_REF,
     KNOWN_PROFILES,
     VersionProfile,
-    is_cross_namespace_upgrade,
     resolve_profile,
 )
 from integration_tests.wheel_builder import GitRefWheelBuilder  # noqa: E402
@@ -152,7 +144,7 @@ class BCRunnerConf:
     pared down to the surface this test actually uses (cloudfiles +
     bronze/silver), and adds the wheel-swap fields. Profile-driven --
     every version-line knob (distribution, runner notebook, onboarding
-    template, pipeline-config key, compat shim) lives on
+    template, pipeline-config key) lives on
     ``source_profile`` / ``target_profile``, never on this dataclass.
     """
 
@@ -178,8 +170,18 @@ class BCRunnerConf:
     #               the same git URL via JobEnvironment.dependencies.
     #               Faster local iteration; requires the cluster to
     #               have egress to ``git_repo_url``.
+    #   ``pypi``:     post-release verification. No wheels are built or
+    #                 uploaded; Phase 1 installs the SOURCE profile's
+    #                 distribution and Phase 2 installs
+    #                 ``databricks-labs-sdp-meta==<target_package_version>``
+    #                 straight from the live PyPI index. Requires cluster
+    #                 egress to pypi.org.
     install_mode: str = "local"
     git_repo_url: str = "https://github.com/databrickslabs/sdp-meta.git"
+    # Exact SOURCE package version Phase 1 installs when
+    # ``install_mode == "pypi"``. Derived from ``source_ref`` (a ``vX.Y.Z``
+    # tag with the ``v`` stripped) unless passed explicitly.
+    source_package_version: Optional[str] = None
     # Pipeline execution and publishing mode:
     #
     #   ``serverless_dpm`` (default) creates serverless pipelines with
@@ -190,15 +192,19 @@ class BCRunnerConf:
     #   pipeline being upgraded in place to the current wheel.
     pipeline_mode: str = "serverless_dpm"
     pipeline_num_workers: Optional[int] = None
+    # Opt-in Issue #460 coverage: Phase 2 re-runs onboarding with the
+    # target wheel and overwrite=False against the physical SOURCE tables.
+    phase2_append_onboarding: bool = False
     # When True, skip the git-worktree checkout for the TARGET main
     # wheel and run ``setup.py bdist_wheel`` against the developer's
     # working tree instead. Use ONLY for iterating on uncommitted
-    # target-side changes (bundled compat shim, post-rename CLI
-    # aliases, etc.) before they're pushed to ``target_ref``. Source
+    # target-side changes before they're pushed to ``target_ref``. Source
     # ALWAYS comes from the pinned ref -- the source side is the
     # customer's already-released wheel and has nothing to do with
     # local edits.
     build_target_from_worktree: bool = False
+    # Exact canonical target package version for ``install_mode == "pypi"``.
+    target_package_version: Optional[str] = None
 
     # Schema names (one per layer + one for dataflowspec). Per-run
     # suffix avoids collisions when two devs hit the same UC catalog.
@@ -207,7 +213,7 @@ class BCRunnerConf:
     silver_schema: str = ""
 
     # Volume + workspace paths.
-    uc_volume_name: str = "dlt_meta_files"
+    uc_volume_name: str = "sdp_meta_files"
     volume_info: Optional[VolumeInfo] = None
     uc_volume_path: str = ""
     runners_nb_path: str = ""
@@ -218,11 +224,6 @@ class BCRunnerConf:
     # ``source_main_whl`` -- main wheel built from --source_version.
     # ``target_main_whl`` -- main wheel built from --target_version.
     #
-    # No companion compat-shim wheel: the target wheel bundles its own
-    # legacy-namespace compat surface (a real ``src`` package +
-    # ``dlt_meta`` package) when needed, so a single wheel install is
-    # always enough for both same-namespace and cross-namespace
-    # upgrades.
     source_main_whl_local: str = ""
     target_main_whl_local: str = ""
     source_main_whl_remote: str = ""
@@ -232,6 +233,7 @@ class BCRunnerConf:
     # gitignored.
     a1_onboarding_file: str = ""
     a2_onboarding_file: str = ""
+    phase2_onboarding_file: str = ""
 
     # Pipeline IDs (created in Phase 1, reused in Phase 2).
     bronze_a1_pipeline_id: str = ""
@@ -267,23 +269,26 @@ class BCRunnerConf:
         self.a2_onboarding_file = (
             f"integration_tests/conf/json/backward_compat_onboarding_A2_{self.run_id}.json"
         )
-
-    @property
-    def is_cross_namespace_upgrade(self) -> bool:
-        """Whether SOURCE and TARGET use different runner-import namespaces.
-
-        Used purely for logging and gate decisions; no separate compat
-        shim wheel is built or installed -- the target wheel is
-        responsible for bundling its own legacy-namespace compat
-        surface when the namespace changes.
-        """
-        return is_cross_namespace_upgrade(
-            source=self.source_profile, target=self.target_profile
+        self.phase2_onboarding_file = (
+            "integration_tests/conf/json/"
+            f"backward_compat_onboarding_phase2_{self.run_id}.json"
         )
 
     @property
     def is_standard_legacy_mode(self) -> bool:
         return self.pipeline_mode == "standard_legacy"
+
+    @property
+    def source_supports_append_flow_source_metadata(self) -> bool:
+        """Whether SOURCE includes the append-flow metadata fix from #444."""
+        if self.source_profile.name == "legacy":
+            return False
+        match = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:$|[.+-])", self.source_ref)
+        if match is None:
+            # Custom CURRENT branches represent the latest contract unless
+            # the caller explicitly pins an older release ref.
+            return True
+        return tuple(int(part) for part in match.groups()) >= (0, 1, 1)
 
 
 class BackwardCompatRunner:
@@ -303,6 +308,12 @@ class BackwardCompatRunner:
     # processing window. Override at runtime with --phase_timeout_min
     # if a slow workspace pushes Phase 1 past the wall.
     DEFAULT_PHASE_TIMEOUT_MIN = 30
+
+    PHASE_OUTPUT_DOWNLOAD_ATTEMPTS = 3
+    PHASE_OUTPUT_RETRY_DELAY_SEC = 2
+    # Contract with validate_phase1.py and validate_phase2.py: validation
+    # failures are persisted as human-readable rows containing this marker.
+    VALIDATION_FAILURE_MARKER = "Failed!"
 
     def __init__(self, args: dict, ws: WorkspaceClient) -> None:
         self.args = args
@@ -331,9 +342,40 @@ class BackwardCompatRunner:
         )
 
         install_mode = (self.args.get("install_mode") or "local").lower()
-        if install_mode not in ("local", "git"):
+        if install_mode not in ("local", "git", "pypi"):
             raise ValueError(
-                f"--install_mode must be 'local' or 'git'; got {install_mode!r}"
+                "--install_mode must be 'local', 'git', or 'pypi'; "
+                f"got {install_mode!r}"
+            )
+
+        def _pypi_version_from_ref(ref: str, *, flag: str) -> str:
+            """Derive a PyPI version from a ``vX.Y.Z``-style tag."""
+            match = re.fullmatch(r"v?(\d+(?:\.\d+)+(?:[.\-+][A-Za-z0-9.]+)?)", ref)
+            if not match:
+                package_flag = flag.replace(
+                    "_version", "_package_version"
+                )
+                raise ValueError(
+                    "--install_mode=pypi requires a released package "
+                    f"version, but {flag}={ref!r} is not a version tag. "
+                    f"Pass a release tag with {flag} (for example v0.2.0) "
+                    f"or set {package_flag} explicitly. Pip versions carry "
+                    "no 'v' prefix "
+                    "(databricks-labs-sdp-meta==0.2.0, not ==v0.2.0)."
+                )
+            return match.group(1)
+
+        source_package_version = self.args.get("source_package_version")
+        if source_package_version is not None and not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9.!+_-]*", source_package_version
+        ):
+            raise ValueError(
+                "--source_package_version must be a valid single-token "
+                f"package version; got {source_package_version!r}."
+            )
+        if install_mode == "pypi" and source_package_version is None:
+            source_package_version = _pypi_version_from_ref(
+                source_ref, flag="--source_version"
             )
 
         build_target_from_worktree = bool(
@@ -344,6 +386,19 @@ class BackwardCompatRunner:
                 "--build_target_from_worktree only makes sense with "
                 "--install_mode=local; got "
                 f"install_mode={install_mode!r}."
+            )
+
+        target_package_version = self.args.get("target_package_version")
+        if target_package_version is not None and not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9.!+_-]*", target_package_version
+        ):
+            raise ValueError(
+                "--target_package_version must be a valid single-token "
+                f"package version; got {target_package_version!r}."
+            )
+        if install_mode == "pypi" and target_package_version is None:
+            target_package_version = _pypi_version_from_ref(
+                target_ref, flag="--target_version"
             )
 
         pipeline_mode = (
@@ -378,10 +433,15 @@ class BackwardCompatRunner:
             or BCRunnerConf.__dataclass_fields__["git_repo_url"].default,
             pipeline_mode=pipeline_mode,
             pipeline_num_workers=pipeline_num_workers,
+            phase2_append_onboarding=bool(
+                self.args.get("phase2_append_onboarding")
+            ),
             build_target_from_worktree=build_target_from_worktree,
+            source_package_version=source_package_version,
+            target_package_version=target_package_version,
         )
         conf.runners_nb_path = (
-            f"/Users/{username}/dlt_meta_int_tests/backward_compat/{run_id}"
+            f"/Users/{username}/sdp_meta_int_tests/backward_compat/{run_id}"
         )
         conf.phase1_output_ws = (
             f"{conf.runners_nb_path}/integration-test-output_phase1.csv"
@@ -390,52 +450,32 @@ class BackwardCompatRunner:
             f"{conf.runners_nb_path}/integration-test-output_phase2.csv"
         )
 
-        if conf.is_cross_namespace_upgrade and not (
-            target_ref.startswith("v0.0.")
-            or target_ref.startswith("v0.1")
-            or target_ref == "feature/sdp-meta"
-        ):
-            # Cross-namespace upgrades only work when the target wheel
-            # bundles a legacy-namespace compat surface. v0.1.0 and later
-            # CURRENT-profile builds do; arbitrary unrecognised refs
-            # might not. Surface a warning so the user knows to verify
-            # the target wheel actually ships the real ``src`` package
-            # before running.
-            warnings.warn(
-                f"Cross-namespace upgrade requested ({source_profile.name!r} "
-                f"-> {target_profile.name!r}) with target_ref={target_ref!r}. "
-                "The target wheel MUST bundle a legacy-namespace compat "
-                "surface (a real `src` package + `dlt_meta` package "
-                "re-exporting `databricks.labs.sdp_meta.*`) for the source "
-                "runner notebook's "
-                "`from src.* import …` to keep resolving. Verify the "
-                "wheel before running, or pin source/target profiles "
-                "explicitly.",
-                stacklevel=2,
-            )
-
         return conf
 
     # ----- wheel build + upload ------------------------------------------
 
     def build_wheels(self, conf: BCRunnerConf) -> None:
-        """Build SOURCE main + TARGET main wheels.
+        """Build SOURCE and TARGET main wheels.
 
         Skipped entirely when ``install_mode == "git"`` -- in that case
         runners and wheel-tasks resolve git URLs at install time and
         nothing has to be uploaded.
 
-        Only ONE wheel per side is built. For cross-namespace upgrades
-        (LEGACY -> CURRENT) the target wheel BUNDLES a legacy-namespace
-        compat surface (a real ``src`` package + ``dlt_meta`` package
-        re-exporting ``databricks.labs.sdp_meta.*``, configured in the
-        top-level ``setup.py``) so we don't need a separate companion
-        wheel to deliver it.
+        Historical package coordinates are retained only for the SOURCE.
         """
         if conf.install_mode == "git":
             print(
                 f"=== install_mode=git: skipping local wheel build; "
                 f"all installs will resolve from {conf.git_repo_url!r} ==="
+            )
+            return
+        if conf.install_mode == "pypi":
+            print(
+                "=== install_mode=pypi: skipping local wheel build; "
+                f"Phase 1 installs {self.install_spec_source_main(conf)}, "
+                "Phase 2 installs databricks-labs-sdp-meta=="
+                f"{conf.target_package_version} "
+                "from the live PyPI index ==="
             )
             return
 
@@ -487,30 +527,88 @@ class BackwardCompatRunner:
         self,
         conf: BCRunnerConf,
         ref: str,
-        *,
-        subdir: Optional[str] = None,
     ) -> str:
-        """Build a pip-compatible ``git+<url>@<ref>[#subdirectory=...]`` URL.
+        """Build a pip-compatible ``git+<url>@<ref>`` URL.
 
         Both ``%pip install`` and ``JobEnvironment.dependencies`` accept
         this form (assuming the cluster has egress to the repo host).
         """
-        spec = f"git+{conf.git_repo_url}@{ref}"
-        if subdir:
-            spec = f"{spec}#subdirectory={subdir}"
-        return spec
+        return f"git+{conf.git_repo_url}@{ref}"
+
+    @staticmethod
+    def _pypi_install_spec(profile: VersionProfile, version: str) -> str:
+        """Return a normalized PyPI requirement for a version profile."""
+        return f"{canonicalize_name(profile.distribution)}=={version}"
 
     def install_spec_source_main(self, conf: BCRunnerConf) -> str:
         """Pip-installable spec for the SOURCE main wheel."""
+        if conf.install_mode == "pypi":
+            return self._pypi_install_spec(
+                conf.source_profile, conf.source_package_version
+            )
         if conf.install_mode == "git":
             return self._git_install_spec(conf, conf.source_ref)
         return conf.source_main_whl_remote
 
     def install_spec_target_main(self, conf: BCRunnerConf) -> str:
         """Pip-installable spec for the TARGET main wheel."""
+        if conf.install_mode == "pypi":
+            return self._pypi_install_spec(
+                conf.target_profile, conf.target_package_version
+            )
         if conf.install_mode == "git":
             return self._git_install_spec(conf, conf.target_ref)
         return conf.target_main_whl_remote
+
+    def _requires_job_migration(self, conf: BCRunnerConf) -> bool:
+        """Return whether Phase 2 changes the onboarding install surface."""
+        return (
+            conf.source_profile.name != conf.target_profile.name
+            or self.install_spec_source_main(conf)
+            != self.install_spec_target_main(conf)
+        )
+
+    @staticmethod
+    def _notebook_source_for_upload(
+        conf: BCRunnerConf,
+        notebook_name: str,
+        content: bytes,
+        *,
+        phase2: bool,
+    ) -> bytes:
+        """Force live-PyPI runner installs to reinstall the selected wheel.
+
+        ``--force-reinstall`` is required because serverless environment
+        reuse can expose base-runtime distribution metadata to pip without
+        making the corresponding module importable from the isolated
+        pipeline environment.
+        """
+        if conf.install_mode != "pypi":
+            return content
+
+        profile = conf.target_profile if phase2 else conf.source_profile
+        runner_name = os.path.basename(profile.runner_notebook_local_path)
+        validator_name = "validate_phase2.py" if phase2 else None
+        if notebook_name not in (runner_name, validator_name):
+            return content
+
+        text = content.decode("utf-8")
+        wheel_variable = (
+            profile.pipeline_config_whl_key
+            if notebook_name == runner_name
+            else "target_main_whl"
+        )
+        install_line = f"%pip install ${wheel_variable}"
+        if install_line not in text:
+            raise RuntimeError(
+                f"Could not locate the expected %pip install line in {notebook_name!r}."
+            )
+        force_reinstall_line = (
+            f"%pip install --force-reinstall ${wheel_variable}"
+        )
+        return text.replace(
+            install_line, force_reinstall_line, 1
+        ).encode("utf-8")
 
     # ----- UC + onboarding generation ------------------------------------
 
@@ -542,6 +640,18 @@ class BackwardCompatRunner:
         the full v0.1.0+ shape). We render from the source profile's
         templates so Phase 1 onboards exactly what the customer would
         have onboarded on the source version.
+
+        The shared current-version CloudFiles fixture also exercises
+        append-flow ``source_metadata``, support added after v0.1.0 by
+        issue #444. Remove only that nested field for older sources so
+        v0.1.0 can establish the Phase 1 baseline; capable source refs
+        retain it on their upgrade path. Top-level ``source_metadata``
+        remains covered for every source.
+
+        Row filters are intentionally removed for every version because
+        this suite compares deterministic physical row counts. Their
+        group-dependent visibility is covered by the regular CloudFiles
+        integration suite instead.
         """
         subs = {
             "{uc_volume_path}": conf.uc_volume_path,
@@ -558,12 +668,82 @@ class BackwardCompatRunner:
             for k, v in subs.items():
                 text = text.replace(k, v or "")
             payload = json.loads(text)
+            removed_metadata, removed_row_filters = (
+                self._normalize_source_baseline_fixture(conf, payload)
+            )
+            if removed_metadata:
+                print(
+                    "  removed unsupported append-flow source_metadata from "
+                    f"{removed_metadata} backward-compatibility flow(s)"
+                )
+            if removed_row_filters:
+                print(
+                    "  removed row-filter configuration from "
+                    f"{removed_row_filters} backward-compatibility table(s)"
+                )
             with open(out, "w") as fh:
                 json.dump(payload, fh, indent=4)
             print(
                 f"  rendered onboarding from {tmpl} ({conf.source_profile.name}) "
                 f"-> {out}"
             )
+
+        if conf.phase2_append_onboarding:
+            with open(conf.a1_onboarding_file, "r") as fh:
+                phase2_payload = json.load(fh)
+            for row in phase2_payload:
+                row["bronze_cluster_by_auto"] = True
+                row["silver_cluster_by_auto"] = True
+            inserted = copy.deepcopy(phase2_payload[0])
+            inserted["data_flow_id"] = "schema-evolution-new"
+            inserted["data_flow_group"] = "schema_evolution"
+            phase2_payload.append(inserted)
+            with open(conf.phase2_onboarding_file, "w") as fh:
+                json.dump(phase2_payload, fh, indent=4)
+            print(
+                "  rendered target-only append onboarding -> "
+                f"{conf.phase2_onboarding_file}"
+            )
+
+    @classmethod
+    def _normalize_source_baseline_fixture(
+        cls, conf: BCRunnerConf, payload
+    ) -> tuple:
+        """Apply only the compatibility harness's source-specific exclusions."""
+        removed_metadata = 0
+        if not conf.source_supports_append_flow_source_metadata:
+            removed_metadata = cls._remove_append_flow_source_metadata(payload)
+        removed_row_filters = cls._remove_row_filter_configuration(payload)
+        return removed_metadata, removed_row_filters
+
+    @staticmethod
+    def _remove_append_flow_source_metadata(payload) -> int:
+        """Keep source baselines within the pre-#444 append-flow contract."""
+        removed = 0
+        for row in payload:
+            for layer in ("bronze", "silver"):
+                for append_flow in row.get(f"{layer}_append_flows") or []:
+                    source_details = append_flow.get("source_details") or {}
+                    if "source_metadata" in source_details:
+                        del source_details["source_metadata"]
+                        removed += 1
+        return removed
+
+    @staticmethod
+    def _remove_row_filter_configuration(payload) -> int:
+        """Keep compatibility row counts independent of the caller's groups."""
+        removed = 0
+        for row in payload:
+            for key in (
+                "bronze_row_filter",
+                "bronze_quarantine_row_filter",
+                "silver_row_filter",
+                "silver_quarantine_row_filter",
+            ):
+                if key in row:
+                    del row[key]
+                    removed += 1
+        return removed
 
     # ----- workspace upload ---------------------------------------------
 
@@ -596,23 +776,10 @@ class BackwardCompatRunner:
                         overwrite=True,
                     )
 
-        # Runner notebooks (under <runners_nb_path>/runners/ -- mirrors
-        # the existing test's contract).
-        self.ws.workspace.mkdirs(f"{conf.runners_nb_path}/runners")
-        local_runners = f"{conf.int_tests_dir}/notebooks/backward_compat_runners"
-        for nb in os.listdir(local_runners):
-            with open(os.path.join(local_runners, nb), "rb") as fh:
-                self.ws.workspace.upload(
-                    path=f"{conf.runners_nb_path}/runners/{nb}",
-                    format=ImportFormat.SOURCE,
-                    language=Language.PYTHON,
-                    content=fh.read(),
-                )
-
-        if conf.install_mode == "git":
+        if conf.install_mode in ("git", "pypi"):
             print(
-                "  install_mode=git: skipping wheel uploads "
-                "(cluster will resolve git URLs at install time)."
+                f"  install_mode={conf.install_mode}: skipping wheel uploads "
+                "(cluster resolves install specs at install time)."
             )
         else:
             # Wheels go under wheels/<source|target>/ so the same upload
@@ -628,16 +795,42 @@ class BackwardCompatRunner:
                 conf, conf.target_main_whl_local, "target"
             )
 
+        self.upload_runner_notebooks(conf)
+
+    def upload_runner_notebooks(
+        self, conf: BCRunnerConf, *, phase2: bool = False
+    ) -> None:
+        """Upload runner notebooks for the requested phase.
+
+        In PyPI mode, both the Phase 1 source runner and the Phase 2 target
+        runner use force-reinstall to avoid stale serverless environments.
+        """
+        self.ws.workspace.mkdirs(f"{conf.runners_nb_path}/runners")
+        local_runners = f"{conf.int_tests_dir}/notebooks/backward_compat_runners"
+        for nb in os.listdir(local_runners):
+            local_path = os.path.join(local_runners, nb)
+            if not os.path.isfile(local_path):
+                continue
+            with open(local_path, "rb") as fh:
+                content = fh.read()
+                content = self._notebook_source_for_upload(
+                    conf, nb, content, phase2=phase2
+                )
+                self.ws.workspace.upload(
+                    path=f"{conf.runners_nb_path}/runners/{nb}",
+                    format=ImportFormat.SOURCE,
+                    language=Language.PYTHON,
+                    content=content,
+                    overwrite=True,
+                )
+
     # ----- pipeline create / update --------------------------------------
 
-    def _runner_notebook_filename(self, conf: BCRunnerConf) -> str:
-        """File name (basename) of the SOURCE profile's runner notebook.
-
-        Used by both ``create_pipeline`` (sets the library path) and
-        ``upload_files`` (decides which file to upload from the local
-        ``backward_compat_runners/`` directory).
-        """
-        return os.path.basename(conf.source_profile.runner_notebook_local_path)
+    @staticmethod
+    def _runner_path(conf: BCRunnerConf, profile: VersionProfile) -> str:
+        """Workspace path of a profile's uploaded pipeline runner."""
+        runner = os.path.basename(profile.runner_notebook_local_path)
+        return f"{conf.runners_nb_path}/runners/{runner}"
 
     def _build_phase1_pipeline_config(
         self,
@@ -680,23 +873,13 @@ class BackwardCompatRunner:
     ) -> Dict[str, str]:
         """Pipeline configuration for Phase 2 (TARGET wheel).
 
-        Same SOURCE-profile pipeline-config key as Phase 1 -- the
-        runner notebook is the customer's source-version runner and
-        only knows the key IT was wired with. We swap the VALUE behind
-        that key from the SOURCE wheel path to the TARGET wheel path
-        so the same notebook installs the new wheel via the same
-        ``%pip install`` line. No second key, no second wheel.
-
-        For LEGACY -> CURRENT cross-namespace upgrades, the TARGET
-        wheel is responsible for bundling its own legacy-namespace
-        compat surface (a real ``src`` package + ``dlt_meta`` package)
-        so the SOURCE runner's ``from src.* import …`` keeps resolving
-        through normal import machinery. The orchestrator does not
-        deliver a separate companion wheel.
+        Phase 2 deliberately uses the TARGET profile's canonical wheel key.
+        The pipeline ID remains unchanged, preserving its checkpoints and
+        tables, while its runner/config contract moves off historical names.
         """
         return {
             "layer": layer,
-            conf.source_profile.pipeline_config_whl_key: (
+            conf.target_profile.pipeline_config_whl_key: (
                 self.install_spec_target_main(conf)
             ),
             f"{layer}.group": group,
@@ -743,6 +926,7 @@ class BackwardCompatRunner:
         pipeline_id: str,
         target_schema: str,
         expected_configuration: Dict[str, str],
+        expected_profile: VersionProfile,
     ) -> None:
         """Fail fast if the API did not retain the requested pipeline mode.
 
@@ -755,12 +939,40 @@ class BackwardCompatRunner:
         actual_configuration = getattr(spec, "configuration", None) or {}
 
         errors = []
-        wheel_key = conf.source_profile.pipeline_config_whl_key
+        wheel_key = expected_profile.pipeline_config_whl_key
         if actual_configuration.get(wheel_key) != expected_configuration.get(wheel_key):
             errors.append(
                 f"configuration[{wheel_key!r}]="
                 f"{actual_configuration.get(wheel_key)!r}, expected "
                 f"{expected_configuration.get(wheel_key)!r}"
+            )
+        unexpected_wheel_keys = {
+            profile.pipeline_config_whl_key
+            for profile in KNOWN_PROFILES.values()
+            if profile.pipeline_config_whl_key != wheel_key
+        }
+        retained_wheel_keys = sorted(
+            key for key in unexpected_wheel_keys
+            if key in actual_configuration
+        )
+        if retained_wheel_keys:
+            errors.append(
+                "legacy/foreign wheel configuration keys remain: "
+                f"{retained_wheel_keys}"
+            )
+        expected_runner = os.path.splitext(os.path.basename(
+            expected_profile.runner_notebook_local_path
+        ))[0]
+        actual_notebooks = [
+            os.path.splitext(os.path.basename(library.notebook.path))[0]
+            for library in (getattr(spec, "libraries", None) or [])
+            if getattr(library, "notebook", None)
+            and getattr(library.notebook, "path", None)
+        ]
+        if actual_notebooks != [expected_runner]:
+            errors.append(
+                f"notebook libraries={actual_notebooks!r}, expected "
+                f"[{expected_runner!r}]"
             )
 
         if conf.is_standard_legacy_mode:
@@ -809,9 +1021,7 @@ class BackwardCompatRunner:
         """
         configuration = self._build_phase1_pipeline_config(conf, layer, group)
         conf._phase1_pipeline_configs[name] = configuration
-        runner_path = (
-            f"{conf.runners_nb_path}/runners/{self._runner_notebook_filename(conf)}"
-        )
+        runner_path = self._runner_path(conf, conf.source_profile)
         create_kwargs = {
             "catalog": conf.uc_catalog_name,
             "name": name,
@@ -830,7 +1040,11 @@ class BackwardCompatRunner:
         if created is None or not created.pipeline_id:
             raise RuntimeError(f"Pipeline {name!r} creation failed")
         self._verify_pipeline_mode(
-            conf, created.pipeline_id, target_schema, configuration
+            conf,
+            created.pipeline_id,
+            target_schema,
+            configuration,
+            conf.source_profile,
         )
         print(f"  created pipeline {name!r} -> {created.pipeline_id}")
         return created.pipeline_id
@@ -859,30 +1073,18 @@ class BackwardCompatRunner:
         )
 
     def swap_pipelines_to_target(self, conf: BCRunnerConf) -> None:
-        """Update every pipeline's configuration to point at TARGET wheel.
+        """Move existing pipelines to the canonical TARGET runner/config.
 
-        Pipeline IDs and DLT checkpoints are preserved; only the value
-        behind the SOURCE-defined pipeline-config key changes (from
-        SOURCE wheel path to TARGET wheel path). The runner notebook,
-        the libraries list, the publishing destination, and every other
-        pipeline attribute stay byte-identical.
-
-        Note on whl-typed PipelineLibrary entries: serverless DLT
-        rejects them with ``InvalidParameterValue: Whl libraries are
-        not supported``, so the legacy-namespace compat surface cannot
-        be delivered as a separate pipeline library. Bundling it
-        directly into the main wheel sidesteps that: the wheel ships a
-        real top-level ``src`` package, so after ``%pip install`` the
-        runner's ``from src.* import …`` resolves through normal import
-        machinery -- no separate library, and no reliance on a ``.pth``
-        startup hook (which serverless ``%pip install`` would not fire
-        anyway).
+        Pipeline IDs, publishing destinations, tables, and checkpoints are
+        preserved. The notebook library and wheel key are intentionally
+        replaced at the phase boundary.
         """
         targets = (
             (conf.bronze_a1_pipeline_id, "bronze", "A1", conf.bronze_schema),
             (conf.bronze_a2_pipeline_id, "bronze", "A2", conf.bronze_schema),
             (conf.silver_pipeline_id, "silver", "A1", conf.silver_schema),
         )
+        target_runner_path = self._runner_path(conf, conf.target_profile)
         for pid, layer, group, target_schema in targets:
             config = self._build_phase2_pipeline_config(conf, layer, group)
             existing = self.ws.pipelines.get(pid)
@@ -891,10 +1093,20 @@ class BackwardCompatRunner:
                 catalog=existing.spec.catalog,
                 name=existing.spec.name,
                 configuration=config,
-                libraries=existing.spec.libraries,
+                libraries=[
+                    PipelineLibrary(
+                        notebook=NotebookLibrary(path=target_runner_path)
+                    )
+                ],
                 **self._pipeline_execution_kwargs(conf, target_schema),
             )
-            self._verify_pipeline_mode(conf, pid, target_schema, config)
+            self._verify_pipeline_mode(
+                conf,
+                pid,
+                target_schema,
+                config,
+                conf.target_profile,
+            )
             print(
                 f"  swapped pipeline {pid} -> "
                 f"{conf.target_profile.name} wheel spec"
@@ -1013,9 +1225,11 @@ class BackwardCompatRunner:
                         "uc_catalog_name": conf.uc_catalog_name,
                         "bronze_schema": conf.bronze_schema,
                         "silver_schema": conf.silver_schema,
+                        "sdp_meta_schema": conf.sdp_meta_schema,
                         "uc_volume_path": conf.uc_volume_path,
                         "output_file_path": f"/Workspace{conf.phase1_output_ws}",
                         "run_id": conf.run_id,
+                        "source_ref": conf.source_ref,
                     },
                 ),
             ),
@@ -1026,15 +1240,215 @@ class BackwardCompatRunner:
             tasks=tasks,
         )
 
-    def build_phase2_job(self, conf: BCRunnerConf):
-        """Phase 2 workflow: drop incremental seed -> bronze A1 -> silver ->
-        validate_phase2.
+    def migrate_phase1_job_to_target(
+        self, conf: BCRunnerConf
+    ) -> jobs.JobSettings:
+        """Migrate and verify existing wheel-task metadata in place.
 
-        No onboarding. No A2 redo. The dataflowspec persisted by Phase 1
-        IS the spec Phase 2 runs. The only thing that changed between
-        phases is the wheel attached to each pipeline -- swapped via
-        ``pipelines.update()`` BEFORE this job is built.
+        The Phase 1 job models a customer's existing onboarding job. After
+        Phase 1 completes, retain its job ID and task graph while replacing
+        the source distribution, environment dependency, and environment
+        runtime version with the target profile's canonical values.
         """
+        if conf.phase1_job_id is None:
+            raise RuntimeError("Phase 1 job ID is unavailable for migration")
+
+        existing = self.ws.jobs.get(conf.phase1_job_id)
+        settings = existing.settings
+        tasks = copy.deepcopy(settings.tasks or [])
+        environments = copy.deepcopy(settings.environments or [])
+        wheel_tasks = [
+            task for task in tasks
+            if task.python_wheel_task is not None
+        ]
+        if not wheel_tasks:
+            raise RuntimeError(
+                f"Phase 1 job {conf.phase1_job_id} has no Python wheel tasks "
+                "to migrate"
+            )
+
+        source_install_spec = self.install_spec_source_main(conf)
+        target_install_spec = self.install_spec_target_main(conf)
+        wheel_environment_keys = {
+            task.environment_key for task in wheel_tasks
+            if task.environment_key
+        }
+        for task in wheel_tasks:
+            task.python_wheel_task.package_name = (
+                conf.target_profile.distribution
+            )
+        for environment in environments:
+            if environment.environment_key not in wheel_environment_keys:
+                continue
+            if environment.spec is None:
+                raise RuntimeError(
+                    f"Job environment {environment.environment_key!r} "
+                    "has no environment spec"
+                )
+            dependencies = list(environment.spec.dependencies or [])
+            if source_install_spec not in dependencies:
+                raise RuntimeError(
+                    f"Job environment {environment.environment_key!r} does "
+                    f"not contain source dependency {source_install_spec!r}"
+                )
+            environment.spec.environment_version = "2"
+            environment.spec.client = None
+            environment.spec.dependencies = [
+                target_install_spec
+                if dependency == source_install_spec
+                else dependency
+                for dependency in dependencies
+            ]
+
+        self.ws.jobs.update(
+            job_id=conf.phase1_job_id,
+            new_settings=jobs.JobSettings(
+                tasks=tasks,
+                environments=environments,
+            ),
+        )
+
+        migrated = self.ws.jobs.get(conf.phase1_job_id).settings
+        migrated_wheel_tasks = [
+            task for task in (migrated.tasks or [])
+            if task.python_wheel_task is not None
+        ]
+        wrong_packages = {
+            task.python_wheel_task.package_name
+            for task in migrated_wheel_tasks
+            if task.python_wheel_task.package_name
+            != conf.target_profile.distribution
+        }
+        if len(migrated_wheel_tasks) != len(wheel_tasks) or wrong_packages:
+            raise RuntimeError(
+                f"Job {conf.phase1_job_id} did not retain canonical wheel "
+                f"task package metadata; unexpected packages={wrong_packages}"
+            )
+        migrated_environments = {
+            environment.environment_key: environment
+            for environment in (migrated.environments or [])
+        }
+        expected_dependencies = {
+            environment.environment_key: list(
+                environment.spec.dependencies or []
+            )
+            for environment in environments
+            if (
+                environment.environment_key in wheel_environment_keys
+                and environment.spec is not None
+            )
+        }
+        for environment_key in wheel_environment_keys:
+            environment = migrated_environments.get(environment_key)
+            dependencies = (
+                environment.spec.dependencies
+                if environment is not None and environment.spec is not None
+                else None
+            )
+            environment_version = (
+                environment.spec.environment_version
+                if environment is not None and environment.spec is not None
+                else None
+            )
+            client = (
+                environment.spec.client
+                if environment is not None and environment.spec is not None
+                else None
+            )
+            if environment_version != "2" and client != "2":
+                raise RuntimeError(
+                    f"Job environment {environment_key!r} has "
+                    f"environment_version={environment_version!r} and "
+                    f"client={client!r}; expected either field to be '2'"
+                )
+            expected = expected_dependencies[environment_key]
+            if dependencies != expected:
+                raise RuntimeError(
+                    f"Job environment {environment_key!r} dependencies="
+                    f"{dependencies!r}, expected {expected!r}"
+                )
+        print(
+            f"  migrated job {conf.phase1_job_id} wheel tasks -> "
+            f"{conf.target_profile.distribution}"
+        )
+        return migrated
+
+    def run_migrated_onboarding_smoke(
+        self,
+        conf: BCRunnerConf,
+        settings: jobs.JobSettings,
+    ) -> None:
+        """Run one migrated onboarding task without changing Phase 1 state."""
+        if conf.phase1_job_id is None:
+            raise RuntimeError("Phase 1 job ID is unavailable for smoke test")
+
+        source_task = next(
+            (
+                task
+                for task in (settings.tasks or [])
+                if (
+                    task.task_key == "phase1_onboard_A1"
+                    and task.python_wheel_task is not None
+                )
+            ),
+            None,
+        )
+        if source_task is None:
+            raise RuntimeError(
+                f"Migrated job {conf.phase1_job_id} has no "
+                "phase1_onboard_A1 wheel task to test"
+            )
+        named_parameters = dict(
+            source_task.python_wheel_task.named_parameters or {}
+        )
+        named_parameters["overwrite"] = "False"
+        python_wheel_task = copy.deepcopy(source_task.python_wheel_task)
+        python_wheel_task.named_parameters = named_parameters
+        task = jobs.SubmitTask(
+            task_key="migrated_onboarding_smoke",
+            python_wheel_task=python_wheel_task,
+            environment_key=source_task.environment_key,
+            depends_on=None,
+        )
+
+        environment = next(
+            (
+                copy.deepcopy(candidate)
+                for candidate in (settings.environments or [])
+                if candidate.environment_key == task.environment_key
+            ),
+            None,
+        )
+        if environment is None:
+            raise RuntimeError(
+                f"Migrated task environment {task.environment_key!r} "
+                "is unavailable"
+            )
+
+        print("=== Running migrated onboarding wheel-task smoke test ===")
+        run = self.ws.jobs.submit(
+            run_name=f"backward-compat-migrated-onboarding-{conf.run_id}",
+            tasks=[task],
+            environments=[environment],
+        ).result(timeout=timedelta(minutes=self.phase_timeout_min))
+        result_state = run.state.result_state if run.state else None
+        if result_state != jobs.RunResultState.SUCCESS:
+            raise RuntimeError(
+                "Migrated onboarding wheel-task smoke test finished with "
+                f"result_state={result_state!r}, expected SUCCESS"
+            )
+        print("=== Migrated onboarding wheel-task smoke test succeeded ===")
+
+    def build_phase2_job(self, conf: BCRunnerConf):
+        """Run optional onboarding checks, incremental pipelines, and validation.
+
+        The dataflowspec persisted by Phase 1 remains the input to the target
+        pipelines. ``phase2_append_onboarding`` runs canonical target-wheel
+        onboarding twice against the physical Phase 1 tables, proving Issue
+        #460 schema evolution and idempotency without replacing Phase 1 state.
+        """
+        environments = []
+        bronze_dependency = "phase2_add_incremental"
         tasks = [
             jobs.Task(
                 task_key="phase2_add_incremental",
@@ -1050,9 +1464,73 @@ class BackwardCompatRunner:
                     },
                 ),
             ),
+        ]
+        if conf.phase2_append_onboarding:
+            environment_key = "bc_phase2_onboarding_env"
+            environments.append(
+                jobs.JobEnvironment(
+                    environment_key=environment_key,
+                    spec=compute.Environment(
+                        client="2",
+                        dependencies=[self.install_spec_target_main(conf)],
+                    ),
+                )
+            )
+            tasks.append(
+                jobs.Task(
+                    task_key="phase2_append_onboarding",
+                    depends_on=[
+                        jobs.TaskDependency(task_key=bronze_dependency)
+                    ],
+                    environment_key=environment_key,
+                    python_wheel_task=jobs.PythonWheelTask(
+                        package_name=conf.target_profile.distribution,
+                        entry_point="run",
+                        named_parameters={
+                            "database": (
+                                f"{conf.uc_catalog_name}."
+                                f"{conf.sdp_meta_schema}"
+                            ),
+                            "bronze_dataflowspec_table": (
+                                "bronze_dataflowspec"
+                            ),
+                            "silver_dataflowspec_table": (
+                                "silver_dataflowspec"
+                            ),
+                            "import_author": "backward_compat_phase2",
+                            "version": "v2",
+                            "env": "it",
+                            "uc_enabled": "True",
+                            "onboard_layer": "bronze_silver",
+                            "onboarding_file_path": (
+                                f"{conf.uc_volume_path}"
+                                f"{conf.phase2_onboarding_file}"
+                            ),
+                            "overwrite": "False",
+                        },
+                    ),
+                )
+            )
+            repeat_onboarding = copy.deepcopy(tasks[-1])
+            repeat_onboarding.task_key = (
+                "phase2_append_onboarding_idempotency"
+            )
+            repeat_onboarding.depends_on = [
+                jobs.TaskDependency(
+                    task_key="phase2_append_onboarding"
+                )
+            ]
+            tasks.append(repeat_onboarding)
+            bronze_dependency = (
+                "phase2_append_onboarding_idempotency"
+            )
+
+        tasks.extend([
             jobs.Task(
                 task_key="phase2_bronze",
-                depends_on=[jobs.TaskDependency(task_key="phase2_add_incremental")],
+                depends_on=[
+                    jobs.TaskDependency(task_key=bronze_dependency)
+                ],
                 pipeline_task=jobs.PipelineTask(pipeline_id=conf.bronze_a1_pipeline_id),
             ),
             jobs.Task(
@@ -1078,14 +1556,21 @@ class BackwardCompatRunner:
                         # validate_phase2 is a regular notebook_task (not
                         # a DLT runner), so it must %pip install the
                         # TARGET wheel itself before doing
-                        # ``from src.dataflow_spec import …``.
-                        "target_main_whl": conf.target_main_whl_remote,
+                        # canonical package imports.
+                        "target_main_whl": self.install_spec_target_main(conf),
+                        "source_profile": conf.source_profile.name,
+                        "source_ref": conf.source_ref,
+                        "target_ref": conf.target_ref,
+                        "phase2_append_onboarding": str(
+                            conf.phase2_append_onboarding
+                        ),
                     },
                 ),
             ),
-        ]
+        ])
         return self.ws.jobs.create(
             name=f"backward-compat-phase2-{conf.run_id}",
+            environments=environments or None,
             tasks=tasks,
         )
 
@@ -1105,14 +1590,45 @@ class BackwardCompatRunner:
         print(f"=== {label} run finished ===")
         return run
 
-    def download_phase_output(self, ws_path: str, local_name: str) -> None:
-        try:
-            payload = self.ws.workspace.download(ws_path)
-            with open(local_name, "wb") as out:
-                out.write(payload.read())
-            print(f"  downloaded -> {local_name}")
-        except Exception as exc:
-            print(f"  warn: failed to download {ws_path}: {exc}")
+    def download_phase_output(self, ws_path: str, local_name: str) -> str:
+        """Download a phase report and fail if it contains failed assertions."""
+        content = None
+        for attempt in range(1, self.PHASE_OUTPUT_DOWNLOAD_ATTEMPTS + 1):
+            try:
+                payload = self.ws.workspace.download(ws_path)
+                content = payload.read()
+                break
+            except Exception as exc:
+                if attempt == self.PHASE_OUTPUT_DOWNLOAD_ATTEMPTS:
+                    raise RuntimeError(
+                        f"Could not download backward-compat validation report "
+                        f"{ws_path!r} after {attempt} attempts; validation status "
+                        "is unavailable."
+                    ) from exc
+                print(
+                    f"  validation report download attempt {attempt} failed "
+                    f"for {ws_path}: {exc}; retrying..."
+                )
+                time.sleep(self.PHASE_OUTPUT_RETRY_DELAY_SEC * attempt)
+
+        assert content is not None
+        with open(local_name, "wb") as out:
+            out.write(content)
+        print(f"  downloaded -> {local_name}")
+
+        with open(local_name, newline="", encoding="utf-8") as report:
+            failures = [
+                cell
+                for row in csv.reader(report)
+                for cell in row
+                if self.VALIDATION_FAILURE_MARKER in cell
+            ]
+        if failures:
+            details = "\n".join(f"  - {failure}" for failure in failures)
+            raise AssertionError(
+                f"Backward-compat validation failed in {local_name}:\n{details}"
+            )
+        return local_name
 
     # ----- cleanup -------------------------------------------------------
 
@@ -1156,7 +1672,7 @@ class BackwardCompatRunner:
                         except Exception as exc:
                             print(f"    warn: table delete failed: {exc}")
                     try:
-                        self.ws.schemas.delete(schema.full_name)
+                        self.ws.schemas.delete(schema.full_name, force=True)
                     except Exception as exc:
                         print(f"  warn: schema delete failed: {exc}")
         print("=== Cleanup complete ===")
@@ -1178,25 +1694,20 @@ class BackwardCompatRunner:
             if conf.build_target_from_worktree
             else ""
         )
+        target_note = (
+            " [TARGET: main pre-release]"
+            if conf.target_ref == "main"
+            else ""
+        )
         print(
             f"=== Backward-compat run_id={conf.run_id} "
             f"source={conf.source_ref!r} ({conf.source_profile.name}) -> "
             f"target={conf.target_ref!r} ({conf.target_profile.name}) "
-            f"install_mode={conf.install_mode!r}{worktree_note} ==="
+            f"install_mode={conf.install_mode!r} "
+            f"{worktree_note}{target_note} ==="
         )
-        if conf.is_cross_namespace_upgrade:
-            print(
-                f"  cross-namespace upgrade "
-                f"({conf.source_profile.runner_imports_namespace!r} -> "
-                f"{conf.target_profile.runner_imports_namespace!r}): "
-                "the TARGET wheel is expected to bundle a legacy-namespace "
-                "compat surface (a real `src` package + `dlt_meta` package "
-                "re-exporting `databricks.labs.sdp_meta.*`) so the source "
-                "runner notebook's `from src.* import …` keeps resolving "
-                "via normal import machinery. Phase 2 installs ONE wheel, "
-                "runs ONE %pip install."
-            )
         rc = 0
+        migrated_settings = None
         try:
             self.build_wheels(conf)
             self.initialize_uc_resources(conf)
@@ -1214,6 +1725,13 @@ class BackwardCompatRunner:
                 conf.phase1_output_ws,
                 f"backward_compat_phase1_{conf.run_id}.csv",
             )
+            if self._requires_job_migration(conf):
+                print("=== Migrating existing job wheel-task metadata ===")
+                migrated_settings = self.migrate_phase1_job_to_target(conf)
+
+            if conf.install_mode == "pypi":
+                print("=== Uploading Phase 2 target-install runner notebooks ===")
+                self.upload_runner_notebooks(conf, phase2=True)
 
             print(
                 f"=== Swapping pipelines: {conf.source_profile.name} "
@@ -1232,6 +1750,13 @@ class BackwardCompatRunner:
                 conf.phase2_output_ws,
                 f"backward_compat_phase2_{conf.run_id}.csv",
             )
+            if (
+                migrated_settings is not None
+                and not conf.phase2_append_onboarding
+            ):
+                self.run_migrated_onboarding_smoke(
+                    conf, migrated_settings
+                )
         except Exception:
             traceback.print_exc()
             rc = 1
@@ -1306,7 +1831,7 @@ def parse_cli() -> dict:
     p.add_argument(
         "--install_mode",
         default="local",
-        choices=["local", "git"],
+        choices=["local", "git", "pypi"],
         help=(
             "How wheels reach the cluster. "
             "'local' (default): build with GitRefWheelBuilder + upload "
@@ -1314,7 +1839,25 @@ def parse_cli() -> dict:
             "pre-built artifact, no GitHub egress required). "
             "'git': skip the local build; runners and wheel-tasks "
             "resolve via 'pip install git+<repo>@<ref>'. Faster local "
-            "iteration; the cluster MUST have egress to --git_repo_url."
+            "iteration; the cluster MUST have egress to --git_repo_url. "
+            "'pypi': post-release verification -- no build, no upload; "
+            "Phase 1 installs the SOURCE profile's distribution and "
+            "Phase 2 installs databricks-labs-sdp-meta=="
+            "<target_package_version> from "
+            "the LIVE PyPI index, proving the published packages "
+            "upgrade a running deployment in place. Versions derive "
+            "from --source_version/--target_version tags (v stripped) "
+            "unless pinned explicitly."
+        ),
+    )
+    p.add_argument(
+        "--source_package_version",
+        default=None,
+        help=(
+            "Exact SOURCE package version Phase 1 installs when "
+            "--install_mode=pypi (e.g. 0.0.10 -- no 'v' prefix; pip "
+            "versions never carry one). Omit to derive it from "
+            "--source_version."
         ),
     )
     p.add_argument(
@@ -1333,10 +1876,17 @@ def parse_cli() -> dict:
             "working tree instead of from --target_version. The "
             "SOURCE wheel still comes from --source_version (as a "
             "released customer would have). Use ONLY for iterating on "
-            "uncommitted target-side changes (bundled compat shim, "
-            "post-rename CLI aliases, etc.) before they're pushed. "
+            "uncommitted target-side changes before they're pushed. "
             "Requires --install_mode=local; the produced wheel is "
             "uploaded to UC volume the same way ref-built wheels are."
+        ),
+    )
+    p.add_argument(
+        "--target_package_version",
+        default=None,
+        help=(
+            "Exact databricks-labs-sdp-meta version Phase 2 installs when "
+            "--install_mode=pypi. Omit to derive it from --target_version."
         ),
     )
     p.add_argument(
@@ -1357,6 +1907,15 @@ def parse_cli() -> dict:
         help=(
             "Worker count for pipeline-managed standard compute. Required "
             "when --pipeline_mode=standard_legacy."
+        ),
+    )
+    p.add_argument(
+        "--phase2_append_onboarding",
+        action="store_true",
+        help=(
+            "After the wheel swap, run target-version onboarding with "
+            "overwrite=False before the Phase 2 pipelines. This validates "
+            "additive evolution of physical SOURCE dataflow-spec tables."
         ),
     )
     p.add_argument(

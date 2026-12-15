@@ -243,6 +243,9 @@ export FLASK_DEBUG=true
 # Optional: pick a non-default profile (matches the Apps "--profile" semantic)
 # export DATABRICKS_CONFIG_PROFILE=<name>
 
+# Optional: concurrent demo launch limit (default: 8)
+# export SDP_META_MAX_ACTIVE_DEMOS=8
+
 flask --app databricks_app/app.py run --host 127.0.0.1 --port 8000
 ```
 
@@ -330,6 +333,21 @@ the Metadata browser. Green = running, amber = stopped, grey = unset.
 
 Full per-panel reference (fields, endpoints, validation rules) lives in
 [USER_GUIDE.md](./USER_GUIDE.md).
+
+Onboarding adds a remote quality dependency only if the selected layers and
+environment use DQX or a custom quality engine. By default the App uses the
+running SDP-META release's `dqx` extra, which installs both DQX and pandas.
+Set `SDP_META_QUALITY_ENGINE_DEPENDENCY` to override the requirement (for
+example, for a custom plugin), or set it to an empty string to disable external
+engines.
+
+Deployment checks the latest DataflowSpecs for the selected layers and groups
+through the App's SQL warehouse. Confirmed Lakeflow-only deployments don't
+install an external engine. If the warehouse is unset or cannot read all
+selected specs, the App uses the explicit override (including an empty value),
+a compatible saved dependency from onboarding the same spec tables, or the
+running release's `dqx` extra, in that order. The chosen dependency still
+needs to support any external engine found in the rows the App could read.
 
 > **Reminder.** Nothing in the app works until the App SP has the Unity
 > Catalog grants listed in [App service principal permissions](#app-service-principal-permissions)

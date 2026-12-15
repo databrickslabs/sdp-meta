@@ -24,6 +24,9 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEMO_DIR = REPO_ROOT / "demo" / "dab_template_demo"
@@ -104,6 +107,16 @@ class AnswersFileTests(unittest.TestCase):
         self.assertEqual(doc["source_format"], "cloudFiles")
         self.assertEqual(doc["onboarding_file_format"], "yaml")
 
+    def test_cloudfiles_gold(self):
+        doc = self._load_answers("cloudfiles_gold.json")
+        self._assert_covers_all_prompts(doc, "cloudfiles_gold")
+        self._assert_enum_values_valid(doc, "cloudfiles_gold")
+        self.assertIs(doc["gold_enabled"], True)
+        self.assertEqual(doc["gold_models_path"], "gold/models")
+        self.assertEqual(doc["layer"], "bronze_silver")
+        self.assertEqual(doc["pipeline_mode"], "split")
+        self.assertEqual(doc["source_format"], "cloudFiles")
+
     def test_kafka_bronze(self):
         doc = self._load_answers("kafka_bronze.json")
         self._assert_covers_all_prompts(doc, "kafka_bronze")
@@ -133,6 +146,7 @@ class AnswersFileTests(unittest.TestCase):
         """Demos use volume_path so the __SET_ME__ guard rails get exercised."""
         for name in (
             "cloudfiles_split.json",
+            "cloudfiles_gold.json",
             "kafka_bronze.json",
             "eventhub_combined.json",
             "delta_split.json",
@@ -322,7 +336,16 @@ class LauncherRegistryTests(unittest.TestCase):
     def test_scenarios_registered(self):
         self.assertEqual(
             set(self.module.SCENARIOS.keys()),
-            {"cloudfiles", "cloudfiles_combined", "kafka", "eventhub", "delta"},
+            {
+                "cloudfiles",
+                "cloudfiles_combined",
+                "gold",
+                "gold_at_scale",
+                "multi_pipeline_cloudfiles",
+                "kafka",
+                "eventhub",
+                "delta",
+            },
         )
 
     def test_cloudfiles_scenario_set_matches_registry(self):
@@ -332,7 +355,12 @@ class LauncherRegistryTests(unittest.TestCase):
         them, and the recipe will crash with `FileNotFoundError`."""
         self.assertEqual(
             self.module._CLOUDFILES_SCENARIO_NAMES,
-            {"cloudfiles", "cloudfiles_combined"},
+            {
+                "cloudfiles",
+                "cloudfiles_combined",
+                "gold",
+                "multi_pipeline_cloudfiles",
+            },
         )
 
     def test_cloudfiles_combined_uses_combined_pipeline_mode(self):
@@ -348,7 +376,135 @@ class LauncherRegistryTests(unittest.TestCase):
         split = self.module.SCENARIOS["cloudfiles"]
         self.assertEqual(scenario.extra_flows_csv, split.extra_flows_csv)
         self.assertEqual(scenario.recipe_name, split.recipe_name)
-        self.assertEqual(scenario.recipe_args_template, split.recipe_args_template)
+        self.assertEqual(
+            scenario.recipe_args_template, split.recipe_args_template
+        )
+
+    def test_duplicate_ownership_stage_rejects_without_writing(self):
+        import tempfile
+
+        scenario = self.module.SCENARIOS["multi_pipeline_cloudfiles"]
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle_dir = Path(tmp)
+            (bundle_dir / "resources").mkdir()
+            (bundle_dir / "conf").mkdir()
+            tracked = bundle_dir / "resources" / "pipelines.yml"
+            tracked.write_text("unchanged\n")
+
+            def reject(command, *, output):
+                print(
+                    "ERROR: Duplicate bronze ownership for dataflow group "
+                    "'dab_demo_cf_group'",
+                    file=output,
+                )
+                self.assertEqual(
+                    command.pipeline.dataflow_group,
+                    "dab_demo_cf_group",
+                )
+                return 2
+
+            with patch.object(
+                self.module,
+                "bundle_add_pipeline",
+                side_effect=reject,
+            ):
+                self.module.stage_assert_duplicate_pipeline_rejected(
+                    scenario,
+                    bundle_dir,
+                    uc_schema="ownership_it",
+                )
+
+            self.assertEqual(tracked.read_text(), "unchanged\n")
+
+    def test_duplicate_ownership_stage_detects_rejected_write(self):
+        import tempfile
+
+        scenario = self.module.SCENARIOS["multi_pipeline_cloudfiles"]
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle_dir = Path(tmp)
+            (bundle_dir / "resources").mkdir()
+            (bundle_dir / "conf").mkdir()
+            tracked = bundle_dir / "README.md"
+            tracked.write_text("before\n")
+
+            def reject_after_write(_command, *, output):
+                tracked.write_text("after\n")
+                print(
+                    "ERROR: Duplicate bronze ownership",
+                    file=output,
+                )
+                return 2
+
+            with (
+                patch.object(
+                    self.module,
+                    "bundle_add_pipeline",
+                    side_effect=reject_after_write,
+                ),
+                self.assertRaisesRegex(SystemExit, "modified bundle file"),
+            ):
+                self.module.stage_assert_duplicate_pipeline_rejected(
+                    scenario,
+                    bundle_dir,
+                    uc_schema="ownership_it",
+                )
+
+    def test_set_onboarding_file_path_updates_named_parameter(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "onboarding.yml"
+            path.write_text(yaml.safe_dump({
+                "resources": {
+                    "jobs": {
+                        "onboarding": {
+                            "tasks": [{
+                                "task_key": "onboard_dataflowspecs",
+                                "python_wheel_task": {
+                                    "named_parameters": {
+                                        "onboarding_file_path": "old",
+                                    },
+                                },
+                            }],
+                        },
+                    },
+                },
+            }, sort_keys=False))
+
+            self.module._set_onboarding_file_path(
+                path,
+                "/Volumes/catalog/schema/volume/conf/onboarding.yml",
+            )
+
+            doc = yaml.safe_load(path.read_text())
+            params = doc["resources"]["jobs"]["onboarding"]["tasks"][0][
+                "python_wheel_task"
+            ]["named_parameters"]
+            self.assertEqual(
+                params["onboarding_file_path"],
+                "/Volumes/catalog/schema/volume/conf/onboarding.yml",
+            )
+
+    def test_set_onboarding_file_path_reports_missing_task(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "onboarding.yml"
+            path.write_text(yaml.safe_dump({
+                "resources": {
+                    "jobs": {
+                        "onboarding": {
+                            "tasks": [],
+                        },
+                    },
+                },
+            }))
+
+            with self.assertRaisesRegex(
+                ValueError,
+                "missing task `onboard_dataflowspecs`",
+            ):
+                self.module._set_onboarding_file_path(path, "/new/path")
 
     def test_delta_scenario_marked_as_workspace_required(self):
         delta = self.module.SCENARIOS["delta"]
@@ -358,7 +514,7 @@ class LauncherRegistryTests(unittest.TestCase):
         )
         # Other scenarios should NOT be marked as workspace-required so that
         # `--scenario all` works without credentials.
-        for name in ("cloudfiles", "cloudfiles_combined", "kafka", "eventhub"):
+        for name in ("cloudfiles", "cloudfiles_combined", "gold", "kafka", "eventhub"):
             self.assertFalse(
                 self.module.SCENARIOS[name].recipe_requires_workspace,
                 f"{name} should run offline in dry-run mode",
@@ -381,7 +537,7 @@ class LauncherRegistryTests(unittest.TestCase):
                             f"{name}: topics file missing -> {topics_args[0]}")
 
     def test_scenario_recipe_names_are_real_recipes(self):
-        valid = {"from_uc.py", "from_volume.py", "from_topics.py", "from_inventory.py"}
+        valid = {None, "from_uc.py", "from_volume.py", "from_topics.py", "from_inventory.py"}
         for name, scenario in self.module.SCENARIOS.items():
             self.assertIn(scenario.recipe_name, valid,
                           f"{name}: unknown recipe {scenario.recipe_name}")
@@ -438,8 +594,7 @@ class CloudfilesDatasetReuseTests(unittest.TestCase):
     def test_materialize_csv_substitutes_demo_data_volume_path(self):
         """`_materialize_csv` swaps the placeholder when the path is provided."""
         import tempfile
-        from launch_dab_template_demo_reuse import SCENARIOS as SCN
-        scenario = SCN["cloudfiles"]
+        scenario = self.module.SCENARIOS["cloudfiles"]
         with tempfile.TemporaryDirectory() as tmp:
             out = self.module._materialize_csv(
                 scenario, "cat", Path(tmp),
@@ -453,8 +608,7 @@ class CloudfilesDatasetReuseTests(unittest.TestCase):
     def test_materialize_csv_uses_safe_placeholder_when_path_missing(self):
         """Without --apply-prepare-wheel, the CSV still renders (offline-safe)."""
         import tempfile
-        from launch_dab_template_demo_reuse import SCENARIOS as SCN
-        scenario = SCN["cloudfiles"]
+        scenario = self.module.SCENARIOS["cloudfiles"]
         with tempfile.TemporaryDirectory() as tmp:
             out = self.module._materialize_csv(
                 scenario, "cat", Path(tmp),
@@ -546,6 +700,36 @@ class RewriteAndPrunePathsTests(unittest.TestCase):
         # Unrelated keys remain.
         self.assertEqual(flow["data_flow_id"], "101")
         self.assertEqual(flow["source_details"]["source_table"], "customers")
+
+    def test_prunes_rendered_onboarding_before_bundle_sync(self):
+        import yaml as _yaml
+
+        conf = self._new_conf_with(["silver_transformations.yml"])
+        bundle = conf.parent
+        resources = bundle / "resources"
+        resources.mkdir()
+        (resources / "variables.yml").write_text(_yaml.safe_dump({
+            "variables": {
+                "onboarding_file_name": {"default": "onboarding.yml"},
+            },
+        }))
+        onboarding = conf / "onboarding.yml"
+        onboarding.write_text(_yaml.safe_dump([{
+            "data_flow_id": "101",
+            "bronze_data_quality_expectations_json_dev":
+                "${workspace.file_path}/conf/dqe/customers/bronze_expectations.yml",
+            "silver_transformation_json_dev":
+                "${workspace.file_path}/conf/silver_transformations.yml",
+        }], sort_keys=False))
+
+        self.module._prune_dangling_conf_paths(bundle)
+
+        flow = _yaml.safe_load(onboarding.read_text())[0]
+        self.assertNotIn("bronze_data_quality_expectations_json_dev", flow)
+        self.assertEqual(
+            flow["silver_transformation_json_dev"],
+            "${workspace.file_path}/conf/silver_transformations.yml",
+        )
 
     def test_seeds_quarantine_defaults_when_dqe_kept(self):
         """The engine accesses bronze_quarantine_table unconditionally when
@@ -750,7 +934,9 @@ class EnsureTargetSchemasTests(unittest.TestCase):
 
     def _bundle_with_variables(self, *, sdp_meta="sdp_meta_dab_demo_cf",
                                bronze="sdp_meta_bronze_dab_demo_cf",
-                               silver="sdp_meta_silver_dab_demo_cf") -> Path:
+                               silver="sdp_meta_silver_dab_demo_cf",
+                               gold="sdp_meta_gold_dab_demo",
+                               gold_enabled=False) -> Path:
         import tempfile
         import yaml as _yaml
         tmp = Path(tempfile.mkdtemp(prefix="ensure_schemas_"))
@@ -760,6 +946,8 @@ class EnsureTargetSchemasTests(unittest.TestCase):
                 "sdp_meta_schema": {"default": sdp_meta},
                 "bronze_target_schema": {"default": bronze},
                 "silver_target_schema": {"default": silver},
+                "gold_enabled": {"default": gold_enabled},
+                "gold_target_schema": {"default": gold},
             }
         }, sort_keys=False))
         self.addCleanup(lambda: __import__("shutil").rmtree(tmp))
@@ -772,6 +960,19 @@ class EnsureTargetSchemasTests(unittest.TestCase):
         self.assertEqual(
             self.module._resolve_target_schemas(bundle_dir),
             ["meta_x", "bronze_x", "silver_x"],
+        )
+
+    def test_resolve_includes_gold_schema_only_when_enabled(self):
+        bundle_dir = self._bundle_with_variables(
+            sdp_meta="meta_x",
+            bronze="bronze_x",
+            silver="silver_x",
+            gold="gold_x",
+            gold_enabled=True,
+        )
+        self.assertEqual(
+            self.module._resolve_target_schemas(bundle_dir),
+            ["meta_x", "bronze_x", "silver_x", "gold_x"],
         )
 
     def test_resolve_dedupes_when_combined_pipeline_uses_one_schema(self):
@@ -912,6 +1113,304 @@ class StageBundleInitCleanupTests(unittest.TestCase):
             result_dir, bundle_dir = self._invoke(Path(tmp), clean=False, pre_create=False)
             self.assertEqual(result_dir, bundle_dir)
             self.assertTrue((bundle_dir / "fresh.txt").exists())
+
+
+class CustomizedBundleValidationStageTests(unittest.TestCase):
+    """Offline coverage for the customized-bundle validation stage."""
+
+    @classmethod
+    def setUpClass(cls):
+        launcher = REPO_ROOT / "demo" / "launch_dab_template_demo.py"
+        spec = importlib.util.spec_from_file_location(
+            "launch_dab_template_demo_customized_validation",
+            launcher,
+        )
+        cls.module = importlib.util.module_from_spec(spec)
+        sys.modules[
+            "launch_dab_template_demo_customized_validation"
+        ] = cls.module
+        spec.loader.exec_module(cls.module)
+
+    @staticmethod
+    def _pipeline(layer: str, group: str) -> dict:
+        config = {
+            "layer": layer,
+            "sdp_meta_dependency": "${var.sdp_meta_dependency}",
+        }
+        if layer in ("bronze", "bronze_silver"):
+            config.update({
+                "bronze.dataflowspecTable": "cat.meta.bronze_specs",
+                "bronze.group": group,
+            })
+        if layer in ("silver", "bronze_silver"):
+            config.update({
+                "silver.dataflowspecTable": "cat.meta.silver_specs",
+                "silver.group": group,
+            })
+        return {"schema": "cat.target", "configuration": config}
+
+    def _write_bundle(self, root: Path) -> None:
+        import yaml
+
+        (root / "resources").mkdir(parents=True)
+        (root / "conf").mkdir()
+        (root / "databricks.yml").write_text(yaml.safe_dump({
+            "bundle": {"name": "customized_validation_it"},
+            "targets": {
+                "dev": {"default": True, "variables": {}},
+                "prod": {"variables": {}},
+            },
+        }))
+        (root / "resources" / "variables.yml").write_text(
+            yaml.safe_dump({
+                "variables": {
+                    "layer": {"default": "bronze_silver"},
+                    "pipeline_mode": {"default": "split"},
+                    "dataflow_group": {"default": "primary_group"},
+                    "onboarding_file_name": {"default": "onboarding.yml"},
+                    "wheel_source": {"default": "pypi"},
+                    "sdp_meta_dependency": {
+                        "default": "databricks-labs-sdp-meta==0.2.0"
+                    },
+                }
+            })
+        )
+        (root / "conf" / "onboarding.yml").write_text(yaml.safe_dump([
+            {
+                "data_flow_id": "1",
+                "source_format": "cloudFiles",
+                "data_flow_group": "primary_group",
+                "bronze_database_dev": "cat.bronze",
+                "bronze_table": "orders_bronze",
+                "silver_database_dev": "cat.silver",
+                "silver_table": "orders",
+            },
+            {
+                "data_flow_id": "2",
+                "source_format": "cloudFiles",
+                "data_flow_group": "secondary_group",
+                "bronze_database_dev": "cat.bronze_secondary",
+                "bronze_table": "customers_bronze",
+                "silver_database_dev": "cat.silver_secondary",
+                "silver_table": "customers",
+            },
+        ]))
+        (root / "resources" / "sdp_meta_pipelines.yml").write_text(
+            yaml.safe_dump({
+                "resources": {
+                    "pipelines": {
+                        "bronze": self._pipeline(
+                            "bronze",
+                            "${var.dataflow_group}",
+                        ),
+                        "silver": self._pipeline(
+                            "silver",
+                            "${var.dataflow_group}",
+                        ),
+                        "secondary": self._pipeline(
+                            "bronze_silver",
+                            "secondary_group",
+                        ),
+                    },
+                    "jobs": {
+                        "pipelines": {
+                            "tasks": [
+                                {
+                                    "task_key": "bronze",
+                                    "pipeline_task": {
+                                        "pipeline_id": (
+                                            "${resources.pipelines.bronze.id}"
+                                        )
+                                    },
+                                },
+                                {
+                                    "task_key": "silver",
+                                    "pipeline_task": {
+                                        "pipeline_id": (
+                                            "${resources.pipelines.silver.id}"
+                                        )
+                                    },
+                                    "depends_on": [{"task_key": "bronze"}],
+                                },
+                                {
+                                    "task_key": "secondary",
+                                    "pipeline_task": {
+                                        "pipeline_id": (
+                                            "${resources.pipelines.secondary.id}"
+                                        )
+                                    },
+                                },
+                            ]
+                        }
+                    },
+                }
+            })
+        )
+        (root / "resources" / "sdp_meta_onboarding_job.yml").write_text(
+            yaml.safe_dump({
+                "resources": {
+                    "jobs": {
+                        "onboarding": {
+                            "tasks": [{
+                                "task_key": "onboard_dataflowspecs",
+                                "python_wheel_task": {
+                                    "named_parameters": {
+                                        "onboard_layer": "${var.layer}",
+                                        "bronze_dataflowspec_table": (
+                                            "bronze_specs"
+                                        ),
+                                        "silver_dataflowspec_table": (
+                                            "silver_specs"
+                                        ),
+                                    }
+                                },
+                            }]
+                        }
+                    }
+                }
+            })
+        )
+
+    def test_stage_exercises_target_environment_and_transitive_wiring(self):
+        import os
+        import tempfile
+        import yaml
+        from unittest.mock import patch
+
+        observed_environments = []
+
+        def fake_validate(_command):
+            observed_environments.append((
+                os.environ.get("DATABRICKS_BUNDLE_TARGET"),
+                os.environ.get("DATABRICKS_BUNDLE_ENV"),
+            ))
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle_dir = Path(tmp) / "bundle"
+            bundle_dir.mkdir()
+            self._write_bundle(bundle_dir)
+            scenario = self.module.SCENARIOS["multi_pipeline_cloudfiles"]
+            with patch.dict(
+                os.environ,
+                {
+                    "DATABRICKS_BUNDLE_TARGET": "original_target",
+                    "DATABRICKS_BUNDLE_ENV": "original_env",
+                },
+                clear=False,
+            ), patch.object(
+                self.module,
+                "bundle_validate",
+                side_effect=fake_validate,
+            ):
+                self.module.stage_assert_customized_bundle_validation(
+                    scenario,
+                    bundle_dir,
+                    profile="fevm",
+                    apply_databricks_validate=True,
+                )
+                self.assertEqual(
+                    os.environ["DATABRICKS_BUNDLE_TARGET"],
+                    "original_target",
+                )
+                self.assertEqual(
+                    os.environ["DATABRICKS_BUNDLE_ENV"],
+                    "original_env",
+                )
+
+            self.assertEqual(
+                observed_environments,
+                [
+                    (None, None),
+                    ("prod", None),
+                    (None, "prod"),
+                ],
+            )
+            pipelines_doc = yaml.safe_load(
+                (
+                    bundle_dir
+                    / "resources"
+                    / "sdp_meta_pipelines.yml"
+                ).read_text()
+            )
+            tasks = {
+                task["task_key"]: task
+                for task in pipelines_doc["resources"]["jobs"][
+                    "pipelines"
+                ]["tasks"]
+            }
+            self.assertEqual(
+                tasks["secondary"]["depends_on"],
+                [{"task_key": "bronze"}],
+            )
+            self.assertEqual(
+                tasks["silver"]["depends_on"],
+                [{"task_key": "secondary"}],
+            )
+
+    def test_default_and_customized_validation_are_offline_by_default(self):
+        import tempfile
+        from unittest.mock import patch
+
+        scenario = self.module.SCENARIOS["multi_pipeline_cloudfiles"]
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle_dir = Path(tmp)
+            self._write_bundle(bundle_dir)
+            with patch.object(self.module, "bundle_validate") as workspace_validate:
+                self.module.stage_assert_customized_bundle_validation(
+                    scenario, bundle_dir, profile="unused",
+                )
+                self.module.stage_validate(bundle_dir, profile="unused")
+                workspace_validate.assert_not_called()
+
+    def test_main_enables_all_stage_five_workspace_checks_only_on_request_or_deploy(self):
+        from contextlib import ExitStack
+        import tempfile
+        from unittest.mock import patch
+
+        stages = (
+            "stage_bundle_init", "_install_gold_demo_models", "stage_prepare_wheel",
+            "stage_add_flow", "stage_add_independent_pipeline",
+            "stage_assert_duplicate_pipeline_rejected", "stage_recipe",
+            "stage_assert_customized_bundle_validation", "stage_validate",
+            "stage_deploy_and_run",
+        )
+        cases = (
+            ([], False, False),
+            (["--apply-databricks-validate"], True, False),
+            (["--apply-deploy"], True, True),
+        )
+        for flags, validate, deploy in cases:
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                bundle_dir = Path(tmp)
+                argv = [
+                    "launcher", "--uc-catalog-name", "catalog",
+                    "--scenario", "multi_pipeline_cloudfiles", "--out-dir", tmp,
+                    "--profile", "test-profile", *flags,
+                ]
+                stack.enter_context(patch.object(sys, "argv", argv))
+                mocks = {
+                    name: stack.enter_context(patch.object(self.module, name))
+                    for name in stages
+                }
+                mocks["stage_bundle_init"].return_value = bundle_dir
+                self.assertEqual(self.module.main(), 0)
+                mocks["stage_validate"].assert_called_once_with(
+                    bundle_dir, "test-profile", apply_databricks_validate=validate,
+                )
+                mocks["stage_assert_customized_bundle_validation"].assert_called_once_with(
+                    self.module.SCENARIOS["multi_pipeline_cloudfiles"],
+                    bundle_dir, "test-profile", apply_databricks_validate=validate,
+                )
+                self.assertEqual(mocks["stage_deploy_and_run"].called, deploy)
+
+    def test_stage_skips_non_multi_pipeline_scenarios(self):
+        scenario = self.module.SCENARIOS["cloudfiles"]
+        self.module.stage_assert_customized_bundle_validation(
+            scenario,
+            Path("/does/not/exist"),
+            profile=None,
+        )
 
 
 if __name__ == "__main__":

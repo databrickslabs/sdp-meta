@@ -128,12 +128,96 @@ resources:
         silver.group: ${var.dataflow_group}
         sdp_meta_dependency: ${var.sdp_meta_dependency}
 {{- end}}
+{{- if .gold_enabled}}
+    gold:
+      name: "${bundle.name} - gold"
+      catalog: ${var.uc_catalog_name}
+      schema: ${var.gold_target_schema}
+      development: ${var.development_enabled}
+      photon: ${var.photon_enabled}
+      serverless: ${var.serverless}
+      # This resource file is under resources/, so .. is the bundle root.
+      root_path: ..
+      libraries:
+        - glob:
+            include: ../${var.gold_models_path}/**
+      configuration:
+        silver_catalog: ${var.uc_catalog_name}
+        silver_schema: ${var.silver_target_schema}
+      tags:
+        sdp_meta: ${var.sdp_meta_version}
+        sdp_meta_layer: gold
+{{- end}}
 
   jobs:
     pipelines:
       name: "${bundle.name} - run pipelines"
       description: "Runs the sdp-meta SDP Pipeline(s) end-to-end."
       tasks:
+{{- if .managed_quality_migrations}}
+{{- if eq .layer "bronze"}}
+        - task_key: bronze
+          python_wheel_task:
+            package_name: databricks_labs_sdp_meta
+            entry_point: quality_migrate
+            named_parameters:
+              pipeline_id: ${resources.pipelines.bronze.id}
+              spec_tables: '{"bronze":"${var.uc_catalog_name}.${var.sdp_meta_schema}.${var.bronze_dataflowspec_table}"}'
+              groups: '{"bronze":"${var.dataflow_group}"}'
+              timeout_seconds: ${var.quality_migration_timeout_seconds}
+          timeout_seconds: ${var.quality_migration_timeout_seconds}
+          environment_key: quality_migration
+{{- else if eq .layer "silver"}}
+        - task_key: silver
+          python_wheel_task:
+            package_name: databricks_labs_sdp_meta
+            entry_point: quality_migrate
+            named_parameters:
+              pipeline_id: ${resources.pipelines.silver.id}
+              spec_tables: '{"silver":"${var.uc_catalog_name}.${var.sdp_meta_schema}.${var.silver_dataflowspec_table}"}'
+              groups: '{"silver":"${var.dataflow_group}"}'
+              timeout_seconds: ${var.quality_migration_timeout_seconds}
+          timeout_seconds: ${var.quality_migration_timeout_seconds}
+          environment_key: quality_migration
+{{- else if and (eq .layer "bronze_silver") (eq .pipeline_mode "combined")}}
+        - task_key: bronze_silver
+          python_wheel_task:
+            package_name: databricks_labs_sdp_meta
+            entry_point: quality_migrate
+            named_parameters:
+              pipeline_id: ${resources.pipelines.bronze_silver.id}
+              spec_tables: '{"bronze":"${var.uc_catalog_name}.${var.sdp_meta_schema}.${var.bronze_dataflowspec_table}","silver":"${var.uc_catalog_name}.${var.sdp_meta_schema}.${var.silver_dataflowspec_table}"}'
+              groups: '{"bronze":"${var.dataflow_group}","silver":"${var.dataflow_group}"}'
+              timeout_seconds: ${var.quality_migration_timeout_seconds}
+          timeout_seconds: ${var.quality_migration_timeout_seconds}
+          environment_key: quality_migration
+{{- else}}
+        - task_key: bronze
+          python_wheel_task:
+            package_name: databricks_labs_sdp_meta
+            entry_point: quality_migrate
+            named_parameters:
+              pipeline_id: ${resources.pipelines.bronze.id}
+              spec_tables: '{"bronze":"${var.uc_catalog_name}.${var.sdp_meta_schema}.${var.bronze_dataflowspec_table}"}'
+              groups: '{"bronze":"${var.dataflow_group}"}'
+              timeout_seconds: ${var.quality_migration_timeout_seconds}
+          timeout_seconds: ${var.quality_migration_timeout_seconds}
+          environment_key: quality_migration
+        - task_key: silver
+          python_wheel_task:
+            package_name: databricks_labs_sdp_meta
+            entry_point: quality_migrate
+            named_parameters:
+              pipeline_id: ${resources.pipelines.silver.id}
+              spec_tables: '{"silver":"${var.uc_catalog_name}.${var.sdp_meta_schema}.${var.silver_dataflowspec_table}"}'
+              groups: '{"silver":"${var.dataflow_group}"}'
+              timeout_seconds: ${var.quality_migration_timeout_seconds}
+          timeout_seconds: ${var.quality_migration_timeout_seconds}
+          environment_key: quality_migration
+          depends_on:
+            - task_key: bronze
+{{- end}}
+{{- else}}
 {{- if eq .layer "bronze"}}
         - task_key: bronze
           pipeline_task:
@@ -160,4 +244,30 @@ resources:
             full_refresh: false
           depends_on:
             - task_key: bronze
+{{- end}}
+{{- end}}
+{{- if .gold_enabled}}
+        # Incremental materialized-view refresh requires serverless compute and
+        # compatible Silver Delta change tracking (for example, row tracking or CDF).
+        - task_key: gold
+          depends_on:
+{{- if and (eq .layer "bronze_silver") (eq .pipeline_mode "combined")}}
+            - task_key: bronze_silver
+{{- else}}
+            - task_key: silver
+{{- end}}
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.gold.id}
+            full_refresh: false
+{{- end}}
+{{- if .managed_quality_migrations}}
+      environments:
+        - environment_key: quality_migration
+          spec:
+            client: "1"
+            dependencies:
+              - ${var.sdp_meta_dependency}
+{{- if eq .quality_engine "dqx"}}
+              - databricks-labs-dqx>=0.14,<=0.17.2
+{{- end}}
 {{- end}}

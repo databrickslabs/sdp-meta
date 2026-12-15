@@ -15,7 +15,7 @@ Use this for:
 
 The demo notebook handles everything else internally: UC schema/volume
 creation, data generation/download, dataflowspec onboarding, and pipeline
-creation (all 3 pipelines run on serverless). This launcher just wires up
+creation (all pipelines run on serverless). This launcher just wires up
 the widgets and watches the run.
 
 Three ways to install sdp-meta in the demo job
@@ -57,13 +57,14 @@ Usage examples
         --profile DEFAULT \\
         --install-source whl_file \\
         --whl-file-path /Volumes/main/sdp_meta_demo/sdp_meta_wheels/\\
-databricks_labs_sdp_meta-0.1.0-py3-none-any.whl
+    databricks_labs_sdp_meta-0.2.0-py3-none-any.whl
 
     # Deterministic data path (recommended for CI):
     python demo/launch_interactive_demo.py \\
         --uc-catalog-name main \\
         --profile DEFAULT \\
         --data-source github \\
+        --quality-engine lakeflow \\
         --git-branch main
 """
 
@@ -100,7 +101,9 @@ from databricks.labs.sdp_meta.identifiers import (  # noqa: E402
 )
 
 DEMO_NOTEBOOK_SRC: Path = REPO_ROOT / "demo" / "SDP_META_INTERACTIVE_DEMO.py"
+GOLD_ONLY_NOTEBOOK_SRC: Path = REPO_ROOT / "demo" / "SDP_META_GOLD_ONLY_DEMO.py"
 DEMO_CONF_DIR: Path = REPO_ROOT / "demo" / "conf"
+DEMO_GOLD_MODELS_DIR: Path = REPO_ROOT / "demo" / "gold" / "models"
 
 # Files under ``demo/conf/`` excluded from the recursive co-upload.
 # Hidden files (``.DS_Store``, ``.gitkeep``) and editor backups don't
@@ -139,6 +142,28 @@ def _upload_demo_notebook(ws: WorkspaceClient, target_path: str) -> None:
         language=Language.PYTHON,
         overwrite=True,
     )
+
+
+def _upload_gold_only_notebook(ws: WorkspaceClient, target_path: str) -> None:
+    """Keep the Gold walkthrough and the shared deployment code in separate notebooks."""
+    target_dir = target_path.rsplit("/", 1)[0]
+    source = DEMO_NOTEBOOK_SRC.read_text(encoding="utf-8")
+    sections = []
+    for label in ("DEMO OWNERSHIP UUID HELPER", "GOLD TABLE OWNERSHIP HELPERS", "STANDALONE GOLD HELPERS"):
+        _, start, rest = source.partition(f"# BEGIN {label}\n")
+        helpers, end, _ = rest.partition(f"# END {label}")
+        if not start or not end or not helpers.strip():
+            raise RuntimeError(f"{label} section is missing from the interactive notebook")
+        sections.append(helpers)
+    ws.workspace.mkdirs(target_dir)
+    for path, content in (
+        (f"{target_dir}/_standalone_gold_helpers",
+         b"# Databricks notebook source\n" + "\n\n".join(sections).encode("utf-8")),
+        (target_path, GOLD_ONLY_NOTEBOOK_SRC.read_bytes()),
+    ):
+        ws.workspace.upload(
+            path=path, content=content, format=ImportFormat.SOURCE, language=Language.PYTHON, overwrite=True,
+        )
 
 
 def _upload_demo_conf(ws: WorkspaceClient, repo_root_ws: str) -> None:
@@ -195,6 +220,34 @@ def _upload_demo_conf(ws: WorkspaceClient, repo_root_ws: str) -> None:
         )
         uploaded += 1
     print(f"Co-uploaded {uploaded} conf file(s) under {repo_root_ws}/demo/conf/")
+
+
+def _upload_demo_gold_models(ws: WorkspaceClient, repo_root_ws: str) -> None:
+    """Upload shared native SQL Gold models as workspace files."""
+    if not DEMO_GOLD_MODELS_DIR.is_dir():
+        raise SystemExit(
+            f"Gold model directory not found: {DEMO_GOLD_MODELS_DIR}"
+        )
+    model_files = sorted(DEMO_GOLD_MODELS_DIR.glob("*.sql"))
+    if not model_files:
+        raise SystemExit(
+            f"No Gold SQL models found under {DEMO_GOLD_MODELS_DIR}"
+        )
+    target_dir = f"{repo_root_ws}/demo/gold/models"
+    ws.workspace.mkdirs(target_dir)
+    for source in model_files:
+        target = f"{target_dir}/{source.name}"
+        print(f"Uploading {source.relative_to(REPO_ROOT)} to {target} ...")
+        ws.workspace.upload(
+            path=target,
+            content=source.read_bytes(),
+            format=ImportFormat.RAW,
+            overwrite=True,
+        )
+    print(
+        f"Co-uploaded {len(model_files)} Gold SQL model(s) under "
+        f"{target_dir}/"
+    )
 
 
 def _submit_demo_job(
@@ -356,7 +409,7 @@ def main() -> int:
         default="main",
         help="Branch passed to the demo's git_branch widget. Drives BOTH "
              "(a) ``pip install git+https://github.com/databrickslabs/"
-             "dlt-meta.git@<branch>`` when --install-source=git_branch, "
+             "sdp-meta.git@<branch>`` when --install-source=git_branch, "
              "AND (b) where the demo fetches sample CSVs and onboarding "
              "templates from raw.githubusercontent.com (always — even "
              "when installing from a wheel).",
@@ -379,7 +432,7 @@ def main() -> int:
         "--pypi-version",
         default="",
         help="Optional version pin when --install-source=pypi (e.g. "
-             "``0.1.0``). Leave blank to install the latest published "
+             "``0.2.0``). Leave blank to install the latest published "
              "``databricks-labs-sdp-meta`` release.",
     )
     parser.add_argument(
@@ -433,7 +486,7 @@ def main() -> int:
         default="dbdatagen",
         choices=["dbdatagen", "github"],
         help="Demo data-source widget. 'github' downloads deterministic "
-             "CSVs from the dlt-meta repo (recommended for CI smoke). "
+             "CSVs from the sdp-meta repo (recommended for CI smoke). "
              "'dbdatagen' generates random synthetic data (interactive "
              "demos only — counts vary run-to-run).",
     )
@@ -442,6 +495,37 @@ def main() -> int:
         default="json",
         choices=["json", "yml"],
         help="Demo onboarding-format widget.",
+    )
+    parser.add_argument(
+        "--quality-engine",
+        default="legacy",
+        choices=["legacy", "lakeflow", "dqx"],
+        help="Bronze quality implementation demonstrated by the main "
+             "customers, transactions, products, and stores feeds. "
+             "'legacy' preserves the original DQE behavior; 'lakeflow' "
+             "uses SDP-META's built-in engine; 'dqx' installs the compatible "
+             "Databricks Labs DQX dependency declared by the SDP-META wheel.",
+    )
+    parser.add_argument(
+        "--dqx-output-mode",
+        default="annotate",
+        choices=["annotate", "quarantine"],
+        help="DQX Bronze output mode (ignored for other engines). "
+             "'annotate' requires annotation support in the installed SDP-META "
+             "build; use 'quarantine' with older DQX-capable builds.",
+    )
+    parser.add_argument(
+        "--gold-enabled",
+        default="true",
+        choices=["true", "false"],
+        help="Run both native SDP SQL Gold stages (default: true): "
+             "integrated Gold over Silver and a standalone Gold bundle over a seeded UC table.",
+    )
+    parser.add_argument(
+        "--gold-only",
+        action="store_true",
+        help="Run the standalone Gold customer walkthrough instead of the full demo. "
+             "Requires a local wheel build or --install-source whl_file.",
     )
     parser.add_argument(
         "--validate-counts",
@@ -456,20 +540,20 @@ def main() -> int:
         "--cleanup",
         default="false",
         choices=["true", "false"],
-        help="Demo cleanup widget. When 'true', the demo's final cell "
-             "drops every per-run resource it created -- pipelines, "
-             "runner notebooks, and per-run schemas (bronze, silver, "
-             "pipeline target, config volume). The user-supplied UC "
-             "catalog is intentionally preserved (it's shared across "
-             "runs). Default 'false' so interactive runs leave tables "
-             "available for inspection. Set to 'true' for CI / smoke "
-             "runs that need to leave the workspace clean.",
+        help="When 'true', clean up verified per-run resources while preserving the UC catalog. "
+             "The Gold-only notebook also attempts cleanup after failed stages. "
+             "Default 'false' leaves resources available for inspection.",
+    )
+    parser.add_argument(
+        "--cleanup-only",
+        action="store_true",
+        help="Retry Gold-only cleanup without deploying. Supply the original catalog, demo schema, wheel and profile.",
     )
     parser.add_argument(
         "--timeout-minutes",
         type=int,
         default=90,
-        help="Job-completion timeout. The demo runs 3+ pipelines "
+        help="Job-completion timeout. The demo runs multiple pipelines "
              "end-to-end on serverless; 90 minutes covers a cold "
              "workspace with margin. Bump for slower clouds/regions.",
     )
@@ -486,6 +570,10 @@ def main() -> int:
         validate_uc_identifier(
             args.uc_schema_name, kind="--uc-schema-name"
         )
+    if args.gold_only and not args.build_and_upload_whl and args.install_source != "whl_file":
+        parser.error("--gold-only requires --build-and-upload-whl or --install-source whl_file --whl-file-path ...")
+    if args.cleanup_only and (not args.gold_only or not args.uc_schema_name or args.build_and_upload_whl):
+        parser.error("--cleanup-only requires --gold-only, the original --uc-schema-name and an existing wheel path")
     if args.install_source == "whl_file" and not args.whl_file_path \
             and not args.build_and_upload_whl:
         raise SystemExit(
@@ -525,11 +613,10 @@ def main() -> int:
     # *when* the run was launched), the target catalog (identifies
     # *where* it ran), and the per-run uuid suffix (guarantees
     # uniqueness even if two launches share the same second + catalog).
-    # Example: ``sdp-meta-demo-20260427T201112Z-ravi_dlt_meta_uc-a2b35bc8aa93``
+    # Example: ``sdp-meta-demo-20260427T201112Z-sdp_meta_uc-a2b35bc8aa93``
     launch_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_name = (
-        f"sdp-meta-demo-{launch_ts}-{args.uc_catalog_name}-{run_id}"
-    )
+    demo_name = "sdp-meta-gold-only" if args.gold_only else "sdp-meta-demo"
+    run_name = f"{demo_name}-{launch_ts}-{args.uc_catalog_name}-{run_id}"
     # The schema the demo writes to is intentionally distinct from the
     # schema the optional wheel volume lives under (see the schema/volume
     # check above). When --build-and-upload-whl is set,
@@ -556,9 +643,8 @@ def main() -> int:
     # finds the conf files we co-upload below at
     # ``.../<run-id>/demo/conf/{fmt}/sample_onboarding.{ext}``.
     repo_root_ws = f"/Users/{me}/sdp_meta_demo_runs/{run_id}"
-    target_notebook_path = (
-        f"{repo_root_ws}/demo/SDP_META_INTERACTIVE_DEMO"
-    )
+    notebook_name = GOLD_ONLY_NOTEBOOK_SRC.stem if args.gold_only else DEMO_NOTEBOOK_SRC.stem
+    target_notebook_path = f"{repo_root_ws}/demo/{notebook_name}"
 
     # Optional STAGE 0: build + upload the wheel before submitting the
     # job. We resolve install_source / whl_file_path AFTER this so the
@@ -589,8 +675,12 @@ def main() -> int:
         install_source = "whl_file"
         print(f"Wheel uploaded to: {whl_file_path}")
 
-    _upload_demo_notebook(ws, target_notebook_path)
-    _upload_demo_conf(ws, repo_root_ws)
+    if args.gold_only:
+        _upload_gold_only_notebook(ws, target_notebook_path)
+    else:
+        _upload_demo_notebook(ws, target_notebook_path)
+        _upload_demo_conf(ws, repo_root_ws)
+        _upload_demo_gold_models(ws, repo_root_ws)
 
     # ``base_parameters`` map 1:1 to the widgets defined at the top of
     # SDP_META_INTERACTIVE_DEMO.py. When a notebook task launches with
@@ -604,12 +694,21 @@ def main() -> int:
         "uc_schema_name": demo_uc_schema_name,
         "data_source": args.data_source,
         "onboarding_format": args.onboarding_format,
+        "quality_engine": args.quality_engine,
+        "dqx_output_mode": args.dqx_output_mode,
+        "gold_enabled": args.gold_enabled,
         "install_source": install_source,
         "whl_file_path": whl_file_path,
         "pypi_version": args.pypi_version,
         "validate_counts": args.validate_counts,
         "cleanup": args.cleanup,
     }
+    if args.gold_only:
+        base_parameters = {
+            key: base_parameters[key]
+            for key in ("uc_catalog_name", "uc_schema_name", "whl_file_path", "cleanup")
+        }
+        base_parameters["cleanup_only"] = "true" if args.cleanup_only else "false"
     print("Demo run parameters:")
     for k, v in base_parameters.items():
         print(f"  {k}: {v!r}")

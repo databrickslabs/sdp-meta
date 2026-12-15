@@ -11,7 +11,11 @@ import pyspark.sql.types as T
 from pyspark.sql import DataFrame
 from tests.utils import SDPFrameworkTestCase
 from unittest.mock import MagicMock, patch
-from databricks.labs.sdp_meta.dataflow_spec import BronzeDataflowSpec, SilverDataflowSpec
+from databricks.labs.sdp_meta.dataflow_spec import (
+    BronzeDataflowSpec,
+    DQE_CONTRACT_VERSION,
+    SilverDataflowSpec,
+)
 
 # The legacy ``dlt`` module has been replaced by ``pyspark.pipelines`` (imported
 # as ``dp``). On the test runner we don't have a Spark version that ships
@@ -656,7 +660,6 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
     def test_dlt_write_silver(self, mock_dlt):
         mock_dlt_table = MagicMock(return_value=lambda func: func)
         mock_dlt.table = mock_dlt_table
-        DataflowPipeline.get_silver_schema = MagicMock
         silver_dataflow_spec = SilverDataflowSpec(
             **DataflowPipelineTests.silver_dataflow_spec_map
         )
@@ -702,7 +705,6 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
     @patch.object(DataflowPipeline, 'write_silver', new_callable=MagicMock)
     def test_dataflowpipeline_silver_write(self, mock_dfp):
         mock_dfp.write_bronze.return_value = None
-        DataflowPipeline.get_silver_schema = MagicMock
         silver_dataflow_spec = SilverDataflowSpec(
             **DataflowPipelineTests.silver_dataflow_spec_map
         )
@@ -718,7 +720,6 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
     @patch.object(DataflowPipeline, 'write_bronze', new_callable=MagicMock)
     def test_dataflowpipeline_bronze_write(self, mock_dfp):
         mock_dfp.write_bronze.return_value = None
-        DataflowPipeline.get_silver_schema = MagicMock
         bronze_dataflow_spec = BronzeDataflowSpec(
             **DataflowPipelineTests.bronze_dataflow_spec_map
         )
@@ -854,6 +855,163 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
             q_table_name = quarantine_target_details.get('table', '')
             expected_quarantine_table = f"{q_cl_name}{q_db}.{q_table_name}"
             self.assertEqual(quarantine_kwargs["name"], expected_quarantine_table)
+
+    @patch('databricks.labs.sdp_meta.dataflow_pipeline.dp')
+    def test_quarantine_only_dqe_registers_main_and_failed_rows_tables(self, mock_dlt):
+        """A quarantine-only DQE must declare both outputs (issue #496)."""
+        expectations = {"customer_id_missing": "customer_id IS NULL"}
+        spec_map = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_map["dataQualityExpectations"] = json.dumps(
+            {"expect_or_quarantine": expectations}
+        )
+        spec = BronzeDataflowSpec(**spec_map)
+        pipeline = DataflowPipeline(self.spark, spec, "customer_inputview")
+        mock_dlt.table.side_effect = lambda reader, **kwargs: reader
+        mock_dlt.expect_all_or_drop.side_effect = lambda rules: lambda reader: reader
+
+        pipeline.write_layer_with_dqe()
+
+        self.assertEqual(mock_dlt.table.call_count, 2)
+        main_call, quarantine_call = mock_dlt.table.call_args_list
+        self.assertEqual(main_call.kwargs["name"], "bronze.customer")
+        self.assertEqual(quarantine_call.kwargs["name"], "bronze.customer_dqe")
+        mock_dlt.expect_all_or_drop.assert_called_once_with(expectations)
+        self.assertEqual(main_call.args[0], pipeline.write_to_delta)
+
+    @patch('databricks.labs.sdp_meta.dataflow_pipeline.dp')
+    def test_empty_expect_with_quarantine_still_registers_main_table(self, mock_dlt):
+        """``{"expect": {}, "expect_or_quarantine": {...}}`` must still declare
+        the main table next to the quarantine table (PR #513 review)."""
+        expectations = {"customer_id_missing": "customer_id IS NULL"}
+        spec_map = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_map["dataQualityExpectations"] = json.dumps(
+            {"expect": {}, "expect_or_quarantine": expectations}
+        )
+        spec = BronzeDataflowSpec(**spec_map)
+        pipeline = DataflowPipeline(self.spark, spec, "customer_inputview")
+        mock_dlt.table.side_effect = lambda reader, **kwargs: reader
+        mock_dlt.expect_all_or_drop.side_effect = lambda rules: lambda reader: reader
+
+        pipeline.write_layer_with_dqe()
+
+        self.assertEqual(mock_dlt.table.call_count, 2)
+        main_call, quarantine_call = mock_dlt.table.call_args_list
+        self.assertEqual(main_call.kwargs["name"], "bronze.customer")
+        self.assertEqual(quarantine_call.kwargs["name"], "bronze.customer_dqe")
+
+    @patch('databricks.labs.sdp_meta.dataflow_pipeline.dp')
+    def test_legacy_quarantine_only_declares_main_and_quarantine(self, mock_dp):
+        """Strict-contract quarantine-only rules declare both output tables."""
+        mock_dp.table.side_effect = lambda func, **kwargs: func
+        mock_dp.expect_all_or_drop.side_effect = lambda rules: lambda func: func
+        rules = {"expect_or_quarantine": {"invalid_id": "id IS NULL"}}
+
+        for spec_class, spec_map, layer in (
+            (BronzeDataflowSpec, self.bronze_dataflow_spec_map, "bronze"),
+            (SilverDataflowSpec, self.silver_dataflow_spec_map, "silver"),
+        ):
+            with self.subTest(layer=layer):
+                mock_dp.reset_mock()
+                spec_values = copy.deepcopy(spec_map)
+                spec_values["dataQualityExpectations"] = json.dumps(rules)
+                spec_values["cdcApplyChanges"] = None
+                spec_values["dqeContract"] = DQE_CONTRACT_VERSION
+                spec_values["quarantineTargetDetails"] = {
+                    "database": f"{layer}_quarantine",
+                    "table": "invalid_rows",
+                }
+                spec = spec_class(**spec_values)
+                pipeline = DataflowPipeline(
+                    self.spark, spec, f"{spec.targetDetails['table']}_inputview"
+                )
+
+                pipeline.write_layer_with_dqe()
+
+                self.assertEqual(mock_dp.table.call_count, 2)
+                declared_names = [
+                    call.kwargs["name"] for call in mock_dp.table.call_args_list
+                ]
+                self.assertEqual(
+                    declared_names,
+                    [
+                        pipeline._get_target_table_info()[1],
+                        f"{layer}_quarantine.invalid_rows",
+                    ],
+                )
+                mock_dp.expect_all_or_drop.assert_called_once_with(
+                    rules["expect_or_quarantine"]
+                )
+
+    @patch.object(DataflowPipeline, "cdc_apply_changes")
+    @patch('databricks.labs.sdp_meta.dataflow_pipeline.dp')
+    def test_legacy_cdc_with_quarantine_keeps_cdc_main_and_quarantine(
+        self, mock_dp, mock_cdc_apply_changes
+    ):
+        """Legacy CDC owns the main target while quarantine remains separate."""
+        mock_dp.table.side_effect = lambda func, **kwargs: func
+        mock_dp.expect_all_or_drop.side_effect = lambda rules: lambda func: func
+        spec_values = copy.deepcopy(self.bronze_dataflow_spec_map)
+        rules = {"expect_or_quarantine": {"invalid_id": "id IS NULL"}}
+        spec_values["dataQualityExpectations"] = json.dumps(rules)
+        spec_values["cdcApplyChanges"] = json.dumps(self.silver_cdc_apply_changes)
+        spec_values["quarantineTargetDetails"] = {
+            "database": "bronze_quarantine",
+            "table": "invalid_rows",
+        }
+        spec = BronzeDataflowSpec(**spec_values)
+        pipeline = DataflowPipeline(
+            self.spark, spec, f"{spec.targetDetails['table']}_inputview"
+        )
+
+        pipeline.write_layer_with_dqe()
+
+        mock_cdc_apply_changes.assert_called_once_with()
+        mock_dp.table.assert_called_once()
+        self.assertEqual(
+            mock_dp.table.call_args.kwargs["name"],
+            "bronze_quarantine.invalid_rows",
+        )
+
+    @patch('databricks.labs.sdp_meta.dataflow_pipeline.dp')
+    def test_legacy_missing_quarantine_table_preserves_main_output(self, mock_dp):
+        """A missing legacy quarantine table never prevents the main output."""
+        mock_dp.table.side_effect = lambda func, **kwargs: func
+        for spec_class, spec_map, layer in (
+            (BronzeDataflowSpec, self.bronze_dataflow_spec_map, "bronze"),
+            (SilverDataflowSpec, self.silver_dataflow_spec_map, "silver"),
+        ):
+            for contract in (None, DQE_CONTRACT_VERSION):
+                for target in ({}, {"table": None}, {"table": ""}, {"table": " "}):
+                    with self.subTest(layer=layer, contract=contract, target=target):
+                        mock_dp.reset_mock()
+                        spec_values = copy.deepcopy(spec_map)
+                        spec_values.update(
+                            dataQualityExpectations=json.dumps(
+                                {"expect_or_quarantine": {"invalid_id": "id IS NULL"}}
+                            ),
+                            cdcApplyChanges=None,
+                            dqeContract=contract,
+                            quarantineTargetDetails=target,
+                        )
+                        spec = spec_class(**spec_values)
+                        pipeline = DataflowPipeline(self.spark, spec, "inputview")
+
+                        with self.assertLogs("databricks.labs.sdp_meta", level="ERROR") as logged:
+                            pipeline.write_layer_with_dqe()
+                        self.assertIn(f"{layer}_quarantine_table is missing or empty", logged.output[0])
+                        mock_dp.table.assert_called_once()
+                        self.assertEqual(mock_dp.table.call_args.args[0], pipeline.write_to_delta)
+                        mock_dp.expect_all_or_drop.assert_not_called()
+
+    def test_legacy_inverse_quarantine_predicate_routing(self):
+        """Legacy quarantine predicates continue to describe invalid rows."""
+        rows = self.spark.createDataFrame([(1,), (None,)], "id int")
+        invalid = rows.filter(expr("id IS NULL")).collect()
+        main = rows.collect()
+
+        self.assertEqual(len(main), 2)
+        self.assertEqual(len(invalid), 1)
+        self.assertIsNone(invalid[0]["id"])
 
     @patch.object(DataflowPipeline, 'get_silver_schema', new_callable=MagicMock)
     @patch('databricks.labs.sdp_meta.dataflow_pipeline.dp')
@@ -1008,9 +1166,24 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
         mock_create_auto_cdc_flow = MagicMock(return_value=None)
         mock_dlt.create_auto_cdc_flow = mock_create_auto_cdc_flow
         onboarding_params_map = copy.deepcopy(self.onboarding_bronze_silver_params_map)
-        onboarding_params_map['onboarding_file_path'] = self.onboarding_json_v7_file
-        o_dfs = OnboardDataflowspec(self.spark, onboarding_params_map)
-        o_dfs.onboard_bronze_dataflow_spec()
+        with open(self.onboarding_json_v7_file, encoding="utf-8") as handle:
+            legacy_rows = json.load(handle)
+        legacy_rows = [
+            row for row in legacy_rows if row["data_flow_id"] == "100"
+        ]
+        legacy_rows[0]["bronze_database_quarantine_dev"] = "bronze"
+        legacy_rows[0]["bronze_quarantine_table"] = "customers_quarantine"
+        legacy_rows[0]["bronze_quarantine_table_path_dev"] = (
+            "tests/resources/data/bronze/customers_quarantine"
+        )
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", encoding="utf-8"
+        ) as filtered:
+            json.dump(legacy_rows, filtered)
+            filtered.flush()
+            onboarding_params_map['onboarding_file_path'] = filtered.name
+            o_dfs = OnboardDataflowspec(self.spark, onboarding_params_map)
+            o_dfs.onboard_bronze_dataflow_spec()
         bronze_dataflowSpec_df = self.spark.read.format("delta").load(
             self.onboarding_bronze_silver_params_map['bronze_dataflowspec_path']
         )
@@ -1200,6 +1373,46 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
         bronze_dataflowSpec_df.appendFlows = None
         with self.assertRaises(Exception):
             pipeline = DataflowPipeline(self.spark, bronze_dataflowSpec_df, view_name, None)
+
+    @patch('databricks.labs.sdp_meta.dataflow_pipeline.dp')
+    def test_read_append_flows_applies_custom_transform(self, mock_dlt):
+        captured = {}
+        mock_dlt.temporary_view.side_effect = (
+            lambda view_factory, **kwargs: captured.setdefault(
+                kwargs["name"], view_factory
+            )
+        )
+        spec_map = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_map["appendFlows"] = json.dumps([{
+            "name": "customers_append",
+            "create_streaming_table": False,
+            "source_format": "cloudFiles",
+            "source_details": {"path": "/tmp/customers_append"},
+        }])
+        spec = BronzeDataflowSpec(**spec_map)
+        transformed_df = MagicMock()
+        custom_transform = MagicMock(return_value=transformed_df)
+        pipeline = DataflowPipeline(
+            self.spark,
+            spec,
+            "customers_inputview",
+            custom_transform_func=custom_transform,
+        )
+        append_df = MagicMock()
+
+        def read_append_source():
+            return append_df
+
+        with patch(
+            "databricks.labs.sdp_meta.dataflow_pipeline.PipelineReaders"
+        ) as readers:
+            readers.return_value.read_dlt_cloud_files = read_append_source
+            pipeline.read_append_flows()
+
+        result = captured["customers_append_view"]()
+
+        custom_transform.assert_called_once_with(append_df, spec)
+        self.assertIs(result, transformed_df)
 
     def test_get_dq_expectations_with_expect_all(self):
         onboarding_params_map = copy.deepcopy(self.onboarding_bronze_silver_params_map)
@@ -1522,6 +1735,257 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
         pipeline.write_bronze()
         assert mock_write_layer_with_dqe.called
 
+    @patch.object(DataflowPipeline, "write_layer_with_quality_engine")
+    def test_write_bronze_dispatches_quality_config(self, mock_quality_writer):
+        """qualityConfig selects the new writer before legacy topology branches."""
+        spec_values = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_values["dataQualityExpectations"] = None
+        spec_values["cdcApplyChanges"] = None
+        spec_values["qualityConfig"] = json.dumps({"engine": "lakeflow"})
+        spec = BronzeDataflowSpec(**spec_values)
+        pipeline = DataflowPipeline(
+            self.spark, spec, f"{spec.targetDetails['table']}_inputview"
+        )
+
+        pipeline.write_bronze()
+
+        mock_quality_writer.assert_called_once_with()
+
+    def test_quality_preflight_allows_annotation_without_quarantine(self):
+        from databricks.labs.sdp_meta.quality.validation import build_plugin_quality_config
+
+        spec_values = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_values.update(
+            dataQualityExpectations=None, cdcApplyChanges=None, quarantineTargetDetails={}
+        )
+        plugin = MagicMock()
+        plugin.plugin_package = "databricks-labs-sdp-meta"
+        plugin.plugin_version = "0.2.0"
+        plugin.engine_version = "0.17.2"
+        plugin.diagnostic_schema_fingerprint = None
+        plugin.reserved_columns.return_value = ["_errors", "_warnings", "_dq_info"]
+        config = build_plugin_quality_config(
+            engine="dqx",
+            plugin=plugin,
+            rules_path="/Volumes/config/customers.yml",
+            raw_text="[]",
+            document=[],
+            normalized_rules=[],
+            analysis_required=False,
+            target_details=spec_values["targetDetails"],
+            quarantine_target_details={},
+            engine_options={"output_mode": "annotate"},
+        )
+        spec_values["qualityConfig"] = json.dumps(config)
+        pipeline = DataflowPipeline(self.spark, BronzeDataflowSpec(**spec_values), "customers_input")
+        pipeline._validate_quality_preflight()
+
+        config["engine_options"]["output_mode"] = "quarantine"
+        pipeline.dataflowSpec.qualityConfig = json.dumps(config)
+        with self.assertRaisesRegex(ValueError, "requires complete quarantineTargetDetails"):
+            pipeline._validate_quality_preflight()
+
+    @patch("databricks.labs.sdp_meta.dataflow_pipeline.DLTSinkWriter")
+    def test_quality_preflight_rejects_mixed_config_before_sinks(
+        self, mock_sink_writer
+    ):
+        """Hand-edited mixed rows fail before any sink or table declaration."""
+        spec_values = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_values["qualityConfig"] = json.dumps({"engine": "lakeflow"})
+        spec_values["sinks"] = json.dumps([{"name": "audit"}])
+        spec = BronzeDataflowSpec(**spec_values)
+        pipeline = DataflowPipeline(
+            self.spark, spec, f"{spec.targetDetails['table']}_inputview"
+        )
+
+        with self.assertRaisesRegex(
+            ValueError, "cannot combine qualityConfig with dataQualityExpectations"
+        ):
+            pipeline.write()
+
+        mock_sink_writer.assert_not_called()
+
+    @patch("databricks.labs.sdp_meta.dataflow_pipeline.DLTSinkWriter")
+    @patch.object(DataflowPipeline, "write_bronze")
+    def test_quality_sinks_consume_main_output(
+        self, mock_write_bronze, mock_sink_writer
+    ):
+        spec_values = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_values["dataQualityExpectations"] = None
+        spec_values["cdcApplyChanges"] = None
+        spec_values["qualityConfig"] = json.dumps({"engine": "lakeflow"})
+        spec_values["sinks"] = json.dumps([{"name": "audit"}])
+        spec = BronzeDataflowSpec(**spec_values)
+        pipeline = DataflowPipeline(
+            self.spark, spec, f"{spec.targetDetails['table']}_inputview"
+        )
+        sink = MagicMock()
+
+        with (
+            patch.object(pipeline, "_validate_quality_preflight"),
+            patch.object(
+                DataflowSpecUtils,
+                "get_sinks",
+                return_value=[sink],
+            ),
+        ):
+            pipeline.write()
+
+        mock_write_bronze.assert_called_once_with()
+        mock_sink_writer.assert_called_once_with(
+            self.spark,
+            sink,
+            pipeline._get_target_table_info()[1],
+        )
+        mock_sink_writer.return_value.write_to_sink.assert_called_once_with()
+
+    @patch("databricks.labs.sdp_meta.dataflow_pipeline.DLTSinkWriter")
+    @patch.object(DataflowPipeline, "write_bronze")
+    def test_dqx_annotation_sinks_consume_main_without_diagnostics(self, mock_write_bronze, mock_sink_writer):
+        spec_values = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_values.update(
+            dataQualityExpectations=None,
+            cdcApplyChanges=None,
+            qualityConfig=json.dumps({"engine": "dqx", "engine_options": {"output_mode": "annotate"}}),
+            sinks=json.dumps([{"name": "audit"}]),
+        )
+        pipeline = DataflowPipeline(self.spark, BronzeDataflowSpec(**spec_values), "input_view")
+        sink = MagicMock()
+        with (
+            patch.object(pipeline, "_validate_quality_preflight"),
+            patch.object(DataflowSpecUtils, "get_sinks", return_value=[sink]),
+        ):
+            pipeline.write()
+        mock_write_bronze.assert_called_once_with()
+        mock_sink_writer.assert_called_once_with(
+            self.spark, sink, pipeline._get_target_table_info()[1],
+            drop_columns=("_errors", "_warnings", "_dq_info"),
+        )
+
+    def test_quality_preflight_rejects_unsupported_topologies(self):
+        """Persisted new-engine rows cannot bypass source-mode restrictions."""
+        scenarios = {
+            "cdcApplyChanges": "{}",
+            "cdcApplyChangesFlows": "{}",
+            "applyChangesFromSnapshot": "{}",
+            "appendFlows": "[]",
+        }
+        for field, value in scenarios.items():
+            with self.subTest(field=field):
+                spec_values = copy.deepcopy(self.bronze_dataflow_spec_map)
+                spec_values["dataQualityExpectations"] = None
+                spec_values["cdcApplyChanges"] = None
+                spec_values["qualityConfig"] = json.dumps({"engine": "lakeflow"})
+                spec = BronzeDataflowSpec(**spec_values)
+                pipeline = DataflowPipeline(
+                    self.spark, spec, f"{spec.targetDetails['table']}_inputview"
+                )
+                setattr(pipeline.dataflowSpec, field, value)
+
+                with patch(
+                    "databricks.labs.sdp_meta.quality.validation."
+                    "validate_runtime_quality_config"
+                ):
+                    with self.assertRaisesRegex(ValueError, field):
+                        pipeline._validate_quality_preflight()
+
+    def test_quality_preflight_rejects_silver_snapshot_source(self):
+        spec_values = copy.deepcopy(self.silver_dataflow_spec_map)
+        spec_values["dataQualityExpectations"] = None
+        spec_values["qualityConfig"] = json.dumps({"engine": "lakeflow"})
+        spec_values["sourceFormat"] = "snapshot"
+        spec = SilverDataflowSpec(**spec_values)
+        pipeline = DataflowPipeline(
+            self.spark, spec, f"{spec.targetDetails['table']}_inputview"
+        )
+
+        with patch(
+            "databricks.labs.sdp_meta.quality.validation."
+            "validate_runtime_quality_config"
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "snapshot sourceFormat"
+            ):
+                pipeline._validate_quality_preflight()
+
+    def test_quality_preflight_rejects_incomplete_quarantine_target(self):
+        """New engines always require a complete quarantine output target."""
+        self.spark.conf.set("spark.databricks.unityCatalog.enabled", "False")
+        spec_values = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_values["dataQualityExpectations"] = None
+        spec_values["cdcApplyChanges"] = None
+        spec_values["qualityConfig"] = json.dumps({"engine": "lakeflow"})
+        spec_values["quarantineTargetDetails"] = {
+            "database": "bronze_quarantine",
+            "table": "",
+            "path": "",
+        }
+        spec = BronzeDataflowSpec(**spec_values)
+        pipeline = DataflowPipeline(
+            self.spark, spec, f"{spec.targetDetails['table']}_inputview"
+        )
+
+        with patch(
+            "databricks.labs.sdp_meta.quality.validation."
+            "validate_runtime_quality_config"
+        ):
+            with self.assertRaisesRegex(
+                ValueError, r"missing: table, path"
+            ):
+                pipeline._validate_quality_preflight()
+
+    def test_quality_preflight_rejects_pending_full_refresh_migration(self):
+        spec_values = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_values["dataQualityExpectations"] = None
+        spec_values["cdcApplyChanges"] = None
+        spec_values["qualityConfig"] = json.dumps({
+            "engine": "lakeflow",
+            "migration": "full_refresh",
+        })
+        spec = BronzeDataflowSpec(**spec_values)
+        pipeline = DataflowPipeline(
+            self.spark, spec, f"{spec.targetDetails['table']}_inputview"
+        )
+
+        with patch(
+            "databricks.labs.sdp_meta.quality.validation."
+            "validate_runtime_quality_config"
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "pending quality migration"
+            ):
+                pipeline._validate_quality_preflight()
+
+    def test_quality_preflight_rejects_snapshot_target_divergence(self):
+        """Runtime output targets must match the immutable snapshot."""
+        spec_values = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_values["dataQualityExpectations"] = None
+        spec_values["cdcApplyChanges"] = None
+        snapshot_quarantine = dict(
+            spec_values["quarantineTargetDetails"]
+        )
+        snapshot_quarantine["table"] = "different_quarantine"
+        spec_values["qualityConfig"] = json.dumps({
+            "engine": "lakeflow",
+            "output_targets": {
+                "main": dict(spec_values["targetDetails"]),
+                "quarantine": snapshot_quarantine,
+            },
+        })
+        spec = BronzeDataflowSpec(**spec_values)
+        pipeline = DataflowPipeline(
+            self.spark, spec, f"{spec.targetDetails['table']}_inputview"
+        )
+
+        with patch(
+            "databricks.labs.sdp_meta.quality.validation."
+            "validate_runtime_quality_config"
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "immutable qualityConfig snapshot: quarantine"
+            ):
+                pipeline._validate_quality_preflight()
+
     @patch.object(DataflowPipeline, 'cdc_apply_changes', return_value=None)
     def test_write_bronze_cdc_apply_changes(self, mock_cdc_apply_changes):
         """Test write_bronze with CDC apply changes."""
@@ -1801,18 +2265,46 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
         self.assertTrue(pipeline.next_snapshot_and_version_from_source_view)
 
     def test_is_create_view_with_next_snapshot_and_version(self):
-        """Test is_create_view when next_snapshot_and_version is provided."""
+        """Test snapshot specs use the callback instead of creating a view."""
         def mock_next_snapshot():
             return {}
 
         bronze_spec_map = copy.deepcopy(DataflowPipelineTests.bronze_dataflow_spec_map)
+        bronze_spec_map["sourceFormat"] = "snapshot"
         bronze_dataflow_spec = BronzeDataflowSpec(**bronze_spec_map)
 
         pipeline = DataflowPipeline(self.spark, bronze_dataflow_spec, "test_view", None, None, mock_next_snapshot)
 
-        # Should return False when next_snapshot_and_version is provided
         result = pipeline.is_create_view()
         self.assertFalse(result)
+
+    @patch('databricks.labs.sdp_meta.dataflow_pipeline.dp')
+    def test_snapshot_callback_does_not_skip_non_snapshot_view(self, mock_dp):
+        """Test a layer-level snapshot callback does not suppress other input views."""
+        next_snapshot_and_version = MagicMock()
+        snapshot_spec_map = copy.deepcopy(DataflowPipelineTests.bronze_dataflow_spec_map)
+        snapshot_spec_map["sourceFormat"] = "snapshot"
+        snapshot_spec = BronzeDataflowSpec(**snapshot_spec_map)
+
+        cloudfiles_spec_map = copy.deepcopy(DataflowPipelineTests.bronze_dataflow_spec_map)
+        cloudfiles_spec_map["sourceFormat"] = "cloudFiles"
+        cloudfiles_spec_map["targetDetails"]["table"] = "cloudfiles_customer"
+        cloudfiles_spec = BronzeDataflowSpec(**cloudfiles_spec_map)
+
+        snapshot_pipeline = DataflowPipeline(
+            self.spark, snapshot_spec, "snapshot_inputview",
+            next_snapshot_and_version=next_snapshot_and_version,
+        )
+        cloudfiles_pipeline = DataflowPipeline(
+            self.spark, cloudfiles_spec, "cloudfiles_inputview",
+            next_snapshot_and_version=next_snapshot_and_version,
+        )
+
+        snapshot_pipeline.read()
+        cloudfiles_pipeline.read()
+
+        mock_dp.temporary_view.assert_called_once()
+        self.assertEqual(mock_dp.temporary_view.call_args.kwargs["name"], "cloudfiles_inputview")
 
     def test_apply_where_clause_empty(self):
         """Test __apply_where_clause with empty where clause."""
@@ -2437,6 +2929,72 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
         self.assertIn("maxFilesPerTrigger", reader_opts)
         self.assertEqual(reader_opts["maxFilesPerTrigger"], "1")
 
+    def _mock_source_reader_pipeline(self, *, uc_enabled):
+        bronze_spec_map = copy.deepcopy(
+            DataflowPipelineTests.bronze_dataflow_spec_map
+        )
+        pipeline = DataflowPipeline(
+            self.spark,
+            BronzeDataflowSpec(**bronze_spec_map),
+            "test_view",
+        )
+        pipeline.uc_enabled = uc_enabled
+        pipeline._get_source_table_info = MagicMock(return_value=(
+            "main.raw.events",
+            {"path": "/tmp/events"},
+        ))
+        pipeline._get_reader_config_options = MagicMock(
+            return_value={"ignoreDeletes": "true"}
+        )
+        reader = MagicMock()
+        pipeline._create_dataframe_reader = MagicMock(return_value=reader)
+        return pipeline, reader
+
+    def test_read_from_source_snapshot_uses_uc_table(self):
+        pipeline, reader = self._mock_source_reader_pipeline(uc_enabled=True)
+        expected = object()
+        reader.table.return_value = expected
+
+        result = pipeline._read_from_source("snapshot")
+
+        self.assertIs(result, expected)
+        reader.table.assert_called_once_with("main.raw.events")
+        reader.load.assert_not_called()
+
+    def test_read_from_source_snapshot_uses_delta_path_without_uc(self):
+        pipeline, reader = self._mock_source_reader_pipeline(uc_enabled=False)
+        expected = object()
+        reader.load.return_value = expected
+
+        result = pipeline._read_from_source("snapshot")
+
+        self.assertIs(result, expected)
+        reader.load.assert_called_once_with(path="/tmp/events", format="delta")
+        reader.table.assert_not_called()
+
+    def test_read_from_source_streaming_uses_uc_table(self):
+        pipeline, reader = self._mock_source_reader_pipeline(uc_enabled=True)
+        expected = object()
+        reader.table.return_value = expected
+
+        result = pipeline._read_from_source("delta", is_streaming=True)
+
+        self.assertIs(result, expected)
+        reader.table.assert_called_once_with("main.raw.events")
+
+    def test_read_from_source_batch_uses_path_without_uc(self):
+        pipeline, reader = self._mock_source_reader_pipeline(uc_enabled=False)
+        expected = object()
+        reader.load.return_value = expected
+
+        result = pipeline._read_from_source("delta", is_streaming=False)
+
+        self.assertIs(result, expected)
+        pipeline._create_dataframe_reader.assert_called_once_with(
+            False, {"ignoreDeletes": "true"}
+        )
+        reader.load.assert_called_once_with(path="/tmp/events", format="delta")
+
     def test_create_dataframe_reader_with_options(self):
         """Test _create_dataframe_reader with various options."""
         bronze_dataflow_spec = BronzeDataflowSpec(**DataflowPipelineTests.bronze_dataflow_spec_map)
@@ -2726,6 +3284,21 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
         self._assert_main_table_row_filter(mock_dlt, spec, self.ROW_FILTER_REGION)
 
     @patch('databricks.labs.sdp_meta.dataflow_pipeline.dp')
+    def test_write_layer_with_dqe_empty_expect_still_declares_main_table(self, mock_dlt):
+        """An empty ``expect`` dict must not skip the main table declaration
+        or raise UnboundLocalError when an expect_or_fail family is present."""
+        mock_dlt.expect_all = MagicMock(return_value=lambda func: func)
+        mock_dlt.expect_all_or_drop = MagicMock(return_value=lambda func: func)
+        mock_dlt.expect_all_or_fail = MagicMock(return_value=lambda func: func)
+        mock_dlt.table = MagicMock(return_value=lambda func: func)
+
+        pipeline, spec = self._build_dqe_pipeline(
+            {"expect": {}, "expect_or_fail": {"valid_id": "id IS NOT NULL"}}
+        )
+        pipeline.write_layer_with_dqe()
+        self._assert_main_table_row_filter(mock_dlt, spec, self.ROW_FILTER_REGION)
+
+    @patch('databricks.labs.sdp_meta.dataflow_pipeline.dp')
     def test_write_layer_with_dqe_expect_all_or_drop_passes_row_filter(self, mock_dlt):
         """`expect_all_or_drop` branch (when expect_all and expect_all_or_fail
         are both absent) constructs dp.table itself and passes row_filter through."""
@@ -3003,6 +3576,66 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
         self.assertEqual(mock_dp.create_streaming_table.call_count, 1)
         self.assertEqual(mock_dp.create_auto_cdc_flow.call_count, 2)
         mock_dp.table.assert_not_called()
+
+    @patch("databricks.labs.sdp_meta.dataflow_pipeline.dp")
+    def test_cdc_apply_changes_flows_supports_non_quarantine_expectations(
+        self, mock_dp
+    ):
+        """Multi-source CDC delegates supported DQE actions to its target table."""
+        mock_dp.create_streaming_table = MagicMock()
+        mock_dp.create_auto_cdc_flow = MagicMock()
+        mock_dp.table = MagicMock(return_value=lambda func: func)
+        expectations = json.dumps(
+            {"expect_or_drop": {"amount_non_negative": "amount >= 0"}}
+        )
+        cases = (
+            ("bronze", BronzeDataflowSpec, self.bronze_dataflow_spec_map),
+            ("silver", SilverDataflowSpec, self.silver_dataflow_spec_map),
+        )
+
+        for layer, spec_type, spec_map in cases:
+            with self.subTest(layer=layer):
+                payload = copy.deepcopy(spec_map)
+                payload["cdcApplyChanges"] = None
+                payload["cdcApplyChangesFlows"] = self._bronze_cdc_flows_payload()
+                payload["dataQualityExpectations"] = expectations
+                spec = spec_type(**payload)
+                pipeline = DataflowPipeline(
+                    self.spark,
+                    spec,
+                    f"{spec.targetDetails['table']}_inputview",
+                    None,
+                )
+
+                pipeline.write_layer_table()
+
+                self.assertEqual(mock_dp.create_streaming_table.call_count, 1)
+                self.assertEqual(mock_dp.create_auto_cdc_flow.call_count, 2)
+                self.assertEqual(
+                    mock_dp.create_streaming_table.call_args.kwargs[
+                        "expect_all_or_drop"
+                    ],
+                    {"amount_non_negative": "amount >= 0"},
+                )
+                mock_dp.table.assert_not_called()
+                mock_dp.reset_mock()
+
+    def test_cdc_apply_changes_flows_rejects_quarantine_expectations(self):
+        """Multi-source CDC must fail clearly until quarantine routing exists."""
+        payload = copy.deepcopy(self.bronze_dataflow_spec_map)
+        payload["cdcApplyChanges"] = None
+        payload["cdcApplyChangesFlows"] = self._bronze_cdc_flows_payload()
+        payload["dataQualityExpectations"] = json.dumps(
+            {"expect_or_quarantine": {"amount_non_negative": "amount >= 0"}}
+        )
+
+        with self.assertRaisesRegex(ValueError, "does not support expect_or_quarantine"):
+            DataflowPipeline(
+                self.spark,
+                BronzeDataflowSpec(**payload),
+                "customer_inputview",
+                None,
+            )
 
     # ------------------------------------------------------------------
     # row_filter coverage on multi-source CDC + snapshot CDC paths

@@ -1,5 +1,6 @@
-# All knobs for the {{.bundle_name}} sdp-meta bundle.
-# Override any of these per target in databricks.yml under `targets.<name>.variables`.
+# Bundle configuration for {{.bundle_name}}.
+# Variables may be overridden per target except gold_enabled, which records
+# immutable scaffold structure rather than acting as a deployment-time toggle.
 
 variables:
   uc_catalog_name:
@@ -18,6 +19,18 @@ variables:
     description: Schema where the silver SDP Pipeline writes its tables.
     default: {{.silver_target_schema}}
 
+  gold_enabled:
+    description: Immutable scaffold marker; do not override after bundle-init.
+    default: {{.gold_enabled}}
+
+  gold_target_schema:
+    description: Schema where the Gold SDP SQL pipeline writes materialized views.
+    default: {{.gold_target_schema}}
+
+  gold_models_path:
+    description: Relative path inside the bundle containing Gold SDP SQL models.
+    default: {{.gold_models_path}}
+
   layer:
     description: Layer to onboard. One of `bronze`, `silver`, `bronze_silver`.
     default: {{.layer}}
@@ -34,6 +47,12 @@ variables:
       data_flow_group used by the seeded flow(s) and referenced from the SDP
       pipeline `configuration` as `bronze.group` / `silver.group`.
     default: {{.dataflow_group}}
+
+  quality_migration_timeout_seconds:
+    description: |
+      Total time budget shared by the selective quarantine refresh and the
+      subsequent full pipeline update.
+    default: 10800
 
   onboarding_file_name:
     description: Filename (inside conf/) of the onboarding file uploaded with this bundle.
@@ -66,7 +85,7 @@ variables:
       monitoring App (and the workspace UI tag search) find pipelines by this
       tag, so bundle-deployed pipelines show up next to ones created by
       `sdp-meta deploy` / `deploy_ui`. Any non-empty value is enough for
-      discovery; a version string (e.g. 0.1.0) is additionally shown as the
+      discovery; a version string (e.g. 0.2.0) is additionally shown as the
       pipeline's version in the App. `databricks labs sdp-meta bundle-init`
       stamps the installed sdp-meta version here automatically; the `true`
       sentinel is the safe fallback for a raw `databricks bundle init`.

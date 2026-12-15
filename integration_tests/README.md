@@ -115,7 +115,23 @@
 
         The workflow is a minimal 3-task fan-in: `setup_sdp_meta_pipeline_spec → sdp-meta-pipeline → validate_results` (no A2 incremental step, no publish-events step). The `sdp-meta-pipeline` task runs **one** combined Lakeflow Spark Declarative Pipeline configured with `layer=bronze_silver` (groups `bronze.group=A1` and `silver.group=A1`), so all three regional bronze CDC tables AND the unified silver multi-source AUTO CDC merge execute inside a single observable DLT flow graph — matching Stage 11 of the interactive demo notebook and the standalone `demo/launch_multi_source_cdc_demo.py`. Seed data lives under [`integration_tests/resources/data/multi_source_cdc/`](resources/data/multi_source_cdc/) and the onboarding template is [`integration_tests/conf/json/multi-source-cdc-onboarding.template`](conf/json/multi-source-cdc-onboarding.template) (YAML sibling: [`conf/yml/multi-source-cdc-onboarding.template.yml`](conf/yml/multi-source-cdc-onboarding.template.yml)).
 
-    > **Tip:** any of the five sources (`cloudfiles`, `eventhub`, `kafka`, `snapshot`, `multi_source_cdc`) accepts ```--onboarding_file_format=yaml``` to run the same test against the YAML onboarding spec.
+    - 9f. Run the dedicated **Release A native quality** scenario
+        ```commandline
+        python integration_tests/run_integration_tests.py --source=quality --uc_catalog_name=<<uc catalog name>> --profile=<<DEFAULT>>
+        ```
+
+      Add `--onboarding_file_format=yaml` to exercise the equivalent YAML onboarding and rules. This scenario onboards a non-null Lakeflow `qualityConfig`, processes a deterministic eight-row input (five main, three quarantine, including `NULL` and multi-rule failures), runs the same serverless pipeline a second time to prove idempotency, and validates exact row keys plus ordered `_errors` diagnostics. It also checks native expectation failure counts when the workspace exposes pipeline event-log metrics to the workflow identity; lack of event-log access is recorded in the result artifact while content and diagnostic assertions remain mandatory.
+
+    - 9g. Run the built-in **DQX quality** scenario
+        ```commandline
+        python integration_tests/run_integration_tests.py --source=quality_dqx --uc_catalog_name=<<uc catalog name>> --profile=<<DEFAULT>>
+        ```
+
+      This scenario exercises both DQX output modes in one pipeline. Four feeds (customers, transactions, stores, and products) retain split main/quarantine outputs. A second customer flow omits quarantine configuration and verifies that all rows and diagnostics are retained in a single annotated table. Validation also checks warning-only overlap, persisted snapshots, and second-update stability.
+
+      The integration runner pins DQX `0.16.0` for regression coverage in both JSON and YAML runs. Use the [standalone DQX demo](../demo/README.md#standalone-dqx-demo) to exercise DQX `0.17.2`.
+
+    > **Tip:** any of the seven sources (`cloudfiles`, `eventhub`, `kafka`, `snapshot`, `quality`, `quality_dqx`, `multi_source_cdc`) accepts ```--onboarding_file_format=yaml``` to run the same test against the YAML onboarding spec.
 
 ### Pipeline-coupled governance tagging
 
@@ -213,14 +229,14 @@ does not require account-level governed-tag definitions or `ASSIGN`.
 
 ## Backward-compatibility upgrade test (any source → any target)
 
-`integration_tests/run_backward_compat_tests.py` is a separate orchestrator that proves a customer's existing pipeline keeps working when the wheel is swapped from `--source_version` to `--target_version`. No notebook edits, no onboarding redo, no DLT checkpoint resets.
+`integration_tests/run_backward_compat_tests.py` is a separate orchestrator that proves a customer's existing pipeline can be migrated from `--source_version` to `--target_version` without re-onboarding, changing pipeline IDs, or resetting checkpoints. Phase 2 explicitly replaces legacy runner/configuration surfaces with their canonical SDP-META equivalents.
 
-The test runs in **two phases against the same DLT pipelines** (same pipeline IDs across both phases — only the wheel path attached to each pipeline's `configuration` changes between Phase 1 and Phase 2):
+The test runs in **two phases against the same DLT pipelines**:
 
 | Phase | Wheel install spec | What runs |
 |---|---|---|
 | 1 | SOURCE main wheel only | onboard A1 → bronze A1 → silver → onboard A2 → bronze A2 → silver → validate Phase 1 row counts and persist them |
-| 2 | TARGET main wheel only (one config key, one `%pip install`, byte-for-byte the customer's source-version notebook) | drop a small new incremental seed batch → bronze → silver → validate row counts (data preserved + grew), and dataclass compatibility (SOURCE-persisted dataflowspec rows materialize through TARGET's dataclasses with new fields backfilled to defaults) |
+| 2 | TARGET main wheel with canonical runner, `sdp_meta_whl`, imports, and task package metadata | when the install surface changes, migrate the existing onboarding task to environment version 2 → migrate pipeline definitions in place → drop a small incremental seed batch → bronze → silver → validate preserved/growing data, unchanged pipeline IDs/checkpoints, and SOURCE-persisted dataflowspec compatibility → smoke-test A1 with `overwrite=False` (the append-onboarding path performs this check itself) |
 
 ### Version profiles
 
@@ -228,10 +244,10 @@ Two version-line profiles ship in [`integration_tests/version_profiles.py`](vers
 
 | Profile | Refs it owns | Distribution | Pipeline-config key | Runner notebook | Cross-namespace compatibility |
 |---|---|---|---|---|---|
-| `legacy` | `v0.0.1` … `v0.0.10`, `main` | `dlt_meta` | `dlt_meta_whl` (single) | imports `from src.*` | — |
-| `current` | `v0.1`+, `feature/sdp-meta` | `databricks_labs_sdp_meta` | `sdp_meta_whl` (single) | imports `from databricks.labs.sdp_meta.*` | When the TARGET wheel comes from this profile and the SOURCE was `legacy`, the wheel BUNDLES a legacy-namespace compat shim (the `dlt_meta` package + a `dlt_meta.pth` file at the wheel's purelib root, configured in the top-level `setup.py`). After `%pip install` lands the wheel, CPython's `site.py` execs the bundled `.pth` at the next interpreter startup — exactly when DLT runs the runner notebook (after `%pip install` and in a fresh interpreter) — so the shim's `src.*` aliases are registered before the source notebook's `from src.dataflow_pipeline import …` resolves. Same-namespace upgrades (`current → current`, e.g. `v0.1.0 → v0.1.1`) install one wheel and don't need any of this. |
+| `legacy` | `v0.0.1` … `v0.0.10` | `dlt_meta` | `dlt_meta_whl` | imports `from src.*` | Historical Phase 1 input only |
+| `current` | `v0.1`+, `main`, `feature/sdp-meta` | `databricks_labs_sdp_meta` | `sdp_meta_whl` | canonical imports | Canonical source or target shape; v0.1.x wheels may also contain compatibility shims |
 
-**Why one wheel + one `%pip install`, not two?** The first cut of this test installed two wheels (main + a separate compat shim) under two pipeline-config keys, which forced either a `%pip install $a $b` magic shape or two separate `%pip install` lines. Both failed on serverless DLT: `%pip install` magic substitution is fragile when composing multiple wheels in one line (variables quote as single args), and two install lines in one cell don't reliably compose (only the last seems to survive). Bundling the shim into the main wheel sidesteps both — one wheel install satisfies both the canonical namespace and the legacy-namespace import surface in one shot.
+Phase 1 intentionally preserves the selected source profile. Phase 2 always updates the existing pipelines to the target profile's canonical runner and single wheel install. The harness tests migration, not continued availability of the removed compatibility shim.
 
 Profiles are resolved from each git ref by prefix match; pass `--source_profile=<name>` / `--target_profile=<name>` to force resolution for custom branches the registry doesn't recognize.
 
@@ -241,10 +257,24 @@ Profiles are resolved from each git ref by prefix match; pass `--source_profile=
 
 - **`local` (default)** — build wheels via [`integration_tests/wheel_builder.py`](wheel_builder.py) (which uses `git worktree` + `python setup.py bdist_wheel` against the source/target refs), upload them to the per-run UC volume, and reference UC volume paths in both `JobEnvironment.dependencies` and the runner notebook's `%pip install`. This matches what real customers do (install a pre-built artifact); does NOT require workspace egress to GitHub.
 - **`git`** — skip the local build entirely. `JobEnvironment.dependencies` and `%pip install` resolve `git+https://github.com/databrickslabs/sdp-meta.git@<ref>` directly. Faster local iteration. The cluster MUST have egress to `--git_repo_url`.
+- **`pypi`** — post-release verification. No build or upload: the canonical target installs `databricks-labs-sdp-meta==<target_package_version>` from the live PyPI index. Versions derive from tags with the `v` stripped, or can be pinned with the package-version flags. Requires cluster egress to the workspace PyPI proxy.
+
+### Choosing a scenario
+
+| Scenario | Flags | Phase 1 installs | Phase 2 installs |
+|---|---|---|---|
+| Pre-release, iterate on uncommitted code | `--install_mode=local --build_target_from_worktree` | wheel built from `--source_version` tag | wheel built from working tree |
+| Post-release smoke test | `--install_mode=pypi` | source release from live PyPI | `databricks-labs-sdp-meta==<target ver>` from live PyPI |
+| Branch iteration, no builds | `--install_mode=git` | `git+repo@<source ref>` | `git+repo@<target ref>` |
+
+Recommended release workflow: run the local canonical-wheel scenario before
+tagging, then `pypi` immediately after publishing.
 
 ### Iterating on uncommitted target-side changes — `--build_target_from_worktree`
 
-While developing the bundled compat shim or post-rename CLI aliases on a feature branch, you'll want to test changes that aren't pushed to `--target_version` yet. Pass `--build_target_from_worktree` (requires `--install_mode=local`) to build the TARGET main wheel from your local working tree instead of from the git ref:
+While developing target-side changes on a feature branch, pass
+`--build_target_from_worktree` (requires `--install_mode=local`) to build the
+TARGET main wheel from your local working tree instead of from the git ref:
 
 ```commandline
 python integration_tests/run_backward_compat_tests.py \
@@ -253,16 +283,39 @@ python integration_tests/run_backward_compat_tests.py \
     --profile=<<DEFAULT>>
 ```
 
-The SOURCE wheel still comes from `--source_version` (e.g. `v0.0.10`) — that's the customer's already-released artifact and has nothing to do with local edits. Only the TARGET side honours the working tree, because that's where the unreleased bundled compat shim and CLI work live.
+The SOURCE wheel still comes from `--source_version` (for example,
+`v0.0.10`) and has nothing to do with local edits. Only the TARGET side
+honours the working tree.
 
 Use ONLY for development. Production runs should pin a real git ref so the test artifact is reproducible from version control.
 
 ### Common upgrade scenarios
 
 ```commandline
-# Default (legacy → current): v0.0.10 → v0.1.0. Local wheel build.
+# Default: v0.0.10 -> main (pre-release canonical target).
 python integration_tests/run_backward_compat_tests.py \
     --uc_catalog_name=<<uc catalog name>> \
+    --profile=<<DEFAULT>>
+
+# `main` is intentionally a moving pre-release default. For reproducible
+# results, pass an immutable target tag or SHA. Before v0.2.0 is tagged, use
+# --build_target_from_worktree to test uncommitted local target changes.
+
+# Direct v0.0.10 -> v0.2.0 from the working tree. Leave
+# --phase2_append_onboarding off to test the original spec tables as-is.
+python integration_tests/run_backward_compat_tests.py \
+    --uc_catalog_name="<uc catalog name>" \
+    --profile="<workspace profile>" \
+    --source_version=refs/tags/v0.0.10 --source_profile=legacy \
+    --target_version=v0.2.0 --install_mode=local \
+    --build_target_from_worktree --phase_timeout_min=40
+
+# v0.1.1 -> the v0.2.0 candidate from the working tree. Do not pass
+# --phase2_append_onboarding: prove the original spec tables work unchanged.
+python integration_tests/run_backward_compat_tests.py \
+    --uc_catalog_name=<<uc catalog name>> \
+    --source_version=refs/tags/v0.1.1 --source_profile=current \
+    --target_version=v0.2.0 --build_target_from_worktree \
     --profile=<<DEFAULT>>
 
 # Legacy publishing mode on pipeline-managed standard compute. This creates
@@ -280,22 +333,41 @@ python integration_tests/run_backward_compat_tests.py \
     --install_mode=git \
     --profile=<<DEFAULT>>
 
-# Future release pair (current → current, e.g. v0.1.0 → v0.1.1).
+# Issue #460: after the wheel swap, append-onboard twice with the target
+# wheel and verify the physical v0.0.10 UC spec tables evolve idempotently.
+python integration_tests/run_backward_compat_tests.py \
+    --uc_catalog_name=<<uc catalog name>> \
+    --source_version=v0.0.10 \
+    --target_version=issue_460 \
+    --target_profile=current \
+    --build_target_from_worktree \
+    --phase2_append_onboarding \
+    --profile=<<DEFAULT>>
+
+# Post-release smoke test from the live PyPI index.
+python integration_tests/run_backward_compat_tests.py \
+    --uc_catalog_name=<<uc catalog name>> \
+    --install_mode=pypi \
+    --source_version=v0.0.10 \
+    --target_version=v0.2.0 \
+    --profile=<<DEFAULT>>
+
+# Current release pair (post-shim → post-shim, e.g. v0.2.0 → a later release).
 # Same one-wheel/one-key contract — the namespace does not change,
 # so no compat shim is needed in the wheel either way.
 python integration_tests/run_backward_compat_tests.py \
     --uc_catalog_name=<<uc catalog name>> \
-    --source_version=v0.1.0 \
-    --target_version=v0.1.1 \
+    --source_version=v0.2.0 \
+    --target_version=<later-version> \
     --profile=<<DEFAULT>>
 
 # Custom branches with explicit profile pins (used when the branch
 # name doesn't match a registered prefix). Source ≠ target so the test
-# actually exercises the legacy → current shim path:
+# exercises the historical-source migration path:
 python integration_tests/run_backward_compat_tests.py \
     --uc_catalog_name=<<uc catalog name>> \
     --source_version=v0.0.10            --source_profile=legacy \
-    --target_version=feature/sdp-meta   --target_profile=current \
+    --target_version=feature/remove-shims --target_profile=current \
     --profile=<<DEFAULT>>
 
 # Skip cleanup on success/failure so the run state is debuggable;
@@ -323,24 +395,25 @@ standard pipeline compute and whose identity can create schemas, volumes, and
 pipelines in `--uc_catalog_name`. Start with two workers; increase the count
 only when the input size or your workspace policy requires it.
 
-The test retains the source runner notebook, source `dlt_meta_whl`
-configuration key, pipeline IDs, and checkpoints. It fails immediately if the
-service returns a serverless or DPM (`schema=`) pipeline for this mode. After
-a successful run, inspect the two emitted `backward_compat_phase*.csv` files:
-every Phase 2 validation line must end in `Passed!`.
+The test retains pipeline IDs and checkpoints while migrating the runner,
+wheel configuration key, and task package metadata. It fails immediately if
+the service returns a serverless or DPM (`schema=`) pipeline for this mode.
+After a successful run, inspect the two emitted
+`backward_compat_phase*.csv` files: every Phase 2 validation line must end in
+`Passed!`.
 
 ### What changes between phases (and what doesn't)
 
 **Stays identical across both phases:**
 - The three DLT pipeline IDs (created in Phase 1, reused in Phase 2 via `pipelines.update()`).
 - Per-pipeline DLT checkpoints — Auto Loader picks up Phase 2's incremental seed by checkpoint, not by re-listing.
-- The runner notebook contents — uploaded once from the SOURCE profile's runner. For legacy → current upgrades, the SOURCE's `from src.*` imports are kept verbatim and resolve in Phase 2 via the legacy-namespace compat shim BUNDLED into the target wheel (proving zero-code-change upgrade end-to-end).
-- The pipeline-config KEY the runner notebook reads (`dlt_meta_whl` for legacy source, `sdp_meta_whl` for current source).
 - The dataflowspec table — Phase 2 reads what Phase 1 persisted; new fields are backfilled to documented defaults by `populate_additional_df_cols`.
 
-**Changes between Phase 1 and Phase 2 (and only this):**
-- The value behind the SOURCE profile's pipeline-config key in each pipeline's `configuration` flips from the SOURCE main wheel path to the TARGET main wheel path. That's it — one key, one swap, per pipeline.
-- The runner notebook itself is not touched — the same single `%pip install $key` line that ran in Phase 1 runs again in Phase 2, with `$key` resolving to the new wheel path.
+**Changes between Phase 1 and Phase 2:**
+- The install coordinate changes from the SOURCE package to `databricks-labs-sdp-meta`.
+- The runner changes to `init_sdp_meta_pipeline.py` with canonical imports.
+- The pipeline configuration key changes from the source profile's key to `sdp_meta_whl`.
+- Python wheel tasks use `databricks_labs_sdp_meta` as `package_name`.
 
 ### Output
 

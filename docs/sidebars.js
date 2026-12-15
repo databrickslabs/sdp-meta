@@ -76,6 +76,25 @@ const sidebars = {
             'guides/governance/abac',
           ],
         },
+        {
+          type: 'category',
+          label: 'Native SQL Gold Layer',
+          link: { type: 'doc', id: 'guides/gold' },
+          items: [
+            'guides/gold-standalone',
+            'guides/gold-integrated',
+            'guides/gold-models',
+            'guides/gold-at-scale',
+          ],
+        },
+        {
+          type: 'category',
+          label: 'DQX',
+          items: [
+            'concepts/data-quality/dqx',
+            'concepts/data-quality/dqx-deployment',
+          ],
+        },
       ],
     },
     {
@@ -83,6 +102,7 @@ const sidebars = {
       label: 'Operations',
       link: { type: 'doc', id: 'operations/index' },
       items: [
+        'operations/ci-cd',
         'operations/troubleshooting',
         'operations/integration-tests',
         'operations/migration',

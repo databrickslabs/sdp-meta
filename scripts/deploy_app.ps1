@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
     Windows-native PowerShell port of scripts/deploy_app.sh -- deploys the
-    dlt-meta databricks_app to Databricks Apps.
+    sdp-meta databricks_app to Databricks Apps.
 
 .DESCRIPTION
     Mirrors the bash script step-for-step so the deploy behaves identically
@@ -180,15 +180,16 @@ if (Test-Path -LiteralPath (Join-Path $RepoRoot 'app.yaml') -PathType Leaf) {
 }
 
 # -- Stage repo into a temp directory ----------------------------------------
-$stagingName = 'dltmeta-deploy.' + [System.IO.Path]::GetRandomFileName()
+$stagingName = 'sdpmeta-deploy.' + [System.IO.Path]::GetRandomFileName()
 $Staging     = Join-Path ([System.IO.Path]::GetTempPath()) $stagingName
 New-Item -ItemType Directory -Path $Staging -Force | Out-Null
 
 try {
     # See deploy_app.sh:130-145 for the rationale behind the allow-list.
-    # Same four dirs, same intent: keep the upload to the runtime subset.
+    # Same runtime dirs, same intent: keep the upload to the runtime subset.
     $RuntimeDirs = @(
         'src',                # wheel build source (python setup.py bdist_wheel)
+        'examples',           # packaged MCP JSON/YAML examples required by setup.py
         'demo',               # launch_*_demo.py + conf templates + sample data
         'integration_tests',  # imported by every demo launcher
         'databricks_app'      # the Flask app itself

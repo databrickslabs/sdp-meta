@@ -6,10 +6,32 @@ sidebar_position: 1
 
 # Getting Started
 
-SDP-META supports several deployment paths. All lead to the same outcome: a running Bronze/Silver pipeline driven by onboarding metadata.
+SDP-META supports several deployment paths for metadata-driven Bronze and
+Silver pipelines. The DAB path can additionally chain a separate native SDP
+SQL Gold pipeline over the published Silver tables.
+
+## Prefer video?
+
+Watch the **[SDP-Meta Deep-Dive: Building Data Pipelines at Scale on Databricks](https://youtu.be/Z0CYboIzp9M)** — a walkthrough of the framework with a Demo.
+
+<div style={{position:'relative',paddingBottom:'56.25%',height:0,maxWidth:'640px'}}>
+  <iframe
+    style={{position:'absolute',top:0,left:0,width:'100%',height:'100%'}}
+    src="https://www.youtube-nocookie.com/embed/Z0CYboIzp9M"
+    title="SDP-Meta Deep-Dive: Building Data Pipelines at Scale on Databricks"
+    loading="lazy"
+    allow="accelerometer; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+    allowFullScreen></iframe>
+</div>
 
 :::tip Migrating from DLT-META?
-If you are upgrading an existing `dlt-meta` installation after the v0.1.0 rename, follow the [migration guide](../operations/migration.md) first. Your onboarding files do not need to change, but package names, CLI commands, Python imports, and some compatibility shims have a deprecation timeline.
+If you are upgrading an existing `dlt-meta` installation, follow the
+[migration guide](../operations/migration.md) first. Version 0.2.0 requires
+uninstalling `dlt-meta` before installing the canonical package and updating
+all legacy commands, imports, runner names, and task package names. The four
+persisted `dlt_meta_*` workspace keys remain readable with warnings, although
+new and saved configuration should use `sdp_meta_*`. Your onboarding specs,
+data, and checkpoints can be preserved.
 :::
 
 ## Prerequisites (all paths)
@@ -23,7 +45,9 @@ databricks auth login --host YOUR_WORKSPACE_URL
 ```
 
 :::note
-To also install the Python package (required for the MCP server or local development), run `pip install databricks-labs-sdp-meta`.
+To use the MCP server, install its optional dependencies with
+`pip install 'databricks-labs-sdp-meta[mcp]'`. For local development without
+MCP, install `databricks-labs-sdp-meta`.
 :::
 
 ## Deployment paths

@@ -17,6 +17,7 @@ from pyspark.sql.types import ArrayType, MapType, StringType, StructField, Struc
 from databricks.labs.sdp_meta.dataflow_spec import (
     BronzeDataflowSpec,
     DataflowSpecUtils,
+    DQE_CONTRACT_VERSION,
     SilverDataflowSpec,
     _coerce_scd_type_to_str,
 )
@@ -31,6 +32,35 @@ from databricks.labs.sdp_meta.identifiers import (
     validate_uc_identifier,
 )
 from databricks.labs.sdp_meta.metastore_ops import DeltaPipelinesInternalTableOps, DeltaPipelinesMetaStoreOps
+from databricks.labs.sdp_meta.quality.fields import (
+    DQX_ANNOTATE,
+    DQX_DIAGNOSTIC_COLUMNS,
+    annotates_dqx,
+    quality_engine_field,
+    quality_migration_field,
+    quality_rules_path_field,
+)
+from databricks.labs.sdp_meta.quality.rules_loader import load_rule_document
+from databricks.labs.sdp_meta.quality.onboarding_preflight import (
+    collect_quality_configuration_errors,
+    resolve_dqx_output_mode,
+)
+from databricks.labs.sdp_meta.quality.migration import (
+    reconcile_migration_request,
+)
+from databricks.labs.sdp_meta.quality.spi import (
+    unpack_validation_result,
+)
+from databricks.labs.sdp_meta.quality.registry import resolve_quality_engine
+from databricks.labs.sdp_meta.quality.errors import InvalidQualityConfiguration
+from databricks.labs.sdp_meta.quality.projection import select_silver_columns, wildcard_exclusions
+from databricks.labs.sdp_meta.quality.targets import target_identity
+from databricks.labs.sdp_meta.quality.validation import (
+    build_lakeflow_quality_config,
+    build_plugin_quality_config,
+    schema_from_json,
+    validate_lakeflow_rules,
+)
 
 logger = logging.getLogger("databricks.labs.sdp_meta")
 logger.setLevel(logging.INFO)
@@ -104,6 +134,7 @@ class OnboardDataflowspec:
         self.deltaPipelinesInternalTableOps = DeltaPipelinesInternalTableOps(self.spark)
         self.onboard_file_type = None
         self._onboarding_files_processed: set = set()
+        self._quality_engine_cache = {}
 
     def __initialize_paths(self, uc_enabled):
         if "silver_dataflowspec_table" in self.bronze_dict_obj:
@@ -203,7 +234,7 @@ class OnboardDataflowspec:
 
     def onboard_dataflow_specs(self):
         """
-        Onboard_dataflow_specs method will onboard dataFlowSpecs for bronze, silver and gold.
+        Onboard_dataflow_specs method will onboard dataFlowSpecs for bronze and silver.
 
         This method takes in a SparkSession object and a dictionary object containing the following attributes:
         - onboarding_file_path: The path to the onboarding file.
@@ -221,8 +252,7 @@ class OnboardDataflowspec:
         If the `uc_enabled` flag is set to False, the dictionary object must contain all the attributes listed above
         except for `bronze_dataflowspec_path` and `silver_dataflowspec_path`.
 
-        This method calls the `onboard_bronze_dataflow_spec` and `onboard_silver_dataflow_spec` methods to onboard
-        the bronze and silver dataflow specs respectively.
+        Both layers are prepared and validated before either spec is persisted.
         """
         attributes = [
             "onboarding_file_path",
@@ -269,8 +299,338 @@ class OnboardDataflowspec:
         # up. Aggregating errors also gives the user the full picture in
         # one shot instead of fix-rerun-fix-rerun (issue #261).
         self.__pre_validate_onboarding_uc_names()
-        self.onboard_bronze_dataflow_spec()
-        self.onboard_silver_dataflow_spec()
+        bronze_spec = self.__prepare_bronze_dataflow_spec()
+        silver_spec = self.__prepare_silver_dataflow_spec()
+        self.__validate_annotated_bronze_consumers(bronze_spec, silver_spec)
+        self.__write_bronze_dataflow_spec(bronze_spec)
+        self.__write_silver_dataflow_spec(silver_spec)
+
+    def __validate_annotated_bronze_consumers(self, bronze_spec, silver_spec):
+        """Check passthrough Silver projections before Bronze tables exist."""
+        metadata_key = "bronze_dataflowspec_table" if self.uc_enabled else "bronze_dataflowspec_path"
+        read_saved = self.bronze_dict_obj.get(metadata_key) and (
+            bronze_spec is None or self.bronze_dict_obj["overwrite"] != "True"
+        )
+        if bronze_spec is None and not read_saved:
+            return
+
+        def source_key(details):
+            catalog, database, table, path = target_identity(details, include_path=True)
+            if self.uc_enabled and table:
+                return ".".join(part.lower() for part in (catalog, database, table) if part)
+            return path.rstrip("/") if path and not self.uc_enabled else None
+
+        def annotated_targets(specs):
+            return specs.where(
+                (f.get_json_object("qualityConfig", "$.engine") == "dqx")
+                & (f.get_json_object("qualityConfig", "$.engine_options.output_mode") == DQX_ANNOTATE)
+            ).select("targetDetails")
+
+        consumers = []
+        for row in silver_spec.where(f.col("qualityConfig").isNotNull()).select(
+            "dataFlowId", "sourceDetails", "selectExp", "qualityConfig",
+        ).collect():
+            wildcards = [
+                exclusions for expr in (row.selectExp or ["*"])
+                if (exclusions := wildcard_exclusions(expr)) is not None
+            ]
+            if wildcards:
+                consumers.append((row, wildcards))
+        if not consumers:
+            return
+        annotated = set()
+        if bronze_spec is not None:
+            annotated.update(source_key(row.targetDetails) for row in annotated_targets(bronze_spec).collect())
+        if read_saved:
+            saved = self.__read_existing_dataflow_specs(self.bronze_dict_obj, "bronze")
+            if saved is not None and "qualityConfig" in saved.columns:
+                if bronze_spec is not None:
+                    saved = saved.join(bronze_spec.select("dataFlowId"), "dataFlowId", "left_anti")
+                annotated.update(source_key(row.targetDetails) for row in annotated_targets(saved).collect())
+        annotated.discard(None)
+        if not annotated:
+            return
+        for row, wildcards in consumers:
+            if source_key(row.sourceDetails) not in annotated:
+                continue
+            engine = json.loads(row.qualityConfig)["engine"].casefold()
+            plugin = self._quality_engine_cache[engine]
+            reserved = set(DQX_DIAGNOSTIC_COLUMNS).intersection(plugin.reserved_columns())
+            conflicts = sorted(set().union(*(reserved - exclusions for exclusions in wildcards)))
+            if conflicts:
+                raise InvalidQualityConfiguration(
+                    f"Silver flow {row.dataFlowId} reads annotated Bronze with a wildcard or missing "
+                    f"select_exp that passes through reserved quality columns: {', '.join(conflicts)}. "
+                    "Use an explicit Silver projection that omits or renames the Bronze diagnostics."
+                )
+
+    def __read_existing_dataflow_specs(self, dict_obj, layer):
+        """Return existing specs, or None for a flow's first onboarding."""
+        try:
+            if self.uc_enabled:
+                table_name = dict_obj[f"{layer}_dataflowspec_table"]
+                table = f"{dict_obj['database']}.{table_name}"
+                if not self.spark.catalog.tableExists(table):
+                    return None
+                return self.spark.read.format("delta").table(table)
+            return self.spark.read.format("delta").load(
+                dict_obj[f"{layer}_dataflowspec_path"]
+            )
+        except Exception as err:
+            message = str(err)
+            if (
+                "PATH_NOT_FOUND" in message
+                or "TABLE_OR_VIEW_NOT_FOUND" in message
+                or "doesn't exist" in message
+                or "does not exist" in message
+            ):
+                return None
+            raise
+
+    def __validate_quality_engine_switch(self, new_specs, dict_obj, layer):
+        """Reject incompatible diagnostic reuse before overwrite or MERGE."""
+        current_rows = [
+            row.asDict(recursive=True)
+            for row in new_specs.select(
+                "dataFlowId",
+                "dataFlowGroup",
+                "targetDetails",
+                "qualityConfig",
+                "dataQualityExpectations",
+                "quarantineTargetDetails",
+            ).collect()
+        ]
+
+        def legacy_has_quarantine(raw):
+            if not raw:
+                return False
+            try:
+                document = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                return False
+            return bool(document.get("expect_or_quarantine"))
+
+        if not current_rows:
+            return new_specs
+
+        legacy_publishing = None
+
+        def uses_legacy_publishing():
+            nonlocal legacy_publishing
+            if legacy_publishing is None:
+                try:
+                    legacy_publishing = bool(self.spark.conf.get("pipelines.target", "").strip()) and not bool(
+                        self.spark.conf.get("pipelines.schema", "").strip()
+                    )
+                except Exception:
+                    # Publishing mode is unknown outside the Lakeflow pipeline.
+                    legacy_publishing = False
+            return legacy_publishing
+
+        def table_or_path_keys(row):
+            details = row.get("targetDetails")
+            catalog, database, table, path = target_identity(details, include_path=True)
+            keys = set()
+            if table:
+                name = ".".join(part.lower() for part in (catalog, database, table) if part)
+                keys.add(("table", name))
+                group = row.get("dataFlowGroup")
+                if group and uses_legacy_publishing():
+                    keys.add(("legacy_table", group, table.lower()))
+            if not self.uc_enabled and path:
+                keys.add(("path", path.rstrip("/")))
+            return keys
+
+        current_configs = {
+            row["dataFlowId"]: json.loads(row["qualityConfig"])
+            if row.get("qualityConfig") else None
+            for row in current_rows
+        }
+        annotations = {
+            flow_id: annotates_dqx(config) for flow_id, config in current_configs.items()
+        }
+        has_incoming_annotation = any(annotations.values())
+        if has_incoming_annotation:
+            incoming_annotations = {}
+            for row in current_rows:
+                flow_id = row["dataFlowId"]
+                annotated = annotations[flow_id]
+                for key in table_or_path_keys(row):
+                    if key in incoming_annotations and incoming_annotations[key] != annotated:
+                        raise InvalidQualityConfiguration(
+                            f"Flow {flow_id} targets a main table with conflicting DQX annotation "
+                            "modes in this onboarding batch; configure distinct main tables."
+                        )
+                    incoming_annotations[key] = annotated
+
+        needs_quarantine_check = any(
+            row.get("qualityConfig")
+            or legacy_has_quarantine(row.get("dataQualityExpectations"))
+            for row in current_rows
+        )
+        existing = self.__read_existing_dataflow_specs(dict_obj, layer)
+        if existing is None:
+            return new_specs
+        # Older tables cannot have an annotated flow without a quality snapshot.
+        if not needs_quarantine_check and "qualityConfig" not in existing.columns:
+            return new_specs
+        incoming_ids = {row["dataFlowId"] for row in current_rows}
+        existing_columns = [
+            column
+            for column in (
+                "dataFlowId",
+                "dataFlowGroup",
+                "targetDetails",
+                "qualityConfig",
+                "dataQualityExpectations",
+                "quarantineTargetDetails",
+            )
+            if column in existing.columns
+        ]
+        selection = (
+            f.col("dataFlowId").isin(sorted(incoming_ids))
+            if needs_quarantine_check else f.lit(False)
+        )
+        if "targetDetails" in existing_columns:
+            target_fields = ("table",) if self.uc_enabled else ("table", "path")
+            for field in target_fields:
+                identity_index = 3 if field == "path" else 2
+                values = {
+                    target_identity(row.get("targetDetails"), include_path=True)[identity_index]
+                    for row in current_rows
+                }
+                incoming_values = {
+                    value.rstrip("/") if field == "path" else value.lower()
+                    for value in values if value
+                }
+                if incoming_values:
+                    value = f.regexp_replace(f.col("targetDetails")[field], r"(?U)^\s+|\s+$", "")
+                    if field == "path":
+                        value = f.regexp_replace(value, r"/+$", "")
+                    else:
+                        value = f.lower(value)
+                    target_match = value.isin(sorted(incoming_values))
+                    if not has_incoming_annotation:
+                        if "qualityConfig" not in existing_columns:
+                            continue
+                        target_match &= (
+                            (f.get_json_object("qualityConfig", "$.engine") == "dqx")
+                            & (f.get_json_object(
+                                "qualityConfig", "$.engine_options.output_mode"
+                            ) == DQX_ANNOTATE)
+                        )
+                    selection |= target_match
+        candidates = existing.filter(selection).select(*existing_columns).collect()
+        incoming_keys = set().union(*(table_or_path_keys(row) for row in current_rows)) if candidates else set()
+        existing_rows = []
+        for spec in candidates:
+            row = spec.asDict(recursive=True)
+            if row["dataFlowId"] in incoming_ids or incoming_keys.intersection(table_or_path_keys(row)):
+                existing_rows.append(row)
+        previous_rows = {row["dataFlowId"]: row for row in existing_rows}
+        previous_configs = {
+            flow_id: json.loads(row["qualityConfig"]) if row.get("qualityConfig") else None
+            for flow_id, row in previous_rows.items()
+        }
+
+        # Compare with historical targets even when their former owner moves
+        # in this batch: moving a flow doesn't rebuild the table or checkpoint.
+        previous_modes = {}
+        for row in existing_rows:
+            flow_id = row["dataFlowId"]
+            try:
+                annotated = annotates_dqx(previous_configs[flow_id])
+            except InvalidQualityConfiguration as err:
+                raise InvalidQualityConfiguration(f"Persisted flow {flow_id}: {err}") from err
+            for key in table_or_path_keys(row):
+                previous_modes.setdefault(key, set()).add(annotated)
+
+        def spec_target_identity(spec_row):
+            details = spec_row.get("quarantineTargetDetails") or {}
+            return target_identity(
+                details, include_path=not self.uc_enabled
+            )
+
+        for current in current_rows:
+            current_config_json = current.get("qualityConfig")
+            current_config = current_configs[current["dataFlowId"]]
+            current_annotation = annotations[current["dataFlowId"]]
+            if any(
+                (not current_annotation) in previous_modes.get(key, ())
+                for key in table_or_path_keys(current)
+            ):
+                raise InvalidQualityConfiguration(
+                    f"Flow {current['dataFlowId']} changes its DQX annotation mode "
+                    "while reusing the main target; configure a new main table."
+                )
+            current_legacy_quarantine = legacy_has_quarantine(
+                current.get("dataQualityExpectations")
+            )
+            previous = previous_rows.get(current["dataFlowId"])
+            if not previous:
+                continue
+            previous_config = previous_configs[current["dataFlowId"]]
+            if current_annotation or not (current_config_json or current_legacy_quarantine):
+                continue
+            if current_config is None:
+                changed = bool(previous.get("qualityConfig"))
+            elif previous_config:
+                changed = (
+                    current_config.get("engine")
+                    != previous_config.get("engine")
+                    or current_config.get(
+                        "diagnostic_schema_fingerprint"
+                    )
+                    != previous_config.get(
+                        "diagnostic_schema_fingerprint"
+                    )
+                )
+            else:
+                changed = legacy_has_quarantine(
+                    previous.get("dataQualityExpectations")
+                )
+            if not changed:
+                continue
+            old_target = spec_target_identity(previous)
+            new_target = spec_target_identity(current)
+            if (
+                old_target == new_target
+                and (
+                    current_config is None
+                    or current_config.get("migration") != "full_refresh"
+                )
+            ):
+                migration_guidance = (
+                    "configure a new table"
+                    if current_config is None
+                    else (
+                        "configure a new table or set quality engine "
+                        "migration to 'full_refresh'"
+                    )
+                )
+                raise InvalidQualityConfiguration(
+                    f"Flow {current['dataFlowId']} changes quality engine or "
+                    "diagnostic schema while reusing its quarantine table; "
+                    + migration_guidance
+                )
+        reconciled_configs = {}
+        for current in current_rows:
+            flow_id = current["dataFlowId"]
+            if not current.get("qualityConfig"):
+                continue
+            reconciled = json.dumps(reconcile_migration_request(
+                current_configs[flow_id], previous_configs.get(flow_id)
+            ))
+            if reconciled != current.get("qualityConfig"):
+                reconciled_configs[flow_id] = reconciled
+        if not reconciled_configs:
+            return new_specs
+        quality_config = f.col("qualityConfig")
+        for flow_id, reconciled in reconciled_configs.items():
+            quality_config = f.when(
+                f.col("dataFlowId") == flow_id, f.lit(reconciled)
+            ).otherwise(quality_config)
+        return new_specs.withColumn("qualityConfig", quality_config)
 
     def __pre_validate_onboarding_uc_names(self, layers=("bronze", "silver")):
         """Pre-flight validate every UC identifier in the onboarding file.
@@ -416,8 +776,9 @@ class OnboardDataflowspec:
                 # An onboarding row can be bronze-only, silver-only, or
                 # both. The runtime onboarding methods pick which rows
                 # to process by these exact predicates:
-                #   * bronze row: has non-empty ``source_details``
-                #     (see onboard_bronze_dataflow_spec:1243).
+                #   * bronze row: has a bronze target, or has source details
+                #     without a silver target (a malformed bronze row whose
+                #     missing target still needs a useful validation error).
                 #   * silver row: has non-empty
                 #     ``silver_database_{env}`` (see
                 #     onboard_silver_dataflow_spec:2157).
@@ -428,7 +789,13 @@ class OnboardDataflowspec:
                 # required-field check just for not having silver
                 # fields (issue #343 finding #2 corner case).
                 if layer == "bronze":
-                    participates = bool(row_dict.get("source_details"))
+                    participates = bool(
+                        row_dict.get(f"bronze_database_{env}")
+                        or (
+                            row_dict.get("source_details")
+                            and not row_dict.get(f"silver_database_{env}")
+                        )
+                    )
                 elif layer == "silver":
                     participates = bool(row_dict.get(f"silver_database_{env}"))
                 else:
@@ -803,6 +1170,11 @@ class OnboardDataflowspec:
                     - version (str): Version of the dataflow spec.
                     - overwrite (str): Whether to overwrite the existing dataflow spec table/file or not.
         """
+        silver_spec = self.__prepare_silver_dataflow_spec()
+        self.__validate_annotated_bronze_consumers(None, silver_spec)
+        self.__write_silver_dataflow_spec(silver_spec)
+
+    def __prepare_silver_dataflow_spec(self):
         attributes = [
             "onboarding_file_path",
             "database",
@@ -918,6 +1290,12 @@ class OnboardDataflowspec:
 
         silver_fields = [field.name for field in dataclasses.fields(SilverDataflowSpec)]
         silver_dataflow_spec_df = silver_dataflow_spec_df.select(silver_fields)
+        return self.__validate_quality_engine_switch(
+            silver_dataflow_spec_df, dict_obj, "silver"
+        )
+
+    def __write_silver_dataflow_spec(self, silver_dataflow_spec_df):
+        dict_obj = self.silver_dict_obj
         database = dict_obj["database"]
         table = dict_obj["silver_dataflowspec_table"]
 
@@ -979,6 +1357,9 @@ class OnboardDataflowspec:
         Returns:
             None
         """
+        self.__write_bronze_dataflow_spec(self.__prepare_bronze_dataflow_spec())
+
+    def __prepare_bronze_dataflow_spec(self):
         attributes = [
             "onboarding_file_path",
             "database",
@@ -1019,6 +1400,12 @@ class OnboardDataflowspec:
         )
         bronze_fields = [field.name for field in dataclasses.fields(BronzeDataflowSpec)]
         bronze_dataflow_spec_df = bronze_dataflow_spec_df.select(bronze_fields)
+        return self.__validate_quality_engine_switch(
+            bronze_dataflow_spec_df, dict_obj, "bronze"
+        )
+
+    def __write_bronze_dataflow_spec(self, bronze_dataflow_spec_df):
+        dict_obj = self.bronze_dict_obj
         database = dict_obj["database"]
         table = dict_obj["bronze_dataflowspec_table"]
         if dict_obj["overwrite"] == "True":
@@ -1065,6 +1452,30 @@ class OnboardDataflowspec:
         _dict.clear()
         _dict.update(filtered)
         return _dict
+
+    def __serialize_source_metadata(self, source_metadata):
+        """Normalize nested Spark Rows and encode source metadata once."""
+        if hasattr(source_metadata, "asDict"):
+            source_metadata_dict = source_metadata.asDict(recursive=True)
+        elif isinstance(source_metadata, dict):
+            source_metadata_dict = dict(source_metadata)
+        else:
+            raise TypeError(
+                "source_metadata must be a mapping, got "
+                f"{type(source_metadata).__name__}"
+            )
+        select_metadata_cols = source_metadata_dict.get(
+            "select_metadata_cols"
+        )
+        if hasattr(select_metadata_cols, "asDict"):
+            select_metadata_cols = select_metadata_cols.asDict(
+                recursive=True
+            )
+        if isinstance(select_metadata_cols, dict):
+            source_metadata_dict["select_metadata_cols"] = (
+                self.__delete_none(dict(select_metadata_cols))
+            )
+        return json.dumps(self.__delete_none(source_metadata_dict))
 
     def _load_structured_file(self, file_path):
         """Load a JSON or YAML file via Spark and return the parsed Python object.
@@ -1305,6 +1716,8 @@ class OnboardDataflowspec:
             # and silently dropped on non-UC pipelines.
             "rowFilter",
             "quarantineRowFilter",
+            "qualityConfig",
+            "dqeContract",
         ]
         data_flow_spec_schema = StructType(
             [
@@ -1354,6 +1767,8 @@ class OnboardDataflowspec:
                 ),
                 StructField("rowFilter", StringType(), True),
                 StructField("quarantineRowFilter", StringType(), True),
+                StructField("qualityConfig", StringType(), True),
+                StructField("dqeContract", StringType(), True),
             ]
         )
         data = []
@@ -1498,6 +1913,8 @@ class OnboardDataflowspec:
             data_quality_expectations = None
             quarantine_target_details = {}
             quarantine_table_properties = {}
+            has_quarantine_expectations = False
+            quality_config = None
             if f"bronze_data_quality_expectations_json_{env}" in onboarding_row:
                 bronze_data_quality_expectations_json = onboarding_row[
                     f"bronze_data_quality_expectations_json_{env}"
@@ -1506,16 +1923,51 @@ class OnboardDataflowspec:
                     data_quality_expectations = self.__get_data_quality_expecations(
                         bronze_data_quality_expectations_json
                     )
-                    if onboarding_row["bronze_quarantine_table"]:
-                        quarantine_target_details, quarantine_table_properties = self.__get_quarantine_details(
-                            env, "bronze", onboarding_row
+                    has_quarantine_expectations = (
+                        self.__has_quarantine_expectations(
+                            data_quality_expectations
                         )
+                    )
+            quarantine_target_configured = (
+                "bronze_quarantine_table" in onboarding_row
+                and bool(onboarding_row["bronze_quarantine_table"])
+            )
+            if (
+                has_quarantine_expectations or quarantine_target_configured
+            ) and not self.__onboarding_value(onboarding_row, quality_engine_field("bronze")):
+                quarantine_target_details, quarantine_table_properties = self.__get_quarantine_details(
+                    env, "bronze", onboarding_row
+                )
+            (
+                quality_config,
+                quality_quarantine_details,
+                quality_quarantine_properties,
+            ) = self.__get_quality_config(
+                env,
+                "bronze",
+                onboarding_row,
+                bronze_target_details,
+                self.__bronze_quality_analysis_schema(source_format, schema),
+            )
+            if quality_config:
+                quarantine_target_details = quality_quarantine_details
+                quarantine_table_properties = quality_quarantine_properties
 
             append_flows, append_flows_schemas = self.get_append_flows_json(
                 onboarding_row, "bronze", env
             )
             cdc_apply_changes_flows, cdc_apply_changes_flows_schemas = (
                 self.get_cdc_apply_changes_flows_json(onboarding_row, "bronze", env)
+            )
+            self.__validate_cdc_flows_quarantine_expectations(
+                data_quality_expectations, cdc_apply_changes_flows, "bronze"
+            )
+            self.__validate_quarantine_target(
+                "bronze",
+                env,
+                onboarding_row,
+                data_quality_expectations,
+                self.uc_enabled,
             )
             bronze_row_filter = (
                 onboarding_row["bronze_row_filter"]
@@ -1555,6 +2007,8 @@ class OnboardDataflowspec:
                 cdc_apply_changes_flows_schemas,
                 bronze_row_filter,
                 bronze_quarantine_row_filter,
+                quality_config,
+                DQE_CONTRACT_VERSION,
             )
             data.append(bronze_row)
             # logger.info(bronze_parition_columns)
@@ -1665,6 +2119,258 @@ class OnboardDataflowspec:
             f"but got {type(value).__name__}: '{value}'"
         )
 
+    @staticmethod
+    def __validate_quarantine_target(
+        layer,
+        env,
+        onboarding_row,
+        data_quality_expectations,
+        uc_enabled,
+    ):
+        """Warn for incomplete legacy targets without breaking upgrades."""
+        if not data_quality_expectations:
+            return
+        expectations = json.loads(data_quality_expectations)
+        if not expectations.get("expect_or_quarantine"):
+            return
+        required_fields = [
+            f"{layer}_quarantine_table",
+            f"{layer}_database_quarantine_{env}",
+        ]
+        missing_fields = [
+            field
+            for field in required_fields
+            if (
+                field not in onboarding_row
+                or not onboarding_row[field]
+                or not str(onboarding_row[field]).strip()
+            )
+        ]
+        if missing_fields:
+            flow_id = onboarding_row["data_flow_id"] if "data_flow_id" in onboarding_row else "<unknown>"
+            logger.warning(
+                f"Flow {flow_id} ({layer}) has expect_or_quarantine rules but "
+                "legacy quarantine target fields are missing or empty: "
+                f"{', '.join(missing_fields)}. This remains allowed for "
+                "backward compatibility. The pipeline skips the quarantine "
+                "output if the table name is missing; configure both fields before "
+                "switching to a v2 quality engine."
+            )
+
+    @staticmethod
+    def __onboarding_value(onboarding_row, field):
+        return onboarding_row[field] if field in onboarding_row else None
+
+    def __resolve_silver_quality_schema(
+        self, env, onboarding_row, source_details, target_table
+    ):
+        """Resolve the schema seen by Silver quality rules, when available."""
+        try:
+            if self.uc_enabled:
+                catalog = source_details.get("catalog")
+                table_name = ".".join(
+                    part
+                    for part in (
+                        catalog,
+                        source_details.get("database"),
+                        source_details.get("table"),
+                    )
+                    if part
+                )
+                if not table_name or not self.spark.catalog.tableExists(table_name):
+                    return None
+                source_df = self.spark.table(table_name)
+            else:
+                source_path = source_details.get("path")
+                if not source_path:
+                    return None
+                source_df = self.spark.read.format("delta").load(source_path)
+        except Exception as err:
+            error_class_getter = getattr(err, "getErrorClass", None)
+            error_class = error_class_getter() if error_class_getter else None
+            message = str(err)
+            if error_class in {
+                "PATH_NOT_FOUND",
+                "TABLE_OR_VIEW_NOT_FOUND",
+                "DELTA_TABLE_NOT_FOUND",
+            } or any(
+                marker in message
+                for marker in (
+                    "PATH_NOT_FOUND",
+                    "TABLE_OR_VIEW_NOT_FOUND",
+                    "DELTA_TABLE_NOT_FOUND",
+                    "does not exist",
+                    "doesn't exist",
+                )
+            ):
+                return None
+            raise InvalidQualityConfiguration(
+                f"Flow {onboarding_row['data_flow_id']} cannot resolve its "
+                f"Silver source schema: {err}"
+            ) from err
+
+        transformation_path = self.__onboarding_value(
+            onboarding_row, f"silver_transformation_json_{env}"
+        )
+        if not transformation_path:
+            return json.dumps(source_df.schema.jsonValue())
+
+        transformations = self._load_structured_file(transformation_path)
+        if not isinstance(transformations, list):
+            raise InvalidQualityConfiguration(
+                f"Silver transformations file '{transformation_path}' must "
+                "contain a list"
+            )
+        transformation = next(
+            (
+                entry
+                for entry in transformations
+                if isinstance(entry, dict)
+                and entry.get("target_table") == target_table
+            ),
+            None,
+        )
+        select_exp = transformation.get("select_exp") if transformation else None
+        if not select_exp:
+            return json.dumps(source_df.schema.jsonValue())
+        try:
+            transformed_schema = select_silver_columns(source_df, select_exp).schema
+        except Exception as err:
+            raise InvalidQualityConfiguration(
+                f"Flow {onboarding_row['data_flow_id']} cannot resolve its "
+                f"Silver select transformation schema: {err}"
+            ) from err
+        return json.dumps(transformed_schema.jsonValue())
+
+    @staticmethod
+    def __bronze_quality_analysis_schema(source_format, schema):
+        """Return the schema bronze quality rules can be analyzed against.
+
+        Kafka and Event Hubs readers do not expose the payload schema as
+        top-level columns: the bronze view carries the raw Kafka columns plus
+        a nested ``parsed_records`` struct. Analyzing rules against the
+        payload schema would accept rules that fail at runtime, so analysis
+        is deferred to the pipeline, which checks the real view schema.
+        """
+        if str(source_format).lower() in ("kafka", "eventhub"):
+            return None
+        return schema
+
+    def __get_quality_config(
+        self,
+        env,
+        layer,
+        onboarding_row,
+        target_details,
+        source_schema=None,
+    ):
+        """Validate new-engine onboarding fields and build an immutable snapshot."""
+        row_values = (
+            onboarding_row.asDict(recursive=True)
+            if hasattr(onboarding_row, "asDict")
+            else dict(onboarding_row)
+        )
+        preflight_errors = collect_quality_configuration_errors(
+            [row_values],
+            env=env,
+            uc_enabled=self.uc_enabled,
+            layers=(layer,),
+        )
+        if preflight_errors:
+            raise InvalidQualityConfiguration("\n".join(preflight_errors))
+
+        engine_field = quality_engine_field(layer)
+        rules_path_field = quality_rules_path_field(layer, env)
+        migration_field = quality_migration_field(layer)
+        engine = self.__onboarding_value(onboarding_row, engine_field)
+        rules_path = self.__onboarding_value(onboarding_row, rules_path_field)
+        migration = self.__onboarding_value(onboarding_row, migration_field)
+        if not engine:
+            return None, None, None
+        engine = str(engine).lower()
+
+        mode = resolve_dqx_output_mode(row_values, layer, env, engine)
+        if mode == DQX_ANNOTATE:
+            quarantine_details, quarantine_properties = {}, {}
+        else:
+            quarantine_details, quarantine_properties = self.__get_quarantine_details(
+                env, layer, onboarding_row
+            )
+        document, raw_text = load_rule_document(self.spark, rules_path)
+        schema = schema_from_json(source_schema)
+        plugin_key = engine.casefold()
+        plugin = self._quality_engine_cache.get(plugin_key)
+        if plugin is None:
+            plugin = resolve_quality_engine(engine, self.spark)
+            self._quality_engine_cache[plugin_key] = plugin
+        reserved_columns = plugin.reserved_columns()
+        conflicts = (
+            sorted(set(schema.fieldNames()) & set(reserved_columns))
+            if schema is not None
+            else []
+        )
+        if conflicts:
+            raise InvalidQualityConfiguration(
+                f"Flow {onboarding_row['data_flow_id']} source schema contains "
+                f"reserved quality columns: {', '.join(conflicts)}"
+            )
+        if engine == "lakeflow":
+            try:
+                normalized, analysis_required = validate_lakeflow_rules(
+                    self.spark, document, schema
+                )
+            except InvalidQualityConfiguration as err:
+                if (
+                    schema is None
+                    or "cannot be analyzed against the source schema"
+                    not in str(err)
+                ):
+                    raise
+                logger.warning(
+                    "Flow %s (%s) quality rules reference columns that are "
+                    "not present in the onboarding schema. Deferring schema "
+                    "analysis until runtime so custom transformations can "
+                    "supply them.",
+                    onboarding_row["data_flow_id"],
+                    layer,
+                )
+                normalized, analysis_required = validate_lakeflow_rules(
+                    self.spark, document
+                )
+            quality_config = build_lakeflow_quality_config(
+                rules_path=rules_path,
+                raw_text=raw_text,
+                document=document,
+                normalized_rules=normalized,
+                analysis_required=analysis_required,
+                target_details=target_details,
+                quarantine_target_details=quarantine_details,
+                migration=migration,
+            )
+        else:
+            result = plugin.validate(document, {"schema": schema})
+            normalized, analysis_required = unpack_validation_result(
+                result
+            )
+            quality_config = build_plugin_quality_config(
+                engine=engine,
+                plugin=plugin,
+                rules_path=rules_path,
+                raw_text=raw_text,
+                document=document,
+                normalized_rules=normalized,
+                analysis_required=analysis_required,
+                target_details=target_details,
+                quarantine_target_details=quarantine_details,
+                migration=migration,
+                engine_options={"output_mode": mode} if mode else None,
+            )
+        return (
+            json.dumps(quality_config, sort_keys=True),
+            quarantine_details,
+            quarantine_properties,
+        )
+
     def __get_quarantine_details(self, env, layer, onboarding_row):
         quarantine_table_partition_columns = ""
         quarantine_target_details = {}
@@ -1747,6 +2453,13 @@ class OnboardDataflowspec:
                                     append_flows_schema[json_append_flow["name"]] = (
                                         schema
                                     )
+                            elif (
+                                "source_metadata" == ff
+                                and json_append_flow[key][ff] is not None
+                            ):
+                                mp[ff] = self.__serialize_source_metadata(
+                                    json_append_flow[key][ff]
+                                )
                             else:
                                 mp[f"{ff}"] = json_append_flow[key][f"{ff}"]
                         append_flow_map[key] = self.__delete_none(mp)
@@ -2132,16 +2845,10 @@ class OnboardDataflowspec:
                 if "source_table" in source_details_file:
                     source_details["source_table"] = source_details_file["source_table"]
                 if "source_metadata" in source_details_file:
-                    source_metadata_dict = self.__delete_none(
-                        source_details_file["source_metadata"].asDict()
-                    )
-                    if "select_metadata_cols" in source_metadata_dict:
-                        select_metadata_cols = self.__delete_none(
-                            source_metadata_dict["select_metadata_cols"].asDict()
+                    source_details["source_metadata"] = (
+                        self.__serialize_source_metadata(
+                            source_details_file["source_metadata"]
                         )
-                        source_metadata_dict["select_metadata_cols"] = select_metadata_cols
-                    source_details["source_metadata"] = json.dumps(
-                        self.__delete_none(source_metadata_dict)
                     )
             if source_format.lower() == "snapshot":
                 snapshot_format = source_details_file.get("snapshot_format", None)
@@ -2237,6 +2944,30 @@ class OnboardDataflowspec:
             return None
         return json.dumps(parsed)
 
+    @staticmethod
+    def __has_quarantine_expectations(data_quality_expectations):
+        """Return whether serialized DQE contains quarantine rules."""
+        if not data_quality_expectations:
+            return False
+        parsed = json.loads(data_quality_expectations)
+        if not isinstance(parsed, dict):
+            return False
+        return bool(parsed.get("expect_or_quarantine"))
+
+    def __validate_cdc_flows_quarantine_expectations(
+        self, data_quality_expectations, cdc_apply_changes_flows, layer
+    ):
+        """Reject an unsupported multi-source CDC quarantine combination."""
+        if (
+            cdc_apply_changes_flows
+            and self.__has_quarantine_expectations(data_quality_expectations)
+        ):
+            raise ValueError(
+                f"{layer}_cdc_apply_changes_flows does not support "
+                "expect_or_quarantine expectations. Use expect, "
+                "expect_or_drop, or expect_or_fail instead."
+            )
+
     def __get_silver_dataflow_spec_dataframe(self, onboarding_df, env):
         """Get silver_dataflow_spec method transform onboarding dataframe to silver dataflowSpec dataframe.
 
@@ -2276,6 +3007,8 @@ class OnboardDataflowspec:
             # and silently dropped on non-UC pipelines.
             "rowFilter",
             "quarantineRowFilter",
+            "qualityConfig",
+            "dqeContract",
         ]
         data_flow_spec_schema = StructType(
             [
@@ -2312,6 +3045,8 @@ class OnboardDataflowspec:
                 StructField("cdcApplyChangesFlows", StringType(), True),
                 StructField("rowFilter", StringType(), True),
                 StructField("quarantineRowFilter", StringType(), True),
+                StructField("qualityConfig", StringType(), True),
+                StructField("dqeContract", StringType(), True),
             ]
         )
         data = []
@@ -2507,6 +3242,8 @@ class OnboardDataflowspec:
             silver_quarantine_target_details = None
             silver_quarantine_table_properties = None
             silver_quarantine_cluster_by = None
+            has_quarantine_expectations = False
+            quality_config = None
             if f"silver_data_quality_expectations_json_{env}" in onboarding_row:
                 silver_data_quality_expectations_json = onboarding_row[
                     f"silver_data_quality_expectations_json_{env}"
@@ -2515,19 +3252,72 @@ class OnboardDataflowspec:
                     data_quality_expectations = self.__get_data_quality_expecations(
                         silver_data_quality_expectations_json
                     )
-                silver_quarantine_target_details, silver_quarantine_table_properties = self.__get_quarantine_details(
+                    has_quarantine_expectations = (
+                        self.__has_quarantine_expectations(
+                            data_quality_expectations
+                        )
+                    )
+            quarantine_target_configured = (
+                "silver_quarantine_table" in onboarding_row
+                and bool(onboarding_row["silver_quarantine_table"])
+            )
+            if (
+                has_quarantine_expectations or quarantine_target_configured
+            ) and not self.__onboarding_value(onboarding_row, quality_engine_field("silver")):
+                (
+                    silver_quarantine_target_details,
+                    silver_quarantine_table_properties,
+                ) = self.__get_quarantine_details(
                     env, "silver", onboarding_row
                 )
-                silver_quarantine_cluster_by = self.__get_cluster_by_properties(
+                silver_quarantine_cluster_by = (
+                    self.__get_cluster_by_properties(
+                        onboarding_row,
+                        silver_quarantine_table_properties,
+                        "silver_quarantine_cluster_by",
+                    )
+                )
+            (
+                quality_config,
+                quality_quarantine_details,
+                quality_quarantine_properties,
+            ) = self.__get_quality_config(
+                env,
+                "silver",
+                onboarding_row,
+                silver_target_details,
+                self.__resolve_silver_quality_schema(
+                    env,
                     onboarding_row,
-                    silver_quarantine_table_properties,
-                    "silver_quarantine_cluster_by"
+                    bronze_target_details,
+                    silver_target_details["table"],
+                )
+                if self.__onboarding_value(
+                    onboarding_row, quality_engine_field("silver")
+                )
+                else None,
+            )
+            if quality_config:
+                silver_quarantine_target_details = quality_quarantine_details
+                silver_quarantine_table_properties = quality_quarantine_properties
+                silver_quarantine_cluster_by = DataflowSpecUtils.get_partition_cols(
+                    quality_quarantine_details.get("cluster_by")
                 )
             append_flows, append_flow_schemas = self.get_append_flows_json(
                 onboarding_row, layer="silver", env=env
             )
             silver_cdc_apply_changes_flows, _silver_cdc_flow_schemas = (
                 self.get_cdc_apply_changes_flows_json(onboarding_row, "silver", env)
+            )
+            self.__validate_cdc_flows_quarantine_expectations(
+                data_quality_expectations, silver_cdc_apply_changes_flows, "silver"
+            )
+            self.__validate_quarantine_target(
+                "silver",
+                env,
+                onboarding_row,
+                data_quality_expectations,
+                self.uc_enabled,
             )
             apply_changes_from_snapshot = None
             source_format = "delta"
@@ -2577,6 +3367,8 @@ class OnboardDataflowspec:
                 silver_cdc_apply_changes_flows,
                 silver_row_filter,
                 silver_quarantine_row_filter,
+                quality_config,
+                DQE_CONTRACT_VERSION,
             )
             data.append(silver_row)
             logger.info(f"silver_data ==== {data}")

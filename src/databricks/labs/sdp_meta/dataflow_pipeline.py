@@ -1,16 +1,24 @@
 """DataflowPipeline provide generic code using dataflowspec."""
 import json
 import logging
+from functools import wraps
 from typing import Callable, Optional
 import ast
 from pyspark import pipelines as dp
 from pyspark.sql import DataFrame
 from pyspark.sql.functions import expr, struct
 from pyspark.sql.types import StructType, StructField
-from databricks.labs.sdp_meta.dataflow_spec import BronzeDataflowSpec, SilverDataflowSpec, DataflowSpecUtils
+from databricks.labs.sdp_meta.dataflow_spec import (
+    BronzeDataflowSpec,
+    DataflowSpecUtils,
+    SilverDataflowSpec,
+)
 from databricks.labs.sdp_meta.pipeline_writers import AppendFlowWriter, DLTSinkWriter
 from databricks.labs.sdp_meta.__about__ import __version__
 from databricks.labs.sdp_meta.pipeline_readers import PipelineReaders
+from databricks.labs.sdp_meta.quality.fields import DQX_DIAGNOSTIC_COLUMNS, annotates_dqx
+from databricks.labs.sdp_meta.quality.projection import select_silver_columns
+from databricks.labs.sdp_meta.quality.targets import target_identity
 
 logger = logging.getLogger('databricks.labs.sdp_meta')
 logger.setLevel(logging.INFO)
@@ -130,6 +138,12 @@ class DataflowPipeline:
             self.cdcApplyChangesFlows = DataflowSpecUtils.get_cdc_apply_changes_flows(
                 dataflow_spec.cdcApplyChangesFlows
             )
+            if self._has_quarantine_expectations():
+                raise ValueError(
+                    "cdcApplyChangesFlows does not support "
+                    "expect_or_quarantine expectations. Use expect, "
+                    "expect_or_drop, or expect_or_fail instead."
+                )
         else:
             self.cdcApplyChangesFlows = None
         if dataflow_spec.appendFlows:
@@ -197,12 +211,17 @@ class DataflowPipeline:
             bool: True if a view should be created, False otherwise.
         """
         # if sourceDetails is provided and snapshot_format is delta, then create a view
-        # if next_snapshot_and_version is provided, then do not create a view
+        # if a snapshot spec uses next_snapshot_and_version, then do not create a view
         # otherwise create a view
         if (self.dataflowSpec.sourceDetails and self.dataflowSpec.sourceDetails.get("snapshot_format") == "delta"):
             self.next_snapshot_and_version_from_source_view = True
             return True
-        elif self.next_snapshot_and_version:
+        source_format = getattr(self.dataflowSpec, "sourceFormat", None)
+        if (
+            self.next_snapshot_and_version
+            and isinstance(source_format, str)
+            and source_format.lower() == "snapshot"
+        ):
             return False
         return True
 
@@ -253,22 +272,31 @@ class DataflowPipeline:
                     json.loads(flow_schema) if flow_schema else None
                 )
                 if append_flow.source_format == "cloudFiles":
-                    dp.temporary_view(pipeline_reader.read_dlt_cloud_files,
-                                      name=f"{append_flow.name}_view",
-                                      comment=f"append flow input dataset view for {append_flow.name}_view"
-                                      )
+                    reader = pipeline_reader.read_dlt_cloud_files
                 elif append_flow.source_format == "delta":
-                    dp.temporary_view(pipeline_reader.read_dlt_delta,
-                                      name=f"{append_flow.name}_view",
-                                      comment=f"append flow input dataset view for {append_flow.name}_view"
-                                      )
+                    reader = pipeline_reader.read_dlt_delta
                 elif append_flow.source_format == "eventhub" or append_flow.source_format == "kafka":
-                    dp.temporary_view(pipeline_reader.read_kafka,
-                                      name=f"{append_flow.name}_view",
-                                      comment=f"append flow input dataset view for {append_flow.name}_view"
-                                      )
+                    reader = pipeline_reader.read_kafka
+                else:
+                    continue
+                dp.temporary_view(
+                    self._append_flow_view_factory(reader),
+                    name=f"{append_flow.name}_view",
+                    comment=(
+                        f"append flow input dataset view for "
+                        f"{append_flow.name}_view"
+                    ),
+                )
         else:
             raise Exception(f"Append Flows not found for dataflowSpec={self.dataflowSpec}")
+
+    def _append_flow_view_factory(self, reader):
+        """Apply the parent flow's custom transform to an append source."""
+        @wraps(reader)
+        def transformed_reader():
+            return self.apply_custom_transform_fun(reader())
+
+        return transformed_reader
 
     def read_cdc_flows(self):
         """Create a DLT temporary view per CDC flow (issue #294).
@@ -350,16 +378,136 @@ class DataflowPipeline:
 
     def write(self):
         """Write DLT."""
-        if self.dataflowSpec.sinks:
-            dlt_sinks = DataflowSpecUtils.get_sinks(self.dataflowSpec.sinks, self.spark)
-            for dlt_sink in dlt_sinks:
-                DLTSinkWriter(self.spark, dlt_sink, self.view_name).write_to_sink()
+        self._validate_quality_preflight()
+        quality_enabled = bool(
+            getattr(self.dataflowSpec, "qualityConfig", None)
+        )
+        if quality_enabled:
+            if isinstance(self.dataflowSpec, BronzeDataflowSpec):
+                self.write_bronze()
+            elif isinstance(self.dataflowSpec, SilverDataflowSpec):
+                self.write_silver()
+            else:
+                raise Exception(
+                    "Dataflow write not supported for type= "
+                    f"{type(self.dataflowSpec)}"
+                )
+            # Quality sinks must consume the declared main dataset, not the
+            # unchecked input view. This preserves engine routing, native
+            # drop/fail expectations, row filters, and diagnostic cleanup.
+            main_table = self._get_target_table_info()[1]
+            if self.dataflowSpec.sinks and annotates_dqx(json.loads(self.dataflowSpec.qualityConfig)):
+                self._write_sinks(main_table, drop_columns=DQX_DIAGNOSTIC_COLUMNS)
+            else:
+                self._write_sinks(main_table)
+            return
+
+        self._write_sinks(self.view_name)
         if isinstance(self.dataflowSpec, BronzeDataflowSpec):
             self.write_bronze()
         elif isinstance(self.dataflowSpec, SilverDataflowSpec):
             self.write_silver()
         else:
-            raise Exception(f"Dataflow write not supported for type= {type(self.dataflowSpec)}")
+            raise Exception(
+                f"Dataflow write not supported for type= {type(self.dataflowSpec)}"
+            )
+
+    def _write_sinks(self, source_view_name, **writer_options):
+        if self.dataflowSpec.sinks:
+            dlt_sinks = DataflowSpecUtils.get_sinks(self.dataflowSpec.sinks, self.spark)
+            for dlt_sink in dlt_sinks:
+                DLTSinkWriter(
+                    self.spark, dlt_sink, source_view_name, **writer_options
+                ).write_to_sink()
+
+    def _validate_quality_preflight(self):
+        """Reject invalid quality-engine rows before declaring output datasets."""
+        quality_config_json = getattr(self.dataflowSpec, "qualityConfig", None)
+        legacy_config = getattr(self.dataflowSpec, "dataQualityExpectations", None)
+        if quality_config_json and legacy_config:
+            raise ValueError(
+                f"Flow {self.dataflowSpec.dataFlowId} cannot combine "
+                "qualityConfig with dataQualityExpectations"
+            )
+        if not quality_config_json:
+            return
+        try:
+            quality_config = json.loads(quality_config_json)
+        except (TypeError, json.JSONDecodeError) as err:
+            raise ValueError(
+                f"Flow {self.dataflowSpec.dataFlowId} has invalid qualityConfig JSON"
+            ) from err
+        from databricks.labs.sdp_meta.quality.validation import (
+            validate_runtime_quality_config,
+        )
+        validate_runtime_quality_config(quality_config)
+        if quality_config.get("migration") == "full_refresh":
+            raise ValueError(
+                f"Flow {self.dataflowSpec.dataFlowId} has a pending quality "
+                "migration; run the managed selective full refresh before "
+                "starting this pipeline"
+            )
+
+        unsupported = []
+        if getattr(self.dataflowSpec, "cdcApplyChanges", None):
+            unsupported.append("cdcApplyChanges")
+        if getattr(self.dataflowSpec, "cdcApplyChangesFlows", None):
+            unsupported.append("cdcApplyChangesFlows")
+        if getattr(self.dataflowSpec, "applyChangesFromSnapshot", None):
+            unsupported.append("applyChangesFromSnapshot")
+        if getattr(self.dataflowSpec, "appendFlows", None):
+            unsupported.append("appendFlows")
+        if getattr(
+            self.dataflowSpec, "sourceFormat", ""
+        ).lower() == "snapshot":
+            unsupported.append("snapshot sourceFormat")
+        if unsupported:
+            raise ValueError(
+                f"Flow {self.dataflowSpec.dataFlowId} quality engine does not support: "
+                f"{', '.join(unsupported)}"
+            )
+
+        quarantine_target = self._get_quarantine_target_details()
+        if not annotates_dqx(quality_config):
+            required = ("database", "table") if self.uc_enabled else ("database", "table", "path")
+            missing = [
+                field for field in required
+                if not str(quarantine_target.get(field) or "").strip()
+            ]
+            if missing:
+                raise ValueError(
+                    f"Flow {self.dataflowSpec.dataFlowId} quality engine requires complete "
+                    f"quarantineTargetDetails; missing: {', '.join(missing)}"
+                )
+        configured_targets = {
+            "main": self._get_target_details(),
+            "quarantine": quarantine_target,
+        }
+        snapshot_targets = quality_config["output_targets"]
+        mismatches = [
+            name
+            for name, configured in configured_targets.items()
+            if target_identity(
+                configured, include_path=not self.uc_enabled
+            )
+            != target_identity(
+                snapshot_targets[name],
+                include_path=not self.uc_enabled,
+            )
+        ]
+        if mismatches:
+            raise ValueError(
+                f"Flow {self.dataflowSpec.dataFlowId} output target details "
+                "differ from its immutable qualityConfig snapshot: "
+                + ", ".join(mismatches)
+            )
+
+    def write_layer_with_quality_engine(self):
+        """Declare main and quarantine outputs through the shared quality writer."""
+        # Keep optional quality-engine dependencies off the legacy import path.
+        from databricks.labs.sdp_meta.quality.writer import QualityEngineWriter
+
+        return QualityEngineWriter(self).write()
 
     def _get_target_table_info(self):
         """Extract target table information from dataflow spec."""
@@ -407,6 +555,9 @@ class DataflowPipeline:
     def write_layer_table(self):
         """Write Bronze or Silver tables using unified logic."""
         is_bronze = isinstance(self.dataflowSpec, BronzeDataflowSpec)
+        if getattr(self.dataflowSpec, "qualityConfig", None):
+            self.write_layer_with_quality_engine()
+            return
         # Handle special cases first
         if is_bronze:
             bronze_spec = self.dataflowSpec
@@ -419,7 +570,7 @@ class DataflowPipeline:
                 self._handle_append_flows()
                 return
             # Handle data quality expectations for bronze
-            if bronze_spec.dataQualityExpectations:
+            if bronze_spec.dataQualityExpectations and not self.cdcApplyChangesFlows:
                 self.write_layer_with_dqe()
                 self._handle_append_flows()
                 return
@@ -431,7 +582,7 @@ class DataflowPipeline:
                 self._handle_append_flows()
                 return
             # Handle data quality expectations for silver
-            if silver_spec.dataQualityExpectations:
+            if silver_spec.dataQualityExpectations and not self.cdcApplyChangesFlows:
                 self.write_layer_with_dqe()
                 self._handle_append_flows()
                 return
@@ -454,6 +605,15 @@ class DataflowPipeline:
         """Handle append flows if they exist."""
         if self.dataflowSpec.appendFlows:
             self.write_append_flows()
+
+    def _has_quarantine_expectations(self) -> bool:
+        """Return whether this spec declares non-empty quarantine expectations."""
+        if not self.dataflowSpec.dataQualityExpectations:
+            return False
+        expectations = json.loads(self.dataflowSpec.dataQualityExpectations)
+        return isinstance(expectations, dict) and bool(
+            expectations.get("expect_or_quarantine")
+        )
 
     def write_bronze(self):
         """Write Bronze tables."""
@@ -502,10 +662,11 @@ class DataflowPipeline:
         where_clause = silver_dataflow_spec.whereClause
         raw_delta_table_stream = self.spark.readStream.table(
             f"{source_cl_name}{source_database}.{source_table}"
-        ).selectExpr(*select_exp) if self.uc_enabled else self.spark.readStream.load(
+        ) if self.uc_enabled else self.spark.readStream.load(
             path=source_details.get("path"),
             format="delta"
-        ).selectExpr(*select_exp)
+        )
+        raw_delta_table_stream = select_silver_columns(raw_delta_table_stream, select_exp)
         raw_delta_table_stream = self.__apply_where_clause(where_clause, raw_delta_table_stream)
         return raw_delta_table_stream.schema
 
@@ -613,9 +774,9 @@ class DataflowPipeline:
     def write_layer_with_dqe(self):
         """Write Bronze or Silver table with data quality expectations."""
         is_bronze = isinstance(self.dataflowSpec, BronzeDataflowSpec)
+        flow_id = getattr(self.dataflowSpec, "dataFlowId", "<unknown>")
         data_quality_expectations_json = json.loads(self.dataflowSpec.dataQualityExpectations)
 
-        dlt_table_with_expectation = None
         expect_or_quarantine_dict = None
         expect_all_dict, expect_all_or_drop_dict, expect_all_or_fail_dict = self.get_dq_expectations()
         # Both bronze and silver layers support quarantine tables
@@ -634,7 +795,6 @@ class DataflowPipeline:
                 and self.dataflowSpec.clusterByAuto is not None
                 else False
             )
-
             # Create base table with expectations
             if expect_all_dict:
                 dlt_table_with_expectation = dp.expect_all(expect_all_dict)(
@@ -651,7 +811,7 @@ class DataflowPipeline:
                     )
                 )
             if expect_all_or_fail_dict:
-                if expect_all_dict is None:
+                if not expect_all_dict:
                     dlt_table_with_expectation = dp.expect_all_or_fail(expect_all_or_fail_dict)(
                         dp.table(
                             self.write_to_delta,
@@ -669,7 +829,7 @@ class DataflowPipeline:
                     dlt_table_with_expectation = dp.expect_all_or_fail(expect_all_or_fail_dict)(
                         dlt_table_with_expectation)
             if expect_all_or_drop_dict:
-                if expect_all_dict is None and expect_all_or_fail_dict is None:
+                if not expect_all_dict and not expect_all_or_fail_dict:
                     dlt_table_with_expectation = dp.expect_all_or_drop(expect_all_or_drop_dict)(
                         dp.table(
                             self.write_to_delta,
@@ -686,6 +846,26 @@ class DataflowPipeline:
                 else:
                     dlt_table_with_expectation = dp.expect_all_or_drop(expect_all_or_drop_dict)(
                         dlt_table_with_expectation)
+            if (
+                not expect_all_dict
+                and not expect_all_or_fail_dict
+                and not expect_all_or_drop_dict
+            ):
+                # ``expect_or_quarantine`` must still declare the primary
+                # output. Keep its existing row-routing semantics unchanged;
+                # the separately registered quarantine table below handles
+                # the configured quarantine predicate.
+                dlt_table_with_expectation = dp.table(
+                    self.write_to_delta,
+                    name=f"{target_table}",
+                    table_properties=self.dataflowSpec.tableProperties,
+                    partition_cols=DataflowSpecUtils.get_partition_cols(self.dataflowSpec.partitionColumns),
+                    cluster_by=DataflowSpecUtils.get_partition_cols(self.dataflowSpec.clusterBy),
+                    cluster_by_auto=cluster_by_auto,
+                    path=target_path,
+                    comment=target_comment,
+                    row_filter=self._get_row_filter(),
+                )
             # Handle quarantine table (Bronze and Silver layers)
         if expect_or_quarantine_dict:
             q_partition_cols = None
@@ -715,9 +895,19 @@ class DataflowPipeline:
             quarantine_db = quarantine_target_details.get('database', '')
             quarantine_table_name = quarantine_target_details.get('table', '')
 
-            # Check if quarantine_table_name is not empty (handles both None and empty string)
+            # Legacy onboarding allows missing targets on both old and newly
+            # written rows. The primary output has already been registered.
             if not quarantine_table_name or quarantine_table_name.strip() == '':
-                logger.warning("Quarantine table name is empty or None. Skipping quarantine table creation.")
+                layer_name = "bronze" if is_bronze else "silver"
+                msg = (
+                    f"Flow {flow_id} ({layer_name}) has expect_or_quarantine rules but "
+                    f"{layer_name}_quarantine_table is missing or empty"
+                )
+                logger.error(
+                    msg
+                    + "; skipping legacy quarantine output. "
+                    "Re-onboard with the field set to enable quarantine."
+                )
                 return
 
             quarantine_table = self._build_table_name(quarantine_cl, quarantine_db, quarantine_table_name)
@@ -1191,7 +1381,7 @@ class DataflowPipeline:
     def _apply_transformations(self, df, select_exp=None, where_clause=None):
         """Apply common transformations (select and where) to a DataFrame."""
         if select_exp:
-            df = df.selectExpr(*select_exp)
+            df = select_silver_columns(df, select_exp)
         if where_clause:
             where_clause_str = " ".join(where_clause)
             if len(where_clause_str.strip()) > 0:

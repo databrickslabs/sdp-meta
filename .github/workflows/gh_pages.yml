@@ -1,11 +1,10 @@
 name: Deploy documentation
 
+# Documentation is deployed to the gh-pages branch with
+# .github/scripts/deploy-docs.sh, matching the DQX release process.
+# Keep this workflow available for explicit recovery runs without triggering
+# an invalid, jobless workflow run on every branch push.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "docs/**"
-      - ".github/workflows/gh_pages.yml"
   workflow_dispatch:
 
 permissions:
@@ -24,25 +23,43 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node
-        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "20"
           cache: "npm"
           cache-dependency-path: docs/package-lock.json
 
+      # npm 10.8.2 reported "Exit handler never called!" in the failed build
+      # and left node_modules incomplete. Pin the replacement for reproducible
+      # documentation builds.
+      - name: Setup npm
+        run: npm install --global npm@11.6.2
+
       - name: Install dependencies
-        run: cd docs && npm ci
+        working-directory: docs
+        run: |
+          node --version
+          npm --version
+          npm config get registry
+          npm ci --no-audit --no-fund
+          test -x node_modules/.bin/docusaurus || {
+            echo "ERROR: docusaurus binary missing after npm ci."
+            echo "Installed @docusaurus packages:"
+            ls node_modules/@docusaurus 2>/dev/null || true
+            exit 1
+          }
 
       - name: Build
-        run: cd docs && npm run build
+        working-directory: docs
+        run: npm run build
         env:
           NODE_ENV: production
 
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: docs/build
 
@@ -60,4 +77,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deploy
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -21,8 +21,8 @@ git clone https://github.com/databrickslabs/sdp-meta.git
 cd sdp-meta
 python -m venv .venv
 source .venv/bin/activate
-pip install databricks-sdk
-export PYTHONPATH=$(pwd)
+python -m pip install --upgrade pip
+python -m pip install -r requirements-dev.txt
 ```
 
 ## Running integration tests
@@ -92,6 +92,43 @@ python integration_tests/run_integration_tests.py \
 |---|---|
 | `--kafka_topic_name` | Kafka topic name |
 | `--kafka_broker` | Broker address, e.g. `host:9092` |
+
+## Testing backward-compatible upgrades
+
+`integration_tests/run_backward_compat_tests.py` verifies that an existing
+pipeline continues working when its installed package is upgraded. It runs
+both versions against the same pipeline IDs and checkpoints:
+
+1. Phase 1 builds and installs the source wheel, onboards the legacy
+   configuration, runs Bronze and Silver, and records baseline row counts.
+2. Phase 2 swaps the existing pipelines to the target install specification,
+   adds an incremental input batch, reruns Bronze and Silver, and verifies data
+   preservation, incremental growth, package resolution, and legacy imports.
+
+The default run tests the released legacy-to-current upgrade:
+
+```bash
+python integration_tests/run_backward_compat_tests.py \
+  --uc_catalog_name=<your_catalog> \
+  --profile=<profile-name>
+```
+
+Use `--build_target_from_worktree` while testing uncommitted target-side
+changes. The source wheel still comes from the pinned source Git ref:
+
+```bash
+python integration_tests/run_backward_compat_tests.py \
+  --uc_catalog_name=<your_catalog> \
+  --install_mode=local \
+  --build_target_from_worktree \
+  --profile=<profile-name>
+```
+
+For v0.2.0 targets, Phase 2 uses only the canonical
+`databricks-labs-sdp-meta` distribution, namespace imports, runner, and
+`sdp_meta_*` configuration. Historical source fixtures remain available to
+prove that data, checkpoints, and persisted specifications survive a
+controlled in-place migration; they are not a supported v0.2 runtime surface.
 
 ## Test output
 

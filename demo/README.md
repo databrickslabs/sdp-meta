@@ -1,15 +1,63 @@
-# [SDP-META](https://github.com/databrickslabs/sdp-meta) DEMOs
- 1. [Interactive Demo (Notebook)](#interactive-demo-notebook): **Start here.** A fully self-contained Databricks notebook covering all SDP-META features end-to-end — no CLI required.
- 2. [DAIS 2023 DEMO](#dais-2023-demo): Showcases SDP-META's capabilities of creating Bronze and Silver pipelines with initial and incremental mode automatically.
- 3. [Databricks Techsummit Demo](#databricks-tech-summit-fy2024-demo): 100s of data sources ingestion in bronze and silver pipelines automatically.
- 4. [Append FLOW Autoloader Demo](#append-flow-autoloader-file-metadata-demo): Write to same target from multiple sources using [dp.append_flow](https://docs.databricks.com/aws/en/ldp/developer/ldp-python-ref-append-flow) and adding [File metadata column](https://docs.databricks.com/aws/en/ingestion/file-metadata-column)
- 5. [Append FLOW Eventhub Demo](#append-flow-eventhub-demo): Write to same target from multiple sources using [dp.append_flow](https://docs.databricks.com/aws/en/ldp/developer/ldp-python-ref-append-flow) and adding [File metadata column](https://docs.databricks.com/aws/en/ingestion/file-metadata-column)
- 6. [Silver Fanout Demo](#silver-fanout-demo): This demo showcases the implementation of fanout architecture in the silver layer.
- 7. [Apply Changes From Snapshot Demo](#apply-changes-from-snapshot-demo): This demo showcases the implementation of ingesting from snapshots in bronze layer
-8. [Lakeflow Spark Declarative Pipelines Sink Demo](#lakeflow-declarative-pipelines-sink-demo): This demo showcases the implementation of write to external sinks like delta and kafka
-9. [Multi-Source AUTO CDC Demo](#multi-source-auto-cdc-demo): Merge N regional CDC sources into ONE silver target table using [`dp.create_auto_cdc_flow`](https://docs.databricks.com/aws/en/dlt-ref/dlt-python-ref-apply-changes) called N times against the same streaming table, with per-flow `select_exp` normalization.
-10. [Row Filter Demo](#row-filter-demo): UC Row-Level Security via `bronze_row_filter` / `silver_row_filter` — single-flow standalone demo that creates the row-filter UDF, runs one combined Bronze+Silver pipeline (`layer=bronze_silver`), and asserts the filter is enforced.
-11. [DAB Demo](#dab-demo): End-to-end walkthrough of the `databricks labs sdp-meta bundle-*` CLI — scaffold a Declarative Automation Bundle, append flows, validate, deploy, and run onboarding + Lakeflow Spark Declarative Pipelines from one driver script. See [`DAB_README.md`](../DAB_README.md) for the full CLI / template / recipe reference.
+# [SDP-META](https://github.com/databrickslabs/sdp-meta) demos
+
+Choose a broad walkthrough first, then use a focused demo when you need an
+isolated, CI-friendly example of one feature. Several focused demos are also
+covered by the Interactive Demo; their standalone versions are useful for
+shorter runs, debugging, and feature validation.
+
+## Start here
+
+- **[Interactive Demo (Notebook)](#interactive-demo-notebook)** — recommended
+  first experience. It covers the SDP-META feature set end-to-end without
+  requiring the CLI.
+- **[DAB Demo](#dab-demo)** — use this to learn the
+  `databricks labs sdp-meta bundle-*` workflow and deploy a generated bundle.
+- **[At-Scale Auto Loader Demo](#at-scale-auto-loader-demo)** — use this to
+  demonstrate 100 metadata-driven Bronze and Silver flows, schema strategies,
+  evolution, quarantine, custom Silver logic, and Gold aggregation.
+
+## Focused feature demos
+
+### Ingestion and schema
+
+- **[Auto Loader Schema Evolution](#auto-loader-schema-evolution-demo)** —
+  inference, schema hints, additive evolution, and rescued data in one feed.
+- **[Append Flow with Auto Loader](#append-flow-autoloader-file-metadata-demo)**
+  — combine file sources into one target and retain file metadata.
+- **[Append Flow with Event Hubs](#append-flow-eventhub-demo)** — combine
+  multiple Event Hubs topics into the same target.
+
+### Transformations and CDC
+
+- **[Multi-Source AUTO CDC](#multi-source-auto-cdc-demo)** — normalize and
+  merge regional CDC sources into one Silver target.
+- **[Apply Changes From Snapshot](#apply-changes-from-snapshot-demo)** —
+  process CSV and Delta snapshots with SCD Type 1 and Type 2 behavior.
+- **[Silver Fanout](#silver-fanout-demo)** — produce multiple filtered Silver
+  tables from one Bronze table.
+
+### Data quality
+
+- **[Standalone DQX Demo](#standalone-dqx-demo)** — compare annotation and
+  quarantine in two Bronze flows reading the same customers feed.
+
+### Governance and destinations
+
+- **[Row Filter](#row-filter-demo)** — apply and validate Unity Catalog
+  row-level security on Bronze and Silver tables.
+- **[Lakeflow Spark Declarative Pipelines Sink](#lakeflow-spark-declarative-pipelines-sink-demo)**
+  — write pipeline output to Delta and Kafka destinations.
+
+## Historical demos
+
+These demos are retained for their original conference material. For new work,
+prefer the modern demos above.
+
+- **[DAIS 2023](#dais-2023-demo)** — original initial-load, incremental CDC,
+  and metadata-driven onboarding presentation.
+- **[Databricks Tech Summit FY2024](#databricks-tech-summit-fy2024-demo)** —
+  original hundreds-of-sources demonstration, superseded by the
+  [At-Scale Auto Loader Demo](#at-scale-auto-loader-demo).
 
 
 # Interactive Demo (Notebook)
@@ -24,7 +72,7 @@ end-to-end with no CLI setup required.
 
 | Stage | Feature |
 |-------|---------|
-| 1 | Setup — UC catalog, schemas, volume, **row-filter UDF**, config files, synthetic data |
+| 1 | Setup — UC catalog, schemas, volume, **row-filter UDF**, selected quality-engine rules, synthetic data |
 | 2 | Onboarding — JSON → DataflowSpec tables (`bronze_dataflowspec`, `silver_dataflowspec`) |
 | 3 | Pipeline creation and first run (fully automated via Databricks SDK) |
 | 4 | Validate initial Bronze + Silver tables, quarantine tables, SCD Type 2 history |
@@ -36,12 +84,16 @@ end-to-end with no CLI setup required.
 | 10 | DLT Sink — write Bronze output to an external Delta table |
 | 11 | **Multi-Source AUTO CDC** — three regional CDC sources (US / EU / APAC with distinct column shapes) merged into one unified `customers_regional` silver target via `silver_cdc_apply_changes_flows` |
 | 12 | Row-Level Filtering — verify UC `ROW FILTER` is enforced on Bronze + Silver `customers` |
+| 13 | Auto Loader Schema Inference & Evolution — infer without DDL, apply schema hints, add a new column, and preserve an incompatible value in rescued data |
 
 ## Features Demonstrated
 
 - Metadata-driven onboarding (JSON or YAML → DataflowSpec → generic pipeline)
-- CloudFiles (Autoloader) ingestion with schema enforcement
+- CloudFiles (Auto Loader) ingestion with schema enforcement
+- Auto Loader schema inference, hints, additive evolution, and rescued data
 - Data quality rules: `expect_or_drop` and `expect_or_quarantine`
+- Selectable Bronze quality implementation: legacy DQE, built-in Lakeflow, or Databricks Labs DQX
+- DQX error/warning diagnostic columns and compatible dependency installation when DQX is selected
 - Quarantine tables for bad records
 - CDC with `apply_changes` (SCD Type 2)
 - Liquid clustering (`cluster_by_auto`)
@@ -53,6 +105,7 @@ end-to-end with no CLI setup required.
 - `dp.create_sink` — write to external Delta destinations
 - **Multi-source AUTO CDC** — N `dp.create_auto_cdc_flow` calls against one streaming silver target, with per-flow `source_format` / `source_details` / `select_exp` normalizing each region's raw column shape before the merge (Stage 11)
 - `bronze_row_filter` / `silver_row_filter` — UC Row-Level Security via `ROW FILTER` (Stage 12)
+- Native SDP SQL Gold — no Gold DataflowSpec; a separate SQL pipeline reads published Silver and derives Gold-to-Gold ordering (Stage 13)
 - All Lakeflow Spark Declarative Pipelines created with `serverless=True`
 
 ## Prerequisites
@@ -71,10 +124,12 @@ The notebook is fully driven by widgets at the top — same ones the headless la
 | `uc_schema_name` | text, default `retail_data` | Schema within the catalog. Same identifier rules as above. The demo creates `<schema>_bronze`, `<schema>_silver`, `<schema>_pipeline_default` underneath. |
 | `data_source` | dropdown `dbdatagen` (default) / `github` | `dbdatagen` generates synthetic retail data with `dbldatagen` (no internet needed); `github` downloads fixed CSVs from the sdp-meta repo (requires outbound internet from the workspace). |
 | `onboarding_format` | dropdown `json` (default) / `yml` | Whether the rendered onboarding spec + silver-transformations files are written as JSON or YAML. The demo reads back the matching `demo/conf/<format>/sample_onboarding.<ext>` template. |
+| `quality_engine` | dropdown `legacy` (default) / `lakeflow` / `dqx` | Quality implementation for the standard customers, transactions, products, and stores Bronze feeds. `lakeflow` and `dqx` populate the new `bronze_quality_*` onboarding fields. Silver uses CDC and retains its existing legacy expectations. DQX is installed only when selected. |
+| `dqx_output_mode` | dropdown `annotate` (default) / `quarantine` | `annotate` requires an SDP-META build with annotation support and keeps diagnostics in Bronze. `quarantine` also works with older DQX-capable builds and writes flagged rows to a separate table. Start a fresh demo run when switching modes. Other engines ignore this widget. |
 | `install_source` | dropdown `git_branch` (default) / `whl_file` | Where to install SDP-META from. `git_branch` runs `pip install git+https://github.com/databrickslabs/sdp-meta.git@<git_branch>`; `whl_file` runs `pip install <whl_file_path>` against a Volume / Workspace path. Use `whl_file` when validating local changes that aren't pushed yet. |
 | `whl_file_path` | text, default empty | Path to the wheel when `install_source=whl_file`, e.g. `/Volumes/<catalog>/<schema>/<volume>/databricks_labs_sdp_meta-<version>-py3-none-any.whl`. Required when `install_source=whl_file`; ignored otherwise. |
-| `validate_counts` | dropdown `false` (default) / `true` | When `true`, the final cell turns the demo into a smoke test: it asserts deterministic row counts (`bronze.orders == 7`, `bronze.iot_events == 5`, snapshot tables `>= LOAD_2 size`, multi-source CDC bronze `customers_{us,eu,apac}_cdc == 5` each, silver `customers_regional == 6`) and non-empty for every demo-produced bronze / silver / quarantine table, raising a single `AssertionError` listing every failure. Use in CI / pre-release smoke runs. |
-| `cleanup` | dropdown `false` (default) / `true` | When `true`, the cleanup cell at the bottom drops every per-run resource the demo created: pipelines (main / snapshot / sink / multi-source CDC), runner notebooks (`runner_notebook_path`, `snapshot_runner_path`), and per-run schemas (`<schema>_bronze`, `<schema>_silver`, `<schema>_pipeline_default`, `<schema>` itself — including its config volume). The user-supplied UC catalog is **intentionally preserved** because it's shared across runs. |
+| `validate_counts` | dropdown `false` (default) / `true` | When `true`, the final cell turns the demo into a smoke test: it asserts deterministic row counts (`bronze.orders == 7`, `bronze.iot_events == 5`, `bronze.events_inferred == 5`, snapshot tables `>= LOAD_2 size`, multi-source CDC bronze `customers_{us,eu,apac}_cdc == 5` each, silver `customers_regional == 6`) and non-empty for every demo-produced bronze / silver / quarantine table, raising a single `AssertionError` listing every failure. Use in CI / pre-release smoke runs. |
+| `cleanup` | dropdown `false` (default) / `true` | When `true`, the cleanup cell verifies recorded schema and pipeline ownership before removing per-run resources. Gold has separate ownership checks and its schema is dropped only when empty. The user-supplied UC catalog is always preserved. |
 
 ## Option A — Run interactively in the workspace
 
@@ -94,7 +149,50 @@ The notebook is fully driven by widgets at the top — same ones the headless la
 
 ## Option B — Run headless via the launcher (CI-friendly)
 
-`demo/launch_interactive_demo.py` uploads the demo notebook (and the sibling `demo/conf/<fmt>/sample_onboarding.<ext>` files, so the workspace-co-located lookup always works), submits a one-time serverless job that runs it, prints + opens the run-page URL in your browser immediately so you can watch it live, and waits for completion. On failure it still surfaces the run URL in the summary — no traceback hunting required.
+`demo/launch_interactive_demo.py` uploads the demo notebook, sibling
+`demo/conf/` files, and shared `demo/gold/models/*.sql`, submits a one-time
+serverless job, opens its run page, and waits for completion. The same Gold SQL
+files are used by the DAB Gold scenario, preventing the two demos from drifting.
+
+With `gold_enabled=true`, Stage 14 runs a second, standalone Gold pipeline.
+It seeds four transactions in a Unity Catalog table in the run's config schema,
+scaffolds a Gold-only bundle, and shows the YAML brief and checked-in reviewed
+SQL. The notebook downloads a pinned Databricks CLI release from GitHub,
+deploys and runs the generated bundle as the notebook identity, and verifies
+the exact `customer_sales` rows: `C001 → 2`, `C002 → 1`, `C003 → 1`. This stage
+does not consume any SDP-META Bronze or Silver outputs or call an LLM.
+With cleanup on, it destroys the standalone bundle after verification; otherwise
+the result stays available in the run's config schema.
+
+For a customer walkthrough that skips the full demo, add `--gold-only`:
+
+```commandline
+python demo/launch_interactive_demo.py --profile <your_profile> --gold-only \
+    --uc-catalog-name <your_catalog> --build-and-upload-whl \
+    --uc-schema-name <wheel_volume_schema> --uc-volume-name sdp_meta_wheels
+```
+
+The Gold-only notebook shows the four source rows, the YAML brief, reviewed
+SQL, bundle resources, deployment progress, and the verified materialized
+view in separate steps. It needs no Bronze or Silver setup. You can also
+reuse a wheel with `--install-source whl_file --whl-file-path <volume_path>`.
+For guidance on organizing, testing, and refreshing multiple models, see
+[Run Gold at scale](../docs/docs/guides/gold-at-scale.md).
+
+With `--cleanup true`, Gold-only attempts cleanup even if deployment, refresh,
+or verification fails. To clean up a retained run or retry incomplete cleanup,
+use the original workspace identity, catalog, resolved demo schema, and wheel:
+
+```commandline
+python demo/launch_interactive_demo.py --gold-only --cleanup-only \
+    --profile <your_profile> --uc-catalog-name <your_catalog> \
+    --uc-schema-name <original_demo_schema> \
+    --install-source whl_file --whl-file-path <original_wheel_path>
+```
+
+For runs launched with `--build-and-upload-whl`, use the demo schema and wheel
+path printed by the launcher, not the wheel staging schema. Cleanup never
+adopts a schema without a matching ownership record.
 
 ```commandline
 # CI smoke run — assert row counts and tear down every per-run resource
@@ -104,6 +202,8 @@ python demo/launch_interactive_demo.py \
     --install-source whl_file \
     --whl-file-path /Volumes/<catalog>/<schema>/<volume>/databricks_labs_sdp_meta-<version>-py3-none-any.whl \
     --data-source dbdatagen \
+    --quality-engine dqx \
+    --dqx-output-mode annotate \
     --validate-counts true \
     --cleanup true \
     --timeout-minutes 25
@@ -133,21 +233,62 @@ Run `python demo/launch_interactive_demo.py --help` for the full flag surface. S
 | `--build-and-upload-whl` | sets `install_source=whl_file` + `whl_file_path=<uploaded path>` | Builds the local sdp-meta wheel via `bundle_prepare_wheel` and uploads it to `/Volumes/<catalog>/<uc-schema-name>/<uc-volume-name>/`. Requires `--uc-schema-name` and `--uc-volume-name`. |
 | `--data-source` | `data_source` | `dbdatagen` (default) or `github`. |
 | `--onboarding-format` | `onboarding_format` | `json` (default) or `yml`. |
+| `--quality-engine` | `quality_engine` | `legacy` (default), `lakeflow`, or `dqx`. |
+| `--dqx-output-mode` | `dqx_output_mode` | `annotate` (default) or `quarantine`; applies only with `--quality-engine dqx`. |
+| `--gold-enabled` | `gold_enabled` | `true` (default) runs integrated and standalone Gold; `false` skips both. |
 | `--validate-counts` | `validate_counts` | `true` (default for the launcher) or `false`. When `true`, the job FAILS on row-count regression. |
 | `--cleanup` | `cleanup` | `false` (default) or `true`. Set `true` for CI runs that need to leave the workspace clean. |
-| `--timeout-minutes` | n/a (driver) | Max wall-clock for the launcher to wait on the job. Default 90; for cold workspaces with all 4 pipelines, 20-25 is comfortable. |
+| `--timeout-minutes` | n/a (driver) | Max wall-clock for the launcher to wait on the job. Default 90; for cold workspaces with all 5 pipelines, 25-35 is comfortable. |
 
-Each launch gets a unique, scannable name in the workspace **Job Runs** UI of the form `sdp-meta-demo-<UTC-timestamp>-<catalog>-<run-id>`, e.g. `sdp-meta-demo-20260427T201235Z-ravi_dlt_meta_uc-57f84fe925a1`. The same `<run-id>` flows through the per-run workspace path (`/Users/<me>/sdp_meta_demo_runs/<run-id>/demo/...`) and the per-run schema (`sdp_meta_demo_<run-id>`) so concurrent runs never collide on bronze / silver tables.
+Each launch gets a unique, scannable name in the workspace **Job Runs** UI of the form `sdp-meta-demo-<UTC-timestamp>-<catalog>-<run-id>`, e.g. `sdp-meta-demo-20260427T201235Z-sdp_meta_uc-57f84fe925a1`. The same `<run-id>` flows through the per-run workspace path (`/Users/<me>/sdp_meta_demo_runs/<run-id>/demo/...`) and the per-run schema (`sdp_meta_demo_<run-id>`) so concurrent runs never collide on bronze / silver tables.
 
 ## Cleanup
 
+Choose a fresh `uc_schema_name` for a new interactive run. The notebook only reuses existing schemas when their Unity Catalog IDs match the run's ownership record in the config volume. A name already used by another run's Gold schema (for example, `retail_gold` for `retail`) is not available as a new run name. Legacy or incomplete runs without a verified record are left for manual review.
+
+For each non-Gold pipeline, the notebook verifies the recorded ID, role, workspace, target, and ownership token. It never uses a name-only match or a legacy bare pipeline ID. If cleanup cannot verify or delete a recorded non-Gold pipeline, it keeps the config volume and its ownership records for review or retry.
+
+For integrated Gold, cleanup removes only verified demo materialized views
+and does not force-drop the Gold schema. For the standalone bundle in
+Stage 14, cleanup uses the deployment record to destroy the Gold job and
+pipeline before removing the demo schemas. If verification or destruction
+fails, the notebook reports cleanup as failed and preserves the ownership
+records for retry.
+
 - **Notebook (interactive):** flip the `cleanup` widget to `true` and re-run the last cell, or call `_cleanup_demo_resources()` from a fresh cell. Both drop only per-run resources; the UC catalog is preserved.
-- **Launcher (headless):** pass `--cleanup true`. The cleanup runs as the very last cell of the demo, so it only fires on a successful end-to-end run; failed runs deliberately leave artifacts in place for debugging.
+- **Launcher (headless):** pass `--cleanup true` to run final cleanup after validation. If the run fails earlier, resources may remain for diagnosis. Stage 14 attempts to clean up its own bundle if it fails with cleanup enabled.
 - **Manual:** `DROP CATALOG <name> CASCADE` if you want to nuke the catalog itself (intentionally not done by the demo).
 
 ---
 
-# DAIS 2023 DEMO
+# Standalone DQX Demo
+
+Run this from the repository root with an authenticated Databricks CLI profile
+and an existing Unity Catalog catalog:
+
+```commandline
+python demo/launch_dqx_demo.py \
+    --profile <your_profile> \
+    --uc_catalog_name <your_catalog> \
+    --onboarding_file_format yaml
+```
+
+The demo pins DQX `0.17.2` and applies the same checks to the same eight source
+rows in two Bronze flows. Open the `validate` notebook output to see the
+diagnostic columns and counts side by side:
+
+- `customers_annotated` retains all eight rows: five clean, two with errors,
+  and one with warnings only. There is no quarantine target for this flow.
+- `customers_valid` has six error-free rows, including the warning-only row.
+  `customers_quarantine` has three flagged rows, including that same warning-only row.
+
+The launcher prints the job link and returns after submission. Open the link
+to confirm that the run and its `validate` task succeeded. The job, pipeline,
+and per-run outputs remain available for inspection.
+
+---
+
+# DAIS 2023 Demo
 ## [DAIS 2023 Session Recording](https://www.youtube.com/watch?v=WYv5haxLlfA)
 This Demo launches Bronze and Silver pipelines with following activities:
 - Customer and Transactions feeds for initial load
@@ -189,9 +330,7 @@ This Demo launches Bronze and Silver pipelines with following activities:
     - uc_catalog_name : Unity catalog name
     - you can provide `--profile=databricks_profile name` in case you already have databricks cli otherwise command prompt will ask host and token.
 
-    ![dais_demo.png](../docs/static/img/dais_demo.png)
-
-# Databricks Tech Summit FY2024 DEMO:
+# Databricks Tech Summit FY2024 Demo
 This demo will launch auto generated tables(100s) inside single bronze and silver pipeline using sdp-meta.
 
 1. Launch Command Prompt
@@ -227,10 +366,9 @@ This demo will launch auto generated tables(100s) inside single bronze and silve
     - uc_catalog_name : Unity catalog name
     - you can provide `--profile=databricks_profile name` in case you already have databricks cli otherwise command prompt will ask host and token
 
-    ![tech_summit_demo.png](../docs/static/img/tech_summit_demo.png)
+<a id="append-flow-autoloader-file-metadata-demo"></a>
 
-
-# Append Flow Autoloader file metadata demo:
+# Append Flow with Auto Loader and File Metadata
 This demo will perform following tasks:
 - Read from different source paths using autoloader and write to same target using append_flow API
 - Read from different delta tables and write to same silver table using append_flow API
@@ -269,10 +407,10 @@ This demo will perform following tasks:
     - uc_catalog_name : Unity Catalog name
     - you can provide `--profile=databricks_profile name` in case you already have databricks cli otherwise command prompt will ask host and token
 
-![af_am_demo.png](../docs/static/img/af_am_demo.png)
+<a id="append-flow-eventhub-demo"></a>
 
-# Append Flow Eventhub demo:
-- Read from different eventhub topics and write to same target tables using append_flow API
+# Append Flow with Event Hubs
+- Read from different Event Hubs topics and write to the same target tables using the `append_flow` API.
 
 ### Steps:
 1. Launch Command Prompt
@@ -299,10 +437,10 @@ This demo will perform following tasks:
     ```commandline
     export PYTHONPATH=$sdp_meta_home
     ```
-6. Eventhub
-- Needs eventhub instance running
-- Need two eventhub topics first for main feed (eventhub_name) and second for append flow feed (eventhub_name_append_flow)
-- Create databricks secrets scope for eventhub keys
+6. Event Hubs
+- Requires an Event Hubs namespace.
+- Create two Event Hubs topics: one for the main feed (`eventhub_name`) and one for the append flow feed (`eventhub_name_append_flow`).
+- Create a Databricks secret scope for the Event Hubs keys.
     - ```
             commandline databricks secrets create-scope eventhubs_sdp_meta_creds
         ```
@@ -316,21 +454,18 @@ This demo will perform following tasks:
 - Create databricks secrets to store producer and consumer keys using the scope created in step 2
 
 - Following are the mandatory arguments for running EventHubs demo
-    - uc_catalog_name : unity catalog name e.g. ravi_sdp_meta_uc
-    - eventhub_namespace: Eventhub namespace e.g. sdp_meta
-    - eventhub_name : Primary Eventhubname e.g. sdp_meta_demo
-    - eventhub_name_append_flow: Secondary eventhub name for appendflow feed e.g. sdp_meta_demo_af
-    - eventhub_producer_accesskey_name: Producer databricks access keyname e.g. RootManageSharedAccessKey
-    - eventhub_consumer_accesskey_name: Consumer databricks access keyname e.g. RootManageSharedAccessKey
-    - eventhub_secrets_scope_name: Databricks secret scope name e.g. eventhubs_sdp_meta_creds
-    - eventhub_port: Eventhub port
+    - uc_catalog_name : Unity Catalog name, e.g. `sdp_meta_uc`
+    - `eventhub_namespace`: Event Hubs namespace, for example `sdp_meta`
+    - `eventhub_name`: primary Event Hub name, for example `sdp_meta_demo`
+    - `eventhub_name_append_flow`: secondary Event Hub name for the append flow, for example `sdp_meta_demo_af`
+    - `eventhub_producer_accesskey_name`: producer access-key name, for example `RootManageSharedAccessKey`
+    - `eventhub_consumer_accesskey_name`: consumer access-key name, for example `RootManageSharedAccessKey`
+    - `eventhub_secrets_scope_name`: Databricks secret-scope name, for example `eventhubs_sdp_meta_creds`
+    - `eventhub_port`: Event Hubs port
 
 7. ```commandline
     python3 demo/launch_af_eventhub_demo.py --uc_catalog_name=<<uc catalog name>> --eventhub_name=sdp_meta_demo --eventhub_name_append_flow=sdp_meta_demo_af --eventhub_secrets_scope_name=sdp_meta_eventhub_creds --eventhub_namespace=sdp_meta --eventhub_port=9093 --eventhub_producer_accesskey_name=RootManageSharedAccessKey --eventhub_consumer_accesskey_name=RootManageSharedAccessKey --eventhub_accesskey_secret_name=RootManageSharedAccessKey --profile=<<DEFAULT>>
     ```
-
-  ![af_eh_demo.png](../docs/static/img/af_eh_demo.png)
-
 
 # Silver Fanout Demo
 - This demo will showcase the onboarding process for the silver fanout pattern.
@@ -388,10 +523,6 @@ This demo will perform following tasks:
 
         - Paste to command prompt
 
-    ![silver_fanout_workflow.png](../docs/static/img/silver_fanout_workflow.png)
-    
-    ![silver_fanout_dlt.png](../docs/static/img/silver_fanout_dlt.png)
-
 # Apply Changes From Snapshot Demo
   - This demo will perform following steps
     - Showcase onboarding process for apply changes from snapshot pattern([snapshot-onboarding.template](https://github.com/databrickslabs/sdp-meta/blob/main/demo/conf/snapshot-onboarding.template))
@@ -434,8 +565,6 @@ This demo will perform following tasks:
     ```commandline
     python demo/launch_acfs_demo.py --uc_catalog_name=<<uc catalog name>> --profile=<<DEFAULT>>
     ```
-    ![acfs.png](../docs/static/img/acfs.png)
-
 # Lakeflow Spark Declarative Pipelines Sink Demo
   - This demo will perform following steps
     - Showcase onboarding process for dlt writing to external sink pattern
@@ -488,15 +617,14 @@ This demo will perform following tasks:
     ```commandline
     python demo/launch_dlt_sink_demo.py --uc_catalog_name=<<uc_catalog_name>> --source=kafka --kafka_source_topic=<<kafka source topic name>>>> --kafka_sink_topic=<<kafka sink topic name>> --kafka_source_servers_secrets_scope_name=<<kafka source servers secret name>> --kafka_source_servers_secrets_scope_key=<<kafka source server secret scope key name>> --kafka_sink_servers_secret_scope_name=<<kafka sink server secret scope key name>> --kafka_sink_servers_secret_scope_key=<<kafka sink servers secret scope key name>> --profile=<<DEFAULT>>
     ```
-    ![dlt_demo_sink.png](../docs/static/img/dlt_demo_sink.png)
-    ![dlt_delta_sink.png](../docs/static/img/dlt_delta_sink.png)
-    ![dlt_kafka_sink.png](../docs/static/img/dlt_kafka_sink.png)
-
-
 # Multi-Source AUTO CDC Demo
 
 - Merge **N regional CDC sources** into **ONE** unified silver target table by calling [`dp.create_auto_cdc_flow`](https://docs.databricks.com/aws/en/dlt-ref/dlt-python-ref-apply-changes) N times against the same streaming table, with **per-flow `select_exp` normalization** so each source can have its own native column shape.
-- This implements [issue #294](https://github.com/databrickslabs/sdp-meta/issues/294). See [`DESIGN_MULTI_SOURCE_AUTO_CDC.md`](../DESIGN_MULTI_SOURCE_AUTO_CDC.md) for the full spec, including mutual-exclusion rules vs the single-source `cdcApplyChanges` block and the per-flow `cdcApplyChangesFlowsSchemas` map for bronze.
+- This implements [issue #294](https://github.com/databrickslabs/sdp-meta/issues/294).
+  See the [multi-source CDC guide](../docs/docs/guides/multi-source-cdc.md)
+  for the full configuration, including mutual-exclusion rules versus the
+  single-source `cdcApplyChanges` block and the per-flow
+  `cdcApplyChangesFlowsSchemas` map for Bronze.
 - The demo provisions:
     - **Three regional bronze CDC tables** (`customers_us_cdc`, `customers_eu_cdc`, `customers_apac_cdc`), each landing raw customer CDC events from its own folder under [`demo/resources/data/multi_source_cdc/`](https://github.com/databrickslabs/sdp-meta/blob/main/demo/resources/data/multi_source_cdc/). Each region uses a **different column shape on purpose** (US: `id`/`firstname`/`lastname`/`operation`; EU: `customer_id`/`given_name`/`family_name`/`change_type`; APAC: `cust_id`/`fname`/`lname`/`op`) so the per-flow `select_exp` normalization is actually doing real work the user can see.
     - **One unified silver `customers` SCD-1 table** that pulls from all three bronze tables via `silver_cdc_apply_changes_flows`. Each flow rewrites its source columns into the canonical `(customer_id, firstname, lastname, email, address, region)` shape, with a per-flow constant `region` literal, before the merge.
@@ -533,11 +661,6 @@ This demo will perform following tasks:
     * Silver total live row count = 6 (3 regions × 3 customers each, minus 1 delete per region).
     * Per-region breakdown (proves the per-flow `select_exp` ran — each flow tags its rows with a constant `region` literal).
     * The exact set of surviving `customer_id` values matches the seed data.
-
-    ![multi-source-cdc-silver-demo.png](../docs/static/img/multi-source-cdc-silver-demo.png)
-
-    ![multi-source-cdc-silver.png](../docs/static/img/multi-source-cdc-silver.png)
-
 
 # Row Filter Demo
 
@@ -634,6 +757,113 @@ the workflow run page.
   CI-friendly artifact for the row-filter feature alone.
 
 
+# Auto Loader Schema Evolution Demo
+
+This focused demo deliberately omits `source_schema_path` so the persisted Bronze
+DataflowSpec has no explicit schema. Auto Loader infers the source and uses:
+
+- `cloudFiles.schemaHints` to make `event_id` a `BIGINT`, `event_ts` a
+  `TIMESTAMP`, and `amount` a `DECIMAL(10,2)`.
+- `cloudFiles.schemaEvolutionMode: addNewColumns` to add `device_type` when
+  phase 2 lands.
+- `cloudFiles.rescuedDataColumn: _rescued_data` to preserve a phase-2
+  `amount` value that cannot be parsed as a decimal.
+
+The workflow is fully automated:
+
+| Stage | Task | Assertion |
+|---|---|---|
+| 1 | `stage_phase_1` → `onboarding_job` → `pipeline_phase_1` | No explicit schema is persisted; hints produce the expected physical types. |
+| 2 | `stage_phase_2` → `pipeline_phase_2` | Auto Loader discovers `device_type`; the task retries if discovery requests a restart. |
+| 3 | `validate_phase_2` | Five rows exist, `device_type` is a string, and exactly one incompatible amount is present in `_rescued_data`. |
+
+Run it from the repository root:
+
+```commandline
+python demo/launch_autoloader_schema_demo.py \
+    --uc_catalog_name=<<uc_catalog_name>> \
+    --profile=<<DEFAULT>>
+```
+
+Append `--onboarding_file_format yaml` to use the YAML onboarding template.
+The launcher leaves its uniquely named schemas, pipeline, and workflow in
+place for inspection. Remove the three schemas shown in the run output with
+`DROP SCHEMA ... CASCADE`, then delete the corresponding pipeline and job
+when finished.
+
+
+# At-Scale Auto Loader Demo
+
+This is the modern successor to the FY2024 Tech Summit scale demo. It keeps
+the legacy launcher unchanged while showing how to make schema and
+transformation decisions for 100 daily file feeds:
+
+- **80 inferred tables** omit `source_schema_path`.
+- **10 hinted tables** use `cloudFiles.schemaHints`.
+- **10 explicit tables** load checked/generated DDL definitions.
+- A second file evolves `device_type`, while an incompatible decimal is
+  retained in `_rescued_data`.
+- An invalid order is written to a configured quarantine table.
+- A table-specific Silver callback uses a window over a static customer
+  dimension and performs a streaming-static join.
+- A separate batch task performs the business aggregation in Gold. SDP-META
+  remains responsible for Bronze and Silver.
+
+The table count is configurable. Counts other than 100 retain the same
+approximate 80/10/10 split and always include every schema strategy.
+
+## Run
+
+```commandline
+python demo/launch_at_scale_autoloader_demo.py \
+    --uc_catalog_name=<<uc_catalog_name>> \
+    --profile=<<DEFAULT>>
+```
+
+Use YAML onboarding:
+
+```commandline
+python demo/launch_at_scale_autoloader_demo.py \
+    --uc_catalog_name=<<uc_catalog_name>> \
+    --profile=<<DEFAULT>> \
+    --onboarding_file_format=yaml
+```
+
+For a faster, lower-cost smoke run:
+
+```commandline
+python demo/launch_at_scale_autoloader_demo.py \
+    --uc_catalog_name=<<uc_catalog_name>> \
+    --profile=<<DEFAULT>> \
+    --table_count=12
+```
+
+The full 100-table run creates two serverless pipelines and performs two
+updates of each pipeline. Runtime and serverless DBU consumption are
+materially higher than the focused one-table schema-evolution demo.
+
+## Validation and cleanup
+
+The workflow validates:
+
+1. Every expected Bronze and Silver table exists.
+2. The DataflowSpecs contain the expected inferred/hinted/explicit split.
+3. Hints and DDLs produce the requested physical types.
+4. The evolved column and rescued payload appear after phase 2.
+5. DQ quarantine, the custom Silver join/window logic, and Gold totals are
+   correct.
+
+By default, the launcher waits for validation and then removes its job,
+pipelines, per-run schemas, volume, notebooks, and generated local onboarding
+file—even after a failed run. Pass `--keep-resources` to retain remote
+resources for inspection. The target catalog itself is never deleted.
+
+Use the focused [Auto Loader Schema Evolution Demo](#auto-loader-schema-evolution-demo)
+when you only need to explain inference, hints, and additive evolution. Use
+this demo when you need the architecture and operational behavior of many
+feeds.
+
+
 # DAB Demo
 
 ## Overview
@@ -651,16 +881,18 @@ End-to-end demo for the new `databricks labs sdp-meta bundle-*` CLI commands. On
 
 > For the full CLI reference (every prompt, every variable, every recipe, the full flag surface, and how to extend the runner notebook for snapshot / CDC / custom transforms), see [`DAB_README.md`](../DAB_README.md) at the repo root. This demo section is the *runnable* walkthrough; `DAB_README.md` is the *reference*.
 
-The demo supports six scenarios via `--scenario`:
+Select a demo with `--scenario`:
 
 | Scenario | Source | Pipeline mode |
 | --- | --- | --- |
 | `cloudfiles` | UC volume CSVs (Customers / Transactions / Products / Stores) | `split` (separate bronze + silver SDP Pipelines) |
 | `cloudfiles_combined` | Same data, same recipe | `combined` (bronze + silver in **one** SDP Pipeline) |
-| `kafka` | Kafka topic list at `demo/dab_template_demo/topics/kafka_topics.txt` | `split` |
-| `eventhub` | Event Hub namespace + topic list | `split` |
+| `gold` | UC volume Customers + Transactions | split Bronze/Silver followed by native SDP SQL Gold |
+| `gold_at_scale` | Distributed, deterministic retail Parquet fixtures | one SDP-META Bronze/Silver task followed by a separate native SQL Gold task |
+| `kafka` | Kafka topic list at `demo/dab_template_demo/topics/kafka_topics.txt` | bronze-only |
+| `eventhub` | Event Hub namespace + topic list | `combined` |
 | `delta` | Existing UC delta tables | `split` |
-| `all` | Runs all of the above sequentially into separate `demo_runs/<scenario>/` dirs | varies |
+| `all` | Scaffolds scenarios sequentially; select `gold_at_scale` explicitly for live deployment | varies |
 
 ### Prerequisites
 
@@ -669,6 +901,48 @@ The demo supports six scenarios via `--scenario`:
 - Python 3.10+ with `pip install "PyYAML>=6.0" setuptools databricks-sdk wheel`.
 
 > No PySpark or Delta Spark install is needed — STAGES 1-5 are pure Python and shell out to the `databricks` CLI; STAGE 6 runs the actual workload on Databricks compute.
+
+### Run Bronze/Silver → Gold at scale
+
+The setup job writes the Bronze and Silver DataflowSpecs. A single Lakeflow
+Job then runs four dependent tasks:
+`generate_inputs` → `bronze_silver` → `gold` → `verify_outputs`.
+The combined `bronze_silver` task uses SDP-META; `gold` runs a separate
+native SQL pipeline only after Bronze/Silver succeeds. Serverless Spark
+generates the inputs in Unity Catalog without uploading data from your laptop.
+The final task verifies Bronze/Silver counts, the per-key counts in all four
+Gold models, and revenue totals.
+
+```commandline
+python demo/launch_dab_template_demo.py --scenario gold_at_scale \
+    --profile <your_profile> --uc-catalog-name <your_catalog> \
+    --uc-schema gold_scale_demo --uc-volume demo_files \
+    --transaction-rows 1000000 --fixture-partitions 32 \
+    --apply-prepare-wheel --apply-deploy
+```
+
+Omit both `--apply-*` flags to inspect the generated bundle offline, or
+replace `--apply-prepare-wheel` with `--staged-wheel <volume-wheel-path>` to
+reuse a compatible wheel. Use a dedicated demo schema: rerunning the same
+bundle in that schema overwrites its fixtures and fully refreshes both
+pipelines.
+
+For side-by-side runs, pass a different `--bundle-name-suffix` for each
+deployment, or use `--unique-bundle-name` for a fresh deployment each time.
+You can keep the same `--uc-schema` and `--uc-volume` arguments: the launcher
+derives a separate Unity Catalog schema for each new bundle name, with its own
+DataflowSpecs and volume for fixtures and staged config, plus separate Bronze,
+Silver, and Gold schemas. Stage 1 prints the resolved names. If different
+users or workspaces share a catalog, use distinct suffixes or base schemas.
+
+This demo exercises distributed processing and task orchestration; it does
+not benchmark incremental refresh or establish production throughput.
+
+The launcher leaves the job and outputs available for inspection. To remove
+the deployment, run `databricks bundle destroy --target dev --profile <your_profile>`
+from the generated bundle directory. Unity Catalog schemas, volumes, and
+retained tables created for the demo are separate from the bundle; remove
+those only if they were dedicated to this run.
 
 ### Steps
 
