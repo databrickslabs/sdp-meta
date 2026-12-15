@@ -278,5 +278,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     return 0
 
 
+def entrypoint() -> None:
+    """Propagate failures when wheel-task runners ignore return values."""
+    status = main()
+    if status:
+        raise SystemExit(status)
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -919,7 +919,11 @@ def _run_recipe(scenario: Scenario, bundle_dir: Path, *, apply: bool,
         args.append(a)
     if apply:
         args.append("--apply")
-    if profile and "--profile" not in args:
+    if (
+        profile
+        and scenario.recipe_name in {"from_uc.py", "from_volume.py"}
+        and "--profile" not in args
+    ):
         args.extend(["--profile", profile])
 
     cmd = [sys.executable, str(recipe), *args]
@@ -1291,20 +1295,9 @@ def stage_add_independent_pipeline(
     schemas = _resolve_demo_schemas(scenario, uc_schema)
     secondary_bronze = f"{schemas['bronze_target_schema']}_secondary"
     secondary_silver = f"{schemas['silver_target_schema']}_secondary"
-    rc = bundle_add_pipeline(BundleAddPipelineCommand(
-        bundle_dir=str(bundle_dir),
-        pipeline=PipelineSpec(
-            name="secondary",
-            layer="bronze_silver",
-            pipeline_mode="combined",
-            dataflow_group="dab_demo_cf_secondary_group",
-            bronze_target_schema=secondary_bronze,
-            silver_target_schema=secondary_silver,
-        ),
-    ))
-    if rc != 0:
-        raise SystemExit(f"bundle-add-pipeline failed with exit code {rc}")
-
+    # Register a matching onboarding row before adding its topology.
+    # bundle-add-pipeline validates group membership and rewrites that
+    # group's destinations to the secondary schemas.
     volume_base = demo_data_volume_path or (
         "/Volumes/__placeholder__/__placeholder__/__placeholder__/demo_data"
     )
@@ -1324,6 +1317,19 @@ def stage_add_independent_pipeline(
         raise SystemExit(
             f"bundle-add-flow for secondary topology failed with exit code {rc}"
         )
+    rc = bundle_add_pipeline(BundleAddPipelineCommand(
+        bundle_dir=str(bundle_dir),
+        pipeline=PipelineSpec(
+            name="secondary",
+            layer="bronze_silver",
+            pipeline_mode="combined",
+            dataflow_group="dab_demo_cf_secondary_group",
+            bronze_target_schema=secondary_bronze,
+            silver_target_schema=secondary_silver,
+        ),
+    ))
+    if rc != 0:
+        raise SystemExit(f"bundle-add-pipeline failed with exit code {rc}")
 
 
 def stage_assert_duplicate_pipeline_rejected(

@@ -5,6 +5,10 @@ isolated, CI-friendly example of one feature. Several focused demos are also
 covered by the Interactive Demo; their standalone versions are useful for
 shorter runs, debugging, and feature validation.
 
+Launchers render onboarding templates into ignored `demo/conf/json/onboarding*.json`
+or `demo/conf/yml/onboarding*.yml` files. These outputs contain run-specific
+catalogs, schemas, and volume paths; edit the templates, not the generated files.
+
 ## Start here
 
 - **[Interactive Demo (Notebook)](#interactive-demo-notebook)** — recommended
@@ -658,7 +662,7 @@ This demo will perform following tasks:
 
     The launcher creates a single workflow with **three tasks** — `onboarding_job` → `sdp-meta-pipeline` → `validate_results` — matching Stage 11 of the interactive notebook. The `sdp-meta-pipeline` task runs **one** Lakeflow Spark Declarative Pipeline configured with `layer=bronze_silver` (groups `bronze.group=A1` and `silver.group=A1`), so all three regional bronze CDC tables AND the unified silver multi-source AUTO CDC merge execute inside a single observable DLT flow graph. The validate notebook asserts:
     * Bronze row counts per region (5 raw CDC events each).
-    * Silver total live row count = 6 (3 regions × 3 customers each, minus 1 delete per region).
+    * Silver contains 6 live rows (3 regions × 3 customers each, minus 1 delete per region). The attached row filter exposes all 6 to `is_account_group_member('admins')` readers, or 4 US/EU rows to other readers; validation checks the reader-specific result.
     * Per-region breakdown (proves the per-flow `select_exp` ran — each flow tags its rows with a constant `region` literal).
     * The exact set of surviving `customer_id` values matches the seed data.
 

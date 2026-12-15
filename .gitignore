@@ -177,6 +177,13 @@ deployment-merged.yaml
 .databricks-login.json
 demo/conf/json/onboarding*.json
 demo/conf/yml/onboarding*.yml
+# Legacy rendered demo output names; templates are the source of truth.
+demo/conf/json/row_filter_onboarding*.json
+demo/conf/yml/row_filter_onboarding*.yml
+demo/conf/json/dqx_onboarding*.json
+demo/conf/yml/dqx_onboarding*.yml
+demo/conf/json/silver-fanout-onboarding.json
+demo/conf/yml/silver-fanout-onboarding.yml
 demo/dabs/conf/json/onboarding_bronze_silver_people.json
 demo/dabs/conf/json/onboarding_silver_fanout_people.json
 demo/dabs/conf/yml/onboarding_bronze_silver_people.yml
@@ -188,6 +195,10 @@ integration_test_output*.csv
 backward_compat_phase*.csv
 onboarding_job_details.json
 onboarding_job_details.json.lock
+
+# Local workspace validation report.
+/DEMO_VALIDATION_README.md
+/VALIDATION_JOB_RUNS_README.md
 
 # Local stash folder for screenshots that get copied into
 # docs/static/img/sdp-meta-app/ (see databricks_app/USER_GUIDE.md and

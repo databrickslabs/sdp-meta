@@ -14,9 +14,9 @@
 # MAGIC   * everyone else → only rows whose `operation` is `APPEND` or `UPDATE`
 # MAGIC     (DELETE rows are hidden)
 # MAGIC
-# MAGIC Because the integration test runs as a workspace admin, all 51453/73212
-# MAGIC bronze/silver `customers` rows remain visible -- the existing count
-# MAGIC assertions in `validate.py` keep passing.
+# MAGIC Membership in the `admins` account group exposes all 51453/73212
+# MAGIC Bronze/Silver customer rows. Workspace-admin status alone does not
+# MAGIC imply that membership; validation also checks the filtered counts.
 
 # COMMAND ----------
 

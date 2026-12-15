@@ -68,6 +68,26 @@ def test_generate_integration_tags_requires_rendered_onboarding(tmp_path):
         )
 
 
+@pytest.mark.parametrize("file_format", ["json", "yaml"])
+def test_generate_integration_tags_excludes_unexecuted_groups(tmp_path, file_format):
+    rows = []
+    for group in ("A1", "A2", "QUARANTINE_COMPAT", "DQE_NO_QUARANTINE"):
+        row = onboarding_row()
+        row.update(data_flow_group=group, bronze_table=f"customers_{group.lower()}")
+        rows.append(row)
+    onboarding = tmp_path / f"onboarding.{file_format}"
+    onboarding.write_text(
+        json.dumps(rows) if file_format == "json" else yaml.safe_dump(rows),
+        encoding="utf-8",
+    )
+    targets = generate_integration_tags_file(
+        [str(onboarding)], str(tmp_path / "tags.yml"),
+        environment="it", catalog="main", default_schema="bronze",
+        source_id="pipeline-it-tags", data_flow_groups=("A1", "A2"),
+    )
+    assert targets == ["customers_a1", "customers_a2", "silver.customers"]
+
+
 def test_workflow_applies_tags_between_pipeline_and_validation():
     captured = {}
 

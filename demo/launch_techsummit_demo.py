@@ -85,20 +85,9 @@ class SDPMETATechSummitDemo(SDPMETARunner):
             runners_nb_path=f"/Users/{self._my_username(self.ws)}/sdp_meta_techsummit_demo/{run_id}",
             int_tests_dir="demo",
             env="prod",
-            table_count=(
-                self.args.__dict__['table_count']
-                if 'table_count' in self.args and self.args.__dict__['table_count']
-                else "100"
-            ),
-            table_column_count=(
-                self.args.__dict__['table_column_count']
-                if 'table_column_count' in self.args and self.args.__dict__['table_column_count']
-                else "5"
-            ),
-            table_data_rows_count=(self.args.__dict__['table_data_rows_count']
-                                   if 'table_data_rows_count' in self.args
-                                   and self.args.__dict__['table_data_rows_count']
-                                   else "10"),
+            table_count=str(self.args.get("table_count") or "100"),
+            table_column_count=str(self.args.get("table_column_count") or "5"),
+            table_data_rows_count=str(self.args.get("table_data_rows_count") or "10"),
         )
         if self.args['uc_catalog_name']:
             runner_conf.uc_catalog_name = self.args['uc_catalog_name']

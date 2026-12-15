@@ -362,8 +362,8 @@ class McpDependencyMetadataTests(unittest.TestCase):
     def test_governance_wheel_entry_points_are_packaged(self):
         entry_points = _setup_kwargs(PRIMARY_SETUP)["entry_points"]
         expected = {
-            "apply_tags=databricks.labs.sdp_meta.governance.tagging.applier:main",
-            "generate_tags=databricks.labs.sdp_meta.governance.tagging.generator:main",
+            "apply_tags=databricks.labs.sdp_meta.governance.tagging.applier:entrypoint",
+            "generate_tags=databricks.labs.sdp_meta.governance.tagging.generator:entrypoint",
         }
         self.assertTrue(expected.issubset(set(entry_points["console_scripts"])))
         self.assertTrue(expected.issubset(set(entry_points["group_1"])))

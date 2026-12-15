@@ -19,7 +19,7 @@
       "source_schema_path": "{uc_volume_path}/demo/resources/data/afam/ddl/customers.ddl"
    },
    "bronze_catalog_demo": "{uc_catalog_name}",
-   "bronze_database_demo": "{uc_catalog_name}.{bronze_schema}",
+   "bronze_database_demo": "{bronze_schema}",
    "bronze_table": "customers",
    "bronze_reader_options": {
       "cloudFiles.format": "json",

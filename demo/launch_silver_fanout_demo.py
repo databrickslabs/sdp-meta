@@ -83,7 +83,7 @@ class SDPMETASilverFanoutDemo(SDPMETARunner):
             # pass picks them up from the same file \u2014 no second
             # ``onboard_layer=silver, overwrite=False`` task needed.
             cloudfiles_template="demo/conf/json/silver-fanout-onboarding.template",
-            onboarding_file_path="demo/conf/json/silver-fanout-onboarding.json",
+            onboarding_file_path="demo/conf/json/onboarding_silver_fanout.json",
             onboarding_file_format=self.args.get("onboarding_file_format") or "json",
             env="demo"
         )

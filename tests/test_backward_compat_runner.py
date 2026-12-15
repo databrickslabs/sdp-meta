@@ -1,10 +1,12 @@
 """Unit tests for standard-compute legacy upgrade orchestration."""
 
+import ast
 import copy
 import json
 import os
 import tempfile
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, call as mock_call, patch
@@ -25,6 +27,52 @@ from integration_tests.version_profiles import (
 
 
 class BackwardCompatFixtureTests(TestCase):
+    def test_append_validator_uses_exact_run_fixture_ids_for_both_profiles(self):
+        root = Path(__file__).resolve().parents[1]
+        notebook = root / (
+            "integration_tests/notebooks/backward_compat_runners/validate_phase2.py"
+        )
+        source = "\n".join(
+            line for line in notebook.read_text().splitlines()
+            if not line.startswith("%")
+        )
+        function = next(
+            node for node in ast.parse(source).body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "expected_append_spec_ids"
+        )
+        module = ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[]))
+        for profile in (LEGACY, CURRENT):
+            with self.subTest(profile=profile.name):
+                dbutils = MagicMock()
+                inputs = {
+                    "backward_compat_onboarding_test.json": (
+                        root / profile.onboarding_a1_template
+                    ).read_text(),
+                    "backward_compat_onboarding_A2_test.json": (
+                        root / profile.onboarding_a2_template
+                    ).read_text(),
+                }
+                dbutils.fs.head.side_effect = (
+                    lambda path, limit: inputs[path.rsplit("/", 1)[-1]]
+                )
+                namespace = {
+                    "json": json, "dbutils": dbutils, "run_id": "test",
+                    "uc_volume_path": "/Volumes/catalog/schema/volume",
+                }
+                exec(compile(module, str(notebook), "exec"), namespace)
+                expected_bronze = {"100", "102", "103", "schema-evolution-new"}
+                expected_silver = {"100", "102", "schema-evolution-new"}
+                if profile == CURRENT:
+                    expected_bronze |= {"190", "191", "192"}
+                    expected_silver |= {"190", "191"}
+                self.assertEqual(
+                    namespace["expected_append_spec_ids"]("bronze"), expected_bronze
+                )
+                self.assertEqual(
+                    namespace["expected_append_spec_ids"]("silver"), expected_silver
+                )
+
     def test_append_flow_metadata_is_removed_without_changing_top_level_metadata(self):
         top_level_metadata = {"select_metadata_cols": {"name": "_metadata.file_name"}}
         payload = [

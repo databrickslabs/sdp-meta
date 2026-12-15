@@ -152,15 +152,15 @@ setup(
             # (python_wheel_task entry_point: stage_conf) to copy conf/ onto a
             # UC Volume so serverless Spark can read it.
             "stage_conf=databricks.labs.sdp_meta.stage_conf:main",
-            "apply_tags=databricks.labs.sdp_meta.governance.tagging.applier:main",
-            "generate_tags=databricks.labs.sdp_meta.governance.tagging.generator:main",
+            "apply_tags=databricks.labs.sdp_meta.governance.tagging.applier:entrypoint",
+            "generate_tags=databricks.labs.sdp_meta.governance.tagging.generator:entrypoint",
             "quality_migrate=databricks.labs.sdp_meta.quality.migration_main:main",
         ],
         "group_1": [
             "run=databricks.labs.sdp_meta.__main__:main",
             "stage_conf=databricks.labs.sdp_meta.stage_conf:main",
-            "apply_tags=databricks.labs.sdp_meta.governance.tagging.applier:main",
-            "generate_tags=databricks.labs.sdp_meta.governance.tagging.generator:main",
+            "apply_tags=databricks.labs.sdp_meta.governance.tagging.applier:entrypoint",
+            "generate_tags=databricks.labs.sdp_meta.governance.tagging.generator:entrypoint",
             "quality_migrate=databricks.labs.sdp_meta.quality.migration_main:main",
         ],
     },

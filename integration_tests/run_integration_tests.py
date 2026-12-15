@@ -703,7 +703,7 @@ class SDPMETARunner:
                 "version": "3",
                 "source_catalog": runner_conf.uc_catalog_name,
                 "source_database": runner_conf.sdp_meta_schema,
-                "source_table": "source_stores_delta"
+                "source_table": "source_products_delta"
             }
             tasks[1].depends_on = [jobs.TaskDependency(task_key='create_source_tables')]
             tasks.extend(
@@ -1062,6 +1062,9 @@ class SDPMETARunner:
             catalog=runner_conf.uc_catalog_name,
             default_schema=runner_conf.bronze_schema,
             source_id=runner_conf.governance_source_id,
+            # Compatibility-only fixtures are onboarded but intentionally
+            # excluded from the A1/A2 pipelines and have no physical tables.
+            data_flow_groups=("A1", "A2") if runner_conf.source == "cloudfiles" else ("A1",),
         )
         print(
             f"Generated governance tags for {len(targets)} targets: "

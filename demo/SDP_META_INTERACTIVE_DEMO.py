@@ -3481,7 +3481,9 @@ display(spark.sql(f"""
 
 # COMMAND ----------
 
-# DBTITLE 1,Silver snap_products (current rows only via where_clause)
+# DBTITLE 1,Silver snap_products — SCD Type 2 History
+# The transformation filters Bronze to current rows before taking the
+# Silver snapshot. Silver is also SCD2, so it retains its own history.
 display(spark.sql(f"""
   SELECT *
   FROM {uc_catalog_name}.{silver_schema}.snap_products

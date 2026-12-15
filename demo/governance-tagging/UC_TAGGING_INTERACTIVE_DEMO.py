@@ -509,9 +509,81 @@ print("✓ Verified 16 applied, script-owned assignments.")
 # MAGIC %md
 # MAGIC ## 9. Idempotency
 # MAGIC
-# MAGIC Rerun the apply cell in API mode, or run the same local `apply-tags`
-# MAGIC command again in CLI mode. The plan should contain `noop` actions and
-# MAGIC execute no tag DDL.
+# MAGIC API mode reruns the same desired state and asserts that no tag DDL
+# MAGIC executes. It then removes one script-owned assignment and checks that
+# MAGIC reconciliation removes only that stale assignment, preserving an
+# MAGIC independently applied tag. Finally it restores the original desired state.
+
+# COMMAND ----------
+
+if execution_mode == "api":
+    from copy import deepcopy
+
+    from databricks.labs.sdp_meta.governance.tagging.backends import SparkBackend
+
+    class RecordingBackend:
+        """Record executed SQL while using the public applier's real Spark backend."""
+
+        def __init__(self):
+            self.delegate = SparkBackend()
+            self.statements = []
+
+        def sql(self, statement):
+            self.statements.append(statement)
+            return self.delegate.sql(statement)
+
+    recording_backend = RecordingBackend()
+    assert apply_tags(
+        tags_file=str(api_tags_path),
+        state_table=state_table,
+        backend=recording_backend,
+    ) == 0
+    tag_ddl = [
+        statement for statement in recording_backend.statements
+        if statement.lstrip().upper().startswith("ALTER TABLE")
+    ]
+    assert not tag_ddl, f"Idempotent apply unexpectedly executed tag DDL: {tag_ddl}"
+    assert spark.table(state_table).count() == 16
+    print("✓ Idempotent apply executed no tag DDL.")
+
+    # This fixture is external to SDP-META ownership, on this demo's own table.
+    spark.sql(
+        f"ALTER TABLE `{catalog}`.`{schema}`.`customers` "
+        "SET TAGS ('sdp_meta_demo_external' = 'preserve')"
+    )
+    reduced_document = deepcopy(tags_document)
+    del reduced_document["tables"]["customers"]["columns"]["email"][
+        "sdp_meta_demo_classification"
+    ]
+    api_tags_path.write_text(
+        yaml.safe_dump(reduced_document, sort_keys=False), encoding="utf-8"
+    )
+    try:
+        assert apply_tags(tags_file=str(api_tags_path), state_table=state_table) == 0
+        remaining_email_tags = spark.sql(
+            f"SELECT tag_name FROM `{catalog}`.information_schema.column_tags "
+            f"WHERE schema_name = '{schema}' AND table_name = 'customers' "
+            "AND column_name = 'email' "
+            "AND tag_name = 'sdp_meta_demo_classification'"
+        ).collect()
+        assert not remaining_email_tags, "Stale script-owned email tag was not removed"
+        assert spark.table(state_table).count() == 15
+        external_tags = spark.sql(
+            f"SELECT tag_value FROM `{catalog}`.information_schema.table_tags "
+            f"WHERE schema_name = '{schema}' AND table_name = 'customers' "
+            "AND tag_name = 'sdp_meta_demo_external'"
+        ).collect()
+        assert [row.tag_value for row in external_tags] == ["preserve"]
+        print("✓ Stale script-owned tag removed; external tag preserved.")
+    finally:
+        api_tags_path.write_text(rendered_tags_yaml, encoding="utf-8")
+    assert apply_tags(tags_file=str(api_tags_path), state_table=state_table) == 0
+    restored_state = spark.table(state_table).collect()
+    assert len(restored_state) == 16
+    assert all(row.ownership == "script" and row.status == "applied" for row in restored_state)
+    print("✓ Original desired state restored with 16 script-owned assignments.")
+else:
+    print("Rerun the printed CLI command to check idempotency.")
 
 # COMMAND ----------
 

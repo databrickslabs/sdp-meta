@@ -1,7 +1,7 @@
 """Reusable governance-tag fixture generation for pipeline integration tests."""
 
 from pathlib import Path
-from typing import Iterable, List
+from typing import Iterable, List, Optional
 
 import yaml
 
@@ -21,6 +21,7 @@ def generate_integration_tags_file(
     catalog: str,
     default_schema: str,
     source_id: str,
+    data_flow_groups: Optional[Iterable[str]] = None,
 ) -> List[str]:
     """Discover onboarding targets and create an active tags file for IT use.
 
@@ -34,6 +35,9 @@ def generate_integration_tags_file(
             rows.extend(load_onboarding(onboarding_path))
     if not rows:
         raise ValueError("no rendered onboarding rows available for tag generation")
+    if data_flow_groups is not None:
+        groups = set(data_flow_groups)
+        rows = [row for row in rows if row.get("data_flow_group") in groups]
 
     rendered, targets = convert(
         rows,

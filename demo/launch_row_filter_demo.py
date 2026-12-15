@@ -114,8 +114,8 @@ class SDPMETARowFilterDemo(SDPMETARunner):
             # NOT create an A2 pipeline).
             cloudfiles_template="demo/conf/json/row_filter-onboarding.template",
             cloudfiles_A2_template="demo/conf/json/row_filter-onboarding.template",
-            onboarding_file_path="demo/conf/json/row_filter_onboarding.json",
-            onboarding_A2_file_path="demo/conf/json/row_filter_onboarding_A2.json",
+            onboarding_file_path="demo/conf/json/onboarding_row_filter.json",
+            onboarding_A2_file_path="demo/conf/json/onboarding_row_filter_A2.json",
             onboarding_file_format=self.args.get("onboarding_file_format") or "json",
             env="demo",
         )

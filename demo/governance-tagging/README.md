@@ -15,7 +15,8 @@ optional CLI mode prints commands for the customer-facing Labs CLI.
 ## Files
 
 - `UC_TAGGING_INTERACTIVE_DEMO.py` — Databricks notebook for setup,
-  `tags.yml` generation, application, verification, idempotency guidance,
+  `tags.yml` generation, application, verification, executable idempotency,
+  ownership-aware stale-tag cleanup,
   and cleanup.
 
 ## Prerequisites
@@ -115,7 +116,12 @@ Return to the notebook and run the verification sections. They assert:
 - eight explicit column tags;
 - sixteen applied, script-owned state records.
 
-Rerun the API apply cell or the same CLI command to demonstrate idempotency.
+In API mode, section 9 automatically reapplies the configuration and asserts
+that no tag DDL executes. It temporarily removes the script-owned email tag,
+verifies that reconciliation removes it while preserving an independently
+applied table tag, then restores all sixteen script-owned assignments.
+The independent `sdp_meta_demo_external=preserve` tag remains available for
+inspection. In CLI mode, rerun the same CLI command to demonstrate idempotency.
 
 ### 6. Clean up
 
