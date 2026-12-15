@@ -432,7 +432,7 @@ table_tags = spark.sql(
     FROM `{catalog}`.information_schema.table_tags
     WHERE schema_name = '{schema}'
       AND table_name IN ('customers', 'transactions', 'products', 'orders')
-      AND tag_name LIKE 'sdp_meta_demo_%'
+      AND tag_name IN ('sdp_meta_demo_domain', 'sdp_meta_demo_managed_by')
     ORDER BY table_name, tag_name
     """
 )
@@ -459,7 +459,7 @@ column_tags = spark.sql(
     FROM `{catalog}`.information_schema.column_tags
     WHERE schema_name = '{schema}'
       AND table_name IN ('customers', 'transactions', 'products', 'orders')
-      AND tag_name LIKE 'sdp_meta_demo_%'
+      AND tag_name IN ('sdp_meta_demo_semantic_type', 'sdp_meta_demo_classification')
     ORDER BY table_name, column_name, tag_name
     """
 )
@@ -517,6 +517,7 @@ print("✓ Verified 16 applied, script-owned assignments.")
 # COMMAND ----------
 
 if execution_mode == "api":
+    import sys
     from copy import deepcopy
 
     from databricks.labs.sdp_meta.governance.tagging.backends import SparkBackend
@@ -555,10 +556,10 @@ if execution_mode == "api":
     del reduced_document["tables"]["customers"]["columns"]["email"][
         "sdp_meta_demo_classification"
     ]
-    api_tags_path.write_text(
-        yaml.safe_dump(reduced_document, sort_keys=False), encoding="utf-8"
-    )
     try:
+        api_tags_path.write_text(
+            yaml.safe_dump(reduced_document, sort_keys=False), encoding="utf-8"
+        )
         assert apply_tags(tags_file=str(api_tags_path), state_table=state_table) == 0
         remaining_email_tags = spark.sql(
             f"SELECT tag_name FROM `{catalog}`.information_schema.column_tags "
@@ -576,8 +577,14 @@ if execution_mode == "api":
         assert [row.tag_value for row in external_tags] == ["preserve"]
         print("✓ Stale script-owned tag removed; external tag preserved.")
     finally:
-        api_tags_path.write_text(rendered_tags_yaml, encoding="utf-8")
-    assert apply_tags(tags_file=str(api_tags_path), state_table=state_table) == 0
+        original_error = sys.exc_info()[1]
+        try:
+            api_tags_path.write_text(rendered_tags_yaml, encoding="utf-8")
+            assert apply_tags(tags_file=str(api_tags_path), state_table=state_table) == 0
+        except Exception as restoration_error:
+            if original_error is not None:
+                raise original_error from restoration_error
+            raise
     restored_state = spark.table(state_table).collect()
     assert len(restored_state) == 16
     assert all(row.ownership == "script" and row.status == "applied" for row in restored_state)

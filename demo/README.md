@@ -529,7 +529,7 @@ This demo will perform following tasks:
 
 # Apply Changes From Snapshot Demo
   - This demo will perform following steps
-    - Showcase onboarding process for apply changes from snapshot pattern([snapshot-onboarding.template](https://github.com/databrickslabs/sdp-meta/blob/main/demo/conf/snapshot-onboarding.template))
+    - Showcase onboarding process for apply changes from snapshot pattern([snapshot-onboarding.template](conf/json/snapshot-onboarding.template))
     - Run onboarding for the bronze stores and products tables, which contains data snapshot data in csv files.
     - Create source delta table for products
     - Run Bronze Pipeline to load initial snapshot for stores(LOAD_1.csv) and products delta table
@@ -537,8 +537,8 @@ This demo will perform following tasks:
     - Upload incremental snapshot LOAD_2.csv version=2 for stores and load products delta table for next snapshot
     - Run Bronze Pipeline to load incremental snapshot (LOAD_2.csv). Products is scd_type=2 so updated records will expired and added new records with version_number. Stores is scd_type=1 so in case records missing for scd_type=1 will be deleted.
     - Run Silver Pipeline to ingest bronze data using apply_changes_from_snapshot API
-    -  Upload incremental snapshot LOAD_3.csv version=2 for stores and load products delta table for next snapshot
-    - Run Bronze Pipeline to load incremental snapshot (LOAD_2.csv). Products is scd_type=2 so updated records will expired and added new records with version_number. Stores is scd_type=1 so in case records missing for scd_type=1 will be deleted.
+    - Upload incremental snapshot LOAD_3.csv version=3 for stores and overwrite the same products source Delta table for the next snapshot.
+    - Run Bronze Pipeline to load incremental snapshot (LOAD_3.csv). Products uses scd_type=2, so changed records expire and new versions are added. Stores uses scd_type=1, so records missing from the snapshot are deleted.
     - Run Silver Pipeline to ingest bronze data using apply_changes_from_snapshot API
 ### Steps:
 1. Launch Command Prompt

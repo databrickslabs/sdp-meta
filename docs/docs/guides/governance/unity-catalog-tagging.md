@@ -153,6 +153,10 @@ Use `--transfer-ownership` only after reviewing the dry-run conflicts.
 
 ## Exit codes
 
+The command's `main(argv)` function returns the following status codes. Direct
+module execution (`python -m databricks.labs.sdp_meta.governance.tagging.applier`)
+uses them as process exit codes:
+
 - `0`: successful apply or clean dry-run;
 - `1`: invalid configuration or failed preflight;
 - `2`: ownership conflict;
@@ -160,6 +164,16 @@ Use `--transfer-ownership` only after reviewing the dry-run conflicts.
 
 Unexpected backend or state-persistence exceptions fail the process directly
 and are not currently normalized to exit code `3`.
+
+The embedded `apply_tags(...)` API returns statuses `0`, `2`, or `3` for handled
+outcomes; configuration and preflight errors raise exceptions directly instead
+of being converted to status `1` by the command wrapper.
+
+The `apply_tags` wheel-task entrypoint raises `SystemExit` for any nonzero
+status, so Databricks marks unsuccessful applications as failed tasks.
+The Labs CLI (`databricks labs sdp-meta apply-tags`) instead raises an error
+containing the returned status. For Labs CLI automation, rely on success versus
+nonzero failure; do not assume its shell exit code distinguishes `2` from `3`.
 
 ## Required permissions
 

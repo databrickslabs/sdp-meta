@@ -42,7 +42,7 @@ Set:
 - `install_source`: `git_branch` or `whl_file`
 - `git_branch` when installing from GitHub
 - `whl_file_path` when installing a wheel from a UC Volume, for example
-  `/Volumes/<catalog>/<schema>/<volume>/sdp_meta-<version>-py3-none-any.whl`
+  `/Volumes/<catalog>/<schema>/<volume>/databricks_labs_sdp_meta-<version>-py3-none-any.whl`
 - `uc_catalog_name`
 - `uc_schema_name`
 - `uc_volume_name`: managed UC Volume where the notebook writes `tags.yml`
@@ -76,7 +76,8 @@ terminal before running those CLI commands.
 
 ### 3. Preview the CLI plan
 
-From the repository root:
+From the repository root, replace `<catalog>`, `<schema>`, and `<volume>` with
+the notebook widget values. Use that same catalog/schema for the state table:
 
 ```bash
 databricks fs cp \
@@ -86,7 +87,7 @@ databricks fs cp \
 
 databricks labs sdp-meta apply-tags \
   --tags-file ./tags.yml \
-  --state-table sdp_meta.governance_tagging_demo.uc_governance_tag_assignments \
+  --state-table '<catalog>.<schema>.uc_governance_tag_assignments' \
   --warehouse-id "$DATABRICKS_WAREHOUSE_ID" \
   --dry-run
 ```
@@ -104,7 +105,7 @@ After reviewing the plan:
 ```bash
 databricks labs sdp-meta apply-tags \
   --tags-file ./tags.yml \
-  --state-table sdp_meta.governance_tagging_demo.uc_governance_tag_assignments \
+  --state-table '<catalog>.<schema>.uc_governance_tag_assignments' \
   --warehouse-id "$DATABRICKS_WAREHOUSE_ID"
 ```
 
@@ -119,9 +120,14 @@ Return to the notebook and run the verification sections. They assert:
 In API mode, section 9 automatically reapplies the configuration and asserts
 that no tag DDL executes. It temporarily removes the script-owned email tag,
 verifies that reconciliation removes it while preserving an independently
-applied table tag, then restores all sixteen script-owned assignments.
+applied table tag. A `finally` block restores the original configuration and
+reapplies all sixteen script-owned assignments, even if a cleanup check fails.
+If restoration also fails, the original error is retained and the restoration
+error is chained; resolve the backend issue and rerun the original apply cell.
 The independent `sdp_meta_demo_external=preserve` tag remains available for
-inspection. In CLI mode, rerun the same CLI command to demonstrate idempotency.
+inspection. Verification counts only the configured tag keys, so sections 6–8
+can be repeated while that external tag remains. In CLI mode, rerun the same
+CLI command to demonstrate idempotency.
 
 ### 6. Clean up
 
