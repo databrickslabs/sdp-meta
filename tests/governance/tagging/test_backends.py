@@ -2,6 +2,7 @@
 
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from databricks.sdk.service.sql import StatementState
@@ -202,3 +203,46 @@ def test_sdk_backend_reports_execution_failure():
 
     with pytest.raises(RuntimeError, match="SQL failed: permission denied"):
         backend.sql("SELECT secret FROM restricted")
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_spark_backend_constructs_session_and_collects_rows(monkeypatch, active):
+    session = Mock()
+    session.sql.return_value.collect.return_value = [("customer", 1), ("order", 2)]
+    spark_session = Mock()
+    spark_session.getActiveSession.return_value = session if active else None
+    spark_session.builder.getOrCreate.return_value = session
+    pyspark_sql = ModuleType("pyspark.sql")
+    pyspark_sql.SparkSession = spark_session
+    monkeypatch.setitem(sys.modules, "pyspark.sql", pyspark_sql)
+
+    backend = backends.SparkBackend()
+
+    assert backend.spark is session
+    assert backend.sql("SELECT name, id FROM events") == [("customer", 1), ("order", 2)]
+    session.sql.assert_called_once_with("SELECT name, id FROM events")
+    if active:
+        spark_session.builder.getOrCreate.assert_not_called()
+    else:
+        spark_session.builder.getOrCreate.assert_called_once_with()
+
+
+def test_sdk_backend_constructs_workspace_and_forwards_warehouse(monkeypatch):
+    execution = Mock()
+    execution.execute_statement.return_value = SimpleNamespace(
+        status=SimpleNamespace(state=StatementState.SUCCEEDED),
+        result=SimpleNamespace(data_array=[["customer", "1"]]),
+    )
+    workspace = Mock(return_value=SimpleNamespace(statement_execution=execution))
+    monkeypatch.setattr("databricks.sdk.WorkspaceClient", workspace)
+
+    backend = SdkBackend("warehouse-123")
+
+    workspace.assert_called_once_with()
+    assert backend.warehouse_id == "warehouse-123"
+    assert backend.sql("SELECT name, id FROM customers") == [("customer", "1")]
+    execution.execute_statement.assert_called_once_with(
+        statement="SELECT name, id FROM customers",
+        warehouse_id="warehouse-123",
+        wait_timeout="50s",
+    )

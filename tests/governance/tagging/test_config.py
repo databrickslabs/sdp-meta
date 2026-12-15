@@ -275,3 +275,15 @@ def test_expand_desired_rejects_missing_or_invalid_defaults(catalog, schema):
 
     with pytest.raises(TaggingError):
         expand_desired(document, catalog, schema, "test-source")
+
+
+@pytest.mark.parametrize("target", ["bronze.customers", "main.bronze.customers"])
+def test_qualified_targets_do_not_require_default_schema(target):
+    document = {"version": "1", "tables": {target: {"table": {"domain": "retail"}}}}
+
+    desired, contributors, tables = expand_desired(document, "main", None, "test-source")
+
+    key = Key("main", "bronze", "customers", None, "domain")
+    assert desired[key].value == "retail"
+    assert contributors == {contributor("main.bronze.customers", "test-source")}
+    assert tables == {("main", "bronze", "customers")}
