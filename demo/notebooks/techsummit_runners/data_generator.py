@@ -153,7 +153,10 @@ def generate_onboarding_file(spark, base_input_path, table_count, sdp_meta_schem
     dbutils.fs.rm(f"{base_input_path}/conf/onboarding_auto.txt",True)
     spark.sql(f"CREATE DATABASE IF NOT EXISTS {bronze_database_prod} COMMENT '{bronze_database_prod}'")
     spark.sql(f"CREATE DATABASE IF NOT EXISTS {silver_database_prod} COMMENT '{silver_database_prod}'")
-    spark.sql(f"CREATE DATABASE IF NOT EXISTS {sdp_meta_schema} COMMENT '{sdp_meta_schema}'")
+    spark.sql(
+        f"CREATE DATABASE IF NOT EXISTS {uc_catalog_name}.{sdp_meta_schema} "
+        f"COMMENT '{sdp_meta_schema}'"
+    )
 
 
 

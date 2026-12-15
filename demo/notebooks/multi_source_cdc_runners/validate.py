@@ -24,12 +24,27 @@ We assert two layers of correctness:
 
 import pandas as pd
 
+
+def normalize_target_columns(value):
+    """UC exposes comma-separated STRING; also accept array-shaped responses."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [column.strip() for column in value.split(",") if column.strip()]
+    return list(value)
+
+
 run_id = dbutils.widgets.get("run_id")
 uc_catalog_name = dbutils.widgets.get("uc_catalog_name")
 bronze_schema = dbutils.widgets.get("bronze_schema")
 silver_schema = dbutils.widgets.get("silver_schema")
 output_file_path = dbutils.widgets.get("output_file_path")
 log_list = []
+is_admin = spark.sql(
+    "SELECT is_account_group_member('admins') AS is_admin"
+).first().is_admin
+visible_regions = {"US", "EU", "APAC"} if is_admin else {"US", "EU"}
+expected_total = 2 * len(visible_regions)
 
 log_list.append("Completed Bronze DLT Pipeline.")
 log_list.append("Completed Silver DLT Pipeline (multi-source AUTO CDC).")
@@ -59,14 +74,18 @@ log_list.append(f"Validating unified silver customers table {silver_customers}."
 
 total = spark.sql(f"SELECT count(*) AS cnt FROM {silver_customers}").collect()[0].cnt
 try:
-    assert int(total) == 6
-    log_list.append(f"Total live silver rows. Expected: 6 Actual: {total}. Passed!")
+    assert int(total) == expected_total
+    log_list.append(
+        f"Total visible silver rows. Expected: {expected_total} Actual: {total}. Passed!"
+    )
 except AssertionError:
-    log_list.append(f"Total live silver rows. Expected: 6 Actual: {total}. Failed!")
+    log_list.append(
+        f"Total visible silver rows. Expected: {expected_total} Actual: {total}. Failed!"
+    )
 
 # Per-region breakdown — proves the per-flow select_exp ran (each flow
 # adds a constant ``region`` column that's only set by that flow).
-PER_REGION_EXPECTED = {"US": 2, "EU": 2, "APAC": 2}
+PER_REGION_EXPECTED = {region: 2 for region in visible_regions}
 log_list.append("Validating per-region live counts (proves per-flow select_exp ran)...")
 region_counts = {
     row["region"]: row["cnt"]
@@ -90,6 +109,8 @@ for region, expected in PER_REGION_EXPECTED.items():
 # unified silver table. We picked one surviving customer per region in
 # the seed data so this is a sharp identity check.
 expected_ids = {"us-001", "us-003", "eu-001", "eu-002", "apac-001", "apac-002"}
+if not is_admin:
+    expected_ids = {value for value in expected_ids if not value.startswith("apac-")}
 actual_ids = {
     row["customer_id"]
     for row in spark.sql(
@@ -141,7 +162,7 @@ try:
         f"{len(filter_rows)}"
     )
     actual_filter = filter_rows[0]["filter_name"]
-    actual_target = list(filter_rows[0]["target_columns"])
+    actual_target = normalize_target_columns(filter_rows[0]["target_columns"])
     assert actual_filter == expected_filter, (
         f"filter_name mismatch. Expected: {expected_filter} "
         f"Actual: {actual_filter}"
@@ -159,3 +180,14 @@ except AssertionError as e:
 
 pd_df = pd.DataFrame(log_list)
 pd_df.to_csv(output_file_path)
+
+# Preserve the human-readable report, but do not let failed assertions
+# produce a successful workflow task.
+failures = [
+    line for line in log_list
+    if "Failed!" in line or "FAILED:" in line
+]
+if failures:
+    raise AssertionError(
+        "Multi-source CDC validation failed:\n" + "\n".join(failures)
+    )

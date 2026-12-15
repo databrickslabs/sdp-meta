@@ -24,6 +24,8 @@ All SDP-META operations are available through the Databricks Labs CLI extension.
 | `bundle-add-flow` | Add a new flow to an existing bundle from UC, Volumes, Kafka topics, or CSV inventory |
 | `bundle-add-pipeline` | Add an independently configured pipeline topology and job wiring |
 | `bundle-validate` | Validate bundle configuration (enforces `sdp_meta_dependency` is set) |
+| `generate-tags` | Generate a catalog-scoped tags YAML skeleton from onboarding targets |
+| `apply-tags` | Plan, reconcile, and verify Unity Catalog table and column tags |
 | `bundle-init-gold` | Scaffold a standalone Gold bundle for existing Unity Catalog inputs |
 | `bundle-add-gold` | Add Gold to an existing SDP-META bundle and wait for its Silver producers |
 | `gold-init` | Scaffold a Gold model YAML contract locally without credentials |
@@ -213,6 +215,40 @@ directory and target. Until non-interactive flags are available, CI should use
 validator locally before merging topology changes. See
 [CI/CD Automation](../operations/ci-cd).
 :::
+
+## `generate-tags`
+
+Generates a customer-editable tags YAML from an environment-resolved SDP-META
+onboarding file. Discovered targets are commented out so the scaffold cannot
+request cleanup until desired tags are added. It does not infer classifications.
+
+```bash
+databricks labs sdp-meta generate-tags \
+  --input onboarding.prod.yml \
+  --output tags.yml \
+  --environment prod \
+  --catalog main_prod \
+  --schema retail_bronze \
+  --source-id retail-main-tags
+```
+
+## `apply-tags`
+
+Reconciles a reviewed catalog-scoped tags YAML against existing Unity Catalog
+assignments.
+
+```bash
+databricks labs sdp-meta apply-tags \
+  --tags-file tags.yml \
+  --source-id retail-main-tags \
+  --state-table main_prod.sdp_meta.uc_governance_tag_assignments \
+  --warehouse-id "$DATABRICKS_WAREHOUSE_ID" \
+  --dry-run
+```
+
+Remove `--dry-run` only after reviewing the plan. See the
+[tagging guide](../guides/governance/unity-catalog-tagging.md) for ownership
+and permission requirements.
 
 ## `mcp`
 

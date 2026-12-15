@@ -28,6 +28,7 @@
     "@docusaurus/types": "3.10.2"
   },
   "overrides": {
+    "uuid": "11.1.1",
     "serialize-javascript": "7.1.4",
     "tinypool": "2.1.2",
     "webpack": "5.97.1"
@@ -36,7 +37,15 @@
     "node": ">=18.0"
   },
   "browserslist": {
-    "production": [">0.5%", "not dead", "not op_mini all"],
-    "development": ["last 1 chrome version", "last 1 firefox version", "last 1 safari version"]
+    "production": [
+      ">0.5%",
+      "not dead",
+      "not op_mini all"
+    ],
+    "development": [
+      "last 1 chrome version",
+      "last 1 firefox version",
+      "last 1 safari version"
+    ]
   }
 }

@@ -127,6 +127,27 @@ log_list.append(
 bronze_table = f"{uc_catalog_name}.{sdp_meta_schema}.bronze_dataflowspec"
 silver_table = f"{uc_catalog_name}.{sdp_meta_schema}.silver_dataflowspec"
 
+
+def expected_append_spec_ids(layer):
+    """Derive exact expected IDs from this run's actual onboarding inputs."""
+    filenames = [f"backward_compat_onboarding_{run_id}.json"]
+    if layer == "bronze":
+        # A2 is onboarded bronze-only during Phase 1.
+        filenames.append(f"backward_compat_onboarding_A2_{run_id}.json")
+    expected_ids = {"schema-evolution-new"}
+    for filename in filenames:
+        rows = json.loads(dbutils.fs.head(
+            f"{uc_volume_path}/integration_tests/conf/json/{filename}",
+            1024 * 1024,
+        ))
+        expected_ids.update(
+            str(row["data_flow_id"])
+            for row in rows
+            if row.get(f"{layer}_table")
+        )
+    return expected_ids
+
+
 if phase2_append_onboarding:
     expected_new_fields = {
         bronze_table: {
@@ -163,10 +184,8 @@ if phase2_append_onboarding:
         ("bronze", bronze_table),
         ("silver", silver_table),
     ):
-        rows = {
-            row.dataFlowId: row
-            for row in spark.read.table(table).collect()
-        }
+        physical_rows = spark.read.table(table).collect()
+        rows = {row.dataFlowId: row for row in physical_rows}
         inserted = rows.get("schema-evolution-new")
         inserted_ok = (
             inserted is not None and inserted.clusterByAuto is True
@@ -191,13 +210,18 @@ if phase2_append_onboarding:
             f"{audit_status}!"
         )
 
-        expected_count = 4 if layer == "bronze" else 3
+        expected_ids = expected_append_spec_ids(layer)
+        expected_count = len(expected_ids)
         count_status = (
-            "Passed" if len(rows) == expected_count else "Failed"
+            "Passed"
+            if len(physical_rows) == expected_count and set(rows) == expected_ids
+            else "Failed"
         )
         log_list.append(
             f"Phase2 {layer} append onboarding is idempotent: "
-            f"row_count={len(rows)} expected={expected_count}. "
+            f"row_count={len(physical_rows)} expected={expected_count} "
+            f"missing_ids={sorted(expected_ids - set(rows))} "
+            f"unexpected_ids={sorted(set(rows) - expected_ids)}. "
             f"{count_status}!"
         )
 

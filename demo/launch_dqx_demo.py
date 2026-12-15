@@ -81,9 +81,9 @@ class SDPMETADQXDemo(SDPMETARunner):
             cloudfiles_A2_template=(
                 "demo/conf/json/dqx-onboarding.template"
             ),
-            onboarding_file_path="demo/conf/json/dqx_onboarding.json",
+            onboarding_file_path="demo/conf/json/onboarding_dqx.json",
             onboarding_A2_file_path=(
-                "demo/conf/json/dqx_onboarding_A2.json"
+                "demo/conf/json/onboarding_dqx_A2.json"
             ),
             onboarding_file_format=(
                 self.args.get("onboarding_file_format") or "json"

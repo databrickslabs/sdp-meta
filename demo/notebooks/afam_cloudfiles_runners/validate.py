@@ -22,6 +22,16 @@ UC_TABLES = {
     f"{uc_catalog_name}.{silver_schema}.customers": 73212,
 }
 
+is_admin = spark.sql(
+    "SELECT is_account_group_member('admins') AS is_admin"
+).first().is_admin
+if not is_admin:
+    # The shipped primary/append customer files contain 3047/2976 DELETE
+    # events; the independent Delta append source contains another 2618.
+    # The customer_op_filter UDF intentionally hides these from readers.
+    UC_TABLES[f"{uc_catalog_name}.{bronze_schema}.customers"] -= 3047 + 2976
+    UC_TABLES[f"{uc_catalog_name}.{silver_schema}.customers"] -= 3047 + 2976 + 2618
+
 
 log_list.append("Validating Lakeflow Spark Declarative Pipeline Bronze and Silver Table Counts...")
 for table, counts in UC_TABLES.items():
@@ -37,3 +47,9 @@ for table, counts in UC_TABLES.items():
 
 pd_df = pd.DataFrame(log_list)
 pd_df.to_csv(output_file_path)
+
+failures = [line for line in log_list if "Failed!" in line]
+if failures:
+    raise AssertionError(
+        "Append-flow demo validation failed:\n" + "\n".join(failures)
+    )

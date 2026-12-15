@@ -5,6 +5,10 @@ isolated, CI-friendly example of one feature. Several focused demos are also
 covered by the Interactive Demo; their standalone versions are useful for
 shorter runs, debugging, and feature validation.
 
+Launchers render onboarding templates into ignored `demo/conf/json/onboarding*.json`
+or `demo/conf/yml/onboarding*.yml` files. These outputs contain run-specific
+catalogs, schemas, and volume paths; edit the templates, not the generated files.
+
 ## Start here
 
 - **[Interactive Demo (Notebook)](#interactive-demo-notebook)** — recommended
@@ -525,7 +529,7 @@ This demo will perform following tasks:
 
 # Apply Changes From Snapshot Demo
   - This demo will perform following steps
-    - Showcase onboarding process for apply changes from snapshot pattern([snapshot-onboarding.template](https://github.com/databrickslabs/sdp-meta/blob/main/demo/conf/snapshot-onboarding.template))
+    - Showcase onboarding process for apply changes from snapshot pattern([snapshot-onboarding.template](conf/json/snapshot-onboarding.template))
     - Run onboarding for the bronze stores and products tables, which contains data snapshot data in csv files.
     - Create source delta table for products
     - Run Bronze Pipeline to load initial snapshot for stores(LOAD_1.csv) and products delta table
@@ -533,8 +537,8 @@ This demo will perform following tasks:
     - Upload incremental snapshot LOAD_2.csv version=2 for stores and load products delta table for next snapshot
     - Run Bronze Pipeline to load incremental snapshot (LOAD_2.csv). Products is scd_type=2 so updated records will expired and added new records with version_number. Stores is scd_type=1 so in case records missing for scd_type=1 will be deleted.
     - Run Silver Pipeline to ingest bronze data using apply_changes_from_snapshot API
-    -  Upload incremental snapshot LOAD_3.csv version=2 for stores and load products delta table for next snapshot
-    - Run Bronze Pipeline to load incremental snapshot (LOAD_2.csv). Products is scd_type=2 so updated records will expired and added new records with version_number. Stores is scd_type=1 so in case records missing for scd_type=1 will be deleted.
+    - Upload incremental snapshot LOAD_3.csv version=3 for stores and overwrite the same products source Delta table for the next snapshot.
+    - Run Bronze Pipeline to load incremental snapshot (LOAD_3.csv). Products uses scd_type=2, so changed records expire and new versions are added. Stores uses scd_type=1, so records missing from the snapshot are deleted.
     - Run Silver Pipeline to ingest bronze data using apply_changes_from_snapshot API
 ### Steps:
 1. Launch Command Prompt
@@ -658,7 +662,7 @@ This demo will perform following tasks:
 
     The launcher creates a single workflow with **three tasks** — `onboarding_job` → `sdp-meta-pipeline` → `validate_results` — matching Stage 11 of the interactive notebook. The `sdp-meta-pipeline` task runs **one** Lakeflow Spark Declarative Pipeline configured with `layer=bronze_silver` (groups `bronze.group=A1` and `silver.group=A1`), so all three regional bronze CDC tables AND the unified silver multi-source AUTO CDC merge execute inside a single observable DLT flow graph. The validate notebook asserts:
     * Bronze row counts per region (5 raw CDC events each).
-    * Silver total live row count = 6 (3 regions × 3 customers each, minus 1 delete per region).
+    * Silver contains 6 live rows (3 regions × 3 customers each, minus 1 delete per region). The attached row filter exposes all 6 to `is_account_group_member('admins')` readers, or 4 US/EU rows to other readers; validation checks the reader-specific result.
     * Per-region breakdown (proves the per-flow `select_exp` ran — each flow tags its rows with a constant `region` literal).
     * The exact set of surviving `customer_id` values matches the seed data.
 
