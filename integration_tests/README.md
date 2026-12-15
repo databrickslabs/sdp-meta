@@ -58,6 +58,45 @@
         python integration_tests/run_integration_tests.py --source=cloudfiles --uc_catalog_name=<<uc catalog name>> --onboarding_file_format=yaml --profile=<<DEFAULT>>
         ```
 
+      The cloudfiles scenario also covers Delta sinks for **both Bronze and
+      Silver** (issue [#542](https://github.com/databrickslabs/sdp-meta/issues/542)).
+      Each layer writes the same `id` projection to a table destination,
+      a `path` destination, and a second table whose saved spec uses legacy
+      lowercase `tablename`. The raw JSON and YAML templates mix `tableName`,
+      `tablename`, `TableName`, and `TABLENAME` to exercise normalization during
+      onboarding. The pre-pipeline setup creates the destination
+      tables and seeds that historical JSON spelling directly into the saved
+      customer specs after onboarding. The affected specs are not re-onboarded.
+      The validator requires non-empty, identical output including duplicate
+      multiplicities, and checks that the saved legacy key was not rewritten.
+      JSON and YAML templates exercise the same scenario.
+      The existing row-filter UDF retains its `is_account_group_member('admins')`
+      predicate. The validator saves its CSV report before failing the task on
+      new Delta sink validation failures; existing non-sink `Failed!` logs keep
+      their prior report-only behavior.
+
+      This intentionally does not run the old wheel with the broken sink:
+      historically onboarding succeeded, but Lakeflow could not consume the
+      lowercase option. Instead, it reproduces the old persisted payload and
+      executes it with the fixed wheel. The separate two-wheel upgrade runner
+      below also onboards an isolated lowercase sink fixture with the actual
+      SOURCE wheel, provisions its destination, and executes the unchanged
+      saved spec only with TARGET. It compares table/path sink outputs with
+      the input and checks that the saved options remain byte-for-byte unchanged.
+      Only the exact new shared cloudfiles sink fixtures are excluded from that
+      runner's baseline pipelines; historical and custom sinks are preserved.
+
+      Local backward-compatibility and demo checks (no workspace required):
+      ```commandline
+      .venv/bin/python -m pytest tests/test_delta_sink_options.py tests/test_delta_sink_integration.py tests/test_interactive_sink_demo.py tests/test_pipeline_writers.py -q
+      ```
+      The persisted-spec test uses real local Delta spec tables for both layers,
+      reloads them twice through the production read path, verifies canonical
+      options reach the mocked `create_sink`, and checks that neither the
+      persisted payload nor the Delta table version changed during those reads.
+      Real Lakeflow writes are covered by the workspace cloudfiles scenario
+      and interactive Stage 10, not by the local mocked sink API.
+
     - 9b. Run the command for **eventhub**
         ```commandline
         python integration_tests/run_integration_tests.py --uc_catalog_name=<<uc catalog name>> --source=eventhub --dltmeta_sink1=iot --eventhub_secrets_scope_name=eventhubs_creds --eventhub_namespace=int_test-standard --eventhub_port=9093 --eventhub_producer_accesskey_name=producer --eventhub_consumer_accesskey_name=consumer  --eventhub_name_append_flow=test_append_flow --eventhub_accesskey_secret_name=test_secret_name --profile=<<DEFAULT>>

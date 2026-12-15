@@ -617,6 +617,8 @@ class SDPMETARunner:
                             base_parameters={
                                 "uc_catalog_name": runner_conf.uc_catalog_name,
                                 "bronze_schema": runner_conf.bronze_schema,
+                                "silver_schema": runner_conf.silver_schema,
+                                "sdp_meta_schema": runner_conf.sdp_meta_schema,
                             },
                         ),
                     ),

@@ -134,6 +134,7 @@ class OnboardDataflowspec:
         self.deltaPipelinesInternalTableOps = DeltaPipelinesInternalTableOps(self.spark)
         self.onboard_file_type = None
         self._onboarding_files_processed: set = set()
+        self._onboarding_documents = {}
         self._quality_engine_cache = {}
 
     def __initialize_paths(self, uc_enabled):
@@ -254,6 +255,7 @@ class OnboardDataflowspec:
 
         Both layers are prepared and validated before either spec is persisted.
         """
+        self._onboarding_documents.clear()
         attributes = [
             "onboarding_file_path",
             "database",
@@ -1170,6 +1172,7 @@ class OnboardDataflowspec:
                     - version (str): Version of the dataflow spec.
                     - overwrite (str): Whether to overwrite the existing dataflow spec table/file or not.
         """
+        self._onboarding_documents.clear()
         silver_spec = self.__prepare_silver_dataflow_spec()
         self.__validate_annotated_bronze_consumers(None, silver_spec)
         self.__write_silver_dataflow_spec(silver_spec)
@@ -1357,6 +1360,7 @@ class OnboardDataflowspec:
         Returns:
             None
         """
+        self._onboarding_documents.clear()
         self.__write_bronze_dataflow_spec(self.__prepare_bronze_dataflow_spec())
 
     def __prepare_bronze_dataflow_spec(self):
@@ -1587,23 +1591,106 @@ class OnboardDataflowspec:
                 json.dump(yaml_data, json_file, indent=4)
             return f"file://{json_file_path}"
 
+    @staticmethod
+    def _normalize_raw_delta_sink_options(payload):
+        """Normalize Delta keys before Spark can merge differently cased fields.
+
+        Mutates the parsed onboarding document and reports whether it changed.
+        Only Delta sink options are touched; other metadata and formats retain
+        their original spelling.
+        """
+        changed = False
+        rows = payload if isinstance(payload, list) else [payload]
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for layer in ("bronze", "silver"):
+                sinks = row.get(f"{layer}_sinks")
+                if not isinstance(sinks, list):
+                    continue
+                for sink in sinks:
+                    if not isinstance(sink, dict) or str(sink.get("format", "")).lower() != "delta":
+                        continue
+                    options = sink.get("options")
+                    if isinstance(options, dict):
+                        normalized = DataflowSpecUtils.normalize_sink_options("delta", options)
+                        if normalized != options:
+                            sink["options"] = normalized
+                            changed = True
+        return changed
+
+    def _get_onboarding_document(self, onboarding_file_path):
+        """Snapshot each input once per onboarding run, before schema inference.
+
+        JSON without noncanonical table keys stays as raw text, preserving the
+        JSON dialect accepted by Spark (for example single-quoted strings).
+        Only documents requiring key normalization need Python JSON decoding.
+        """
+        if onboarding_file_path not in self._onboarding_documents:
+            if onboarding_file_path.lower().endswith((".yaml", ".yml")):
+                payload = self._load_structured_file(onboarding_file_path)
+                self._normalize_raw_delta_sink_options(payload)
+                document = json.dumps(payload)
+            else:
+                # Read bytes so JSON keeps the file reader's BOM/UTF-16/UTF-32
+                # detection; the text source would silently replace non-UTF-8
+                # bytes before normalization could inspect them.
+                rows = self.spark.read.format("binaryFile").load(onboarding_file_path).select("content").collect()
+                if not rows or not rows[0]["content"]:
+                    raise ValueError(f"File '{onboarding_file_path}' is empty or unreadable")
+                content = bytes(rows[0]["content"])
+                document = content.decode(json.detect_encoding(content))
+                keys = re.findall(r'''["'](tablename)["']\s*:''', document, flags=re.IGNORECASE)
+                # Unicode escapes may encode a table key without its literal
+                # spelling appearing in the text at all.
+                if any(key != "tableName" for key in keys) or "\\u" in document:
+                    payload = self._decode_onboarding_json(document)
+                    self._normalize_raw_delta_sink_options(payload)
+                    document = json.dumps(payload)
+            self._onboarding_documents[onboarding_file_path] = document
+        return self._onboarding_documents[onboarding_file_path]
+
+    @staticmethod
+    def _decode_onboarding_json(document):
+        """Decode JSON with Spark's default single quotes and infinity tokens."""
+        try:
+            return json.loads(document)
+        except json.JSONDecodeError:
+            # Translate string tokens only: apostrophes inside double-quoted
+            # strings and escaped backslashes must retain their exact value.
+            def quote_string(match):
+                token = match.group()
+                if token[0] not in ("'", '"'):
+                    return "-Infinity" if token.startswith("-") else "Infinity"
+                if token[0] == '"':
+                    return re.sub(
+                        r"\\.", lambda escape: "'" if escape.group() == "\\'" else escape.group(),
+                        token, flags=re.DOTALL,
+                    )
+                chars, index = [], 1
+                while index < len(token) - 1:
+                    char = token[index]
+                    if char == "\\":
+                        escaped = token[index + 1]
+                        chars.append("'" if escaped == "'" else char + escaped)
+                        index += 2
+                    else:
+                        chars.append('\\"' if char == '"' else char)
+                        index += 1
+                return '"' + "".join(chars) + '"'
+
+            tokens = r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?<!\w)[+-]?(?:Infinity|INF)(?!\w)"""
+            translated = re.sub(tokens, quote_string, document, flags=re.DOTALL)
+            return json.loads(translated)
+
     def __get_onboarding_file_dataframe(self, onboarding_file_path):
         """Read the onboarding file (JSON or YAML) into a Spark DataFrame.
 
-        JSON inputs are passed straight to ``spark.read.json``. YAML inputs
-        are first materialized to a JSON file by
-        :py:meth:`convert_yml_to_json` (which writes to a sibling on the same
-        filesystem as the source for serverless compatibility); see that
-        method's docstring for the exact write strategy and why bare
-        ``/tmp/...`` paths cannot be used on serverless / Spark Connect.
-
-        Subsequent calls with the same path skip the eager ``show()``
-        and duplicate-id check (tracked in
-        ``self._onboarding_files_processed``) so ``onboard_dataflow_specs``
-        doesn't print the dataframe + run the dupe groupBy three times
-        (pre-flight + bronze + silver). A fresh DataFrame is still
-        returned on each call -- see the field-level comment for why we
-        intentionally do not cache the DataFrame object itself.
+        Every document uses the same FAILFAST SQL JSON reader, compatible with
+        Spark Connect and read-only input locations. Delta option keys are
+        normalized before inference. The raw document is read once per public
+        onboarding call; fresh DataFrames avoid sharing mutable query plans
+        between pre-flight validation and the Bronze/Silver transformations.
         """
         if not onboarding_file_path:
             raise Exception("Onboarding file path is empty")
@@ -1615,12 +1702,15 @@ class OnboardDataflowspec:
                 "Please provide a .json, .yml, or .yaml file"
             )
 
-        if lower_path.endswith(".json"):
-            json_path = onboarding_file_path
-        else:
-            json_path = self.convert_yml_to_json(onboarding_file_path)
-
-        onboarding_df = self.spark.read.option("multiline", "true").json(json_path)
+        raw_document = self._get_onboarding_document(onboarding_file_path)
+        document = f.lit(raw_document)
+        options = {"mode": "FAILFAST"}
+        parsed = self.spark.range(1).select(
+            f.from_json(document, f.schema_of_json(document, options), options).alias("onboarding")
+        )
+        if raw_document.lstrip().startswith("["):
+            parsed = parsed.select(f.explode("onboarding").alias("onboarding"))
+        onboarding_df = parsed.select("onboarding.*")
         self.onboard_file_type = "json"
 
         if first_read:
@@ -2735,10 +2825,10 @@ class OnboardDataflowspec:
                 options_dict = self.__delete_none(sink_details["options"].asDict())
                 options_json = json.dumps(self.__delete_none(options_dict))
                 sink["options"] = options_json
-                delta_format_options = ["path", "tablename"]
+                delta_format_options = ["path", "tableName"]
                 dlt_sink_options_keys = set(options_dict.keys())
                 if sink["format"] == "delta":
-                    if "path" in dlt_sink_options_keys or "tablename" in dlt_sink_options_keys:
+                    if "path" in dlt_sink_options_keys or "tableName" in dlt_sink_options_keys:
                         logger.info("Validated delta sink options")
                     else:
                         raise Exception(f"Missing delta sink options: {delta_format_options}")

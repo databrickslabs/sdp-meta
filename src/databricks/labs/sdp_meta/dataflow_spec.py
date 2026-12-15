@@ -793,6 +793,20 @@ class DataflowSpecUtils:
                 "Secret management features (Kafka/EventHub with secrets) require Databricks runtime."
             )
 
+    @staticmethod
+    def normalize_sink_options(sink_format: str, options: dict) -> dict:
+        """Canonicalize Delta table keys without changing other sink formats.
+
+        The documented spelling wins; otherwise the first case-insensitive
+        match in source order wins.
+        """
+        normalized = dict(options)
+        if sink_format.lower() == "delta":
+            aliases = [key for key in normalized if key.lower() == "tablename" and key != "tableName"]
+            for key in aliases:
+                normalized.setdefault("tableName", normalized.pop(key))
+        return normalized
+
     def get_sinks(sinks, spark) -> list[DLTSink]:
         """Get sink metadata."""
         logger.info(sinks)
@@ -817,6 +831,9 @@ class DataflowSpecUtils:
                 raise Exception(f"Unsupported sink format: {format}")
             if 'options' in json_sink.keys():
                 json_sink['options'] = json.loads(json_sink['options'])
+                json_sink['options'] = DataflowSpecUtils.normalize_sink_options(
+                    format, json_sink['options']
+                )
             if format == "kafka" and 'options' in json_sink.keys():
                 kafka_options_json = json_sink['options']
                 dbutils = DataflowSpecUtils.get_db_utils(spark)

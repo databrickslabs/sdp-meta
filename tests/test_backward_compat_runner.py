@@ -184,12 +184,184 @@ class CurrentUpgradeRunnerTests(TestCase):
         )
         self.assertNotIn("bronze_row_filter", payload[0])
 
+    def test_normalization_preserves_every_sink_for_all_source_baselines(self):
+        template = "integration_tests/conf/json/cloudfiles-onboarding.template"
+        for source_ref in ("v0.0.10", "v0.1.0", "v0.1.1", "v0.2.0", "main"):
+            with self.subTest(source_ref=source_ref):
+                self.conf.source_ref = source_ref
+                with open(template) as handle:
+                    payload = json.load(handle)
+                expected = {
+                    layer: copy.deepcopy(payload[0][f"{layer}_sinks"])
+                    for layer in ("bronze", "silver")
+                }
+
+                self.runner._normalize_source_baseline_fixture(self.conf, payload)
+
+                for layer in ("bronze", "silver"):
+                    self.assertEqual(payload[0][f"{layer}_sinks"], expected[layer])
+                self.assertEqual(payload[0]["bronze_table"], "customers")
+                self.assertEqual(payload[0]["silver_table"], "customers")
+                self.assertTrue(payload[0]["bronze_append_flows"])
+                self.assertTrue(payload[0]["silver_append_flows"])
+
     def test_custom_current_source_defaults_to_latest_capabilities(self):
         self.conf.source_ref = "feature/future-release"
 
         self.assertTrue(
             self.conf.source_supports_append_flow_source_metadata
         )
+
+
+class HistoricalSinkUpgradeTests(TestCase):
+    def setUp(self):
+        self.ws = MagicMock()
+        self.runner = BackwardCompatRunner({}, self.ws)
+        self.conf = BCRunnerConf(
+            run_id="sink-test",
+            uc_catalog_name="catalog",
+            source_ref="v0.0.10",
+            target_ref="main",
+            source_profile=LEGACY,
+            target_profile=CURRENT,
+            bronze_schema="bronze",
+            silver_schema="silver",
+            sdp_meta_schema="specs",
+            uc_volume_path="/Volumes/catalog/specs/files/",
+            source_main_whl_remote="/source.whl",
+            target_main_whl_remote="/target.whl",
+        )
+
+    def test_only_exact_shared_sinks_are_excluded(self):
+        self.conf.source_profile = CURRENT
+        with tempfile.TemporaryDirectory() as tmp:
+            self.conf.a1_onboarding_file = os.path.join(tmp, "a1.json")
+            self.conf.a2_onboarding_file = os.path.join(tmp, "a2.json")
+            self.runner.generate_onboarding_files(self.conf)
+            with open(self.conf.a1_onboarding_file) as handle:
+                baseline = json.load(handle)
+            with open(self.conf.sink_onboarding_file) as handle:
+                probe = json.load(handle)[0]
+        self.assertNotIn("bronze_sinks", baseline[0])
+        self.assertNotIn("silver_sinks", baseline[0])
+        self.assertEqual(
+            probe["bronze_sinks"][0]["options"],
+            {"tablename": "catalog.bronze.sink_upgrade_archive"},
+        )
+        self.assertEqual(probe["bronze_table"], "sink_upgrade_input")
+        self.assertEqual(probe["data_flow_group"], "sink_upgrade")
+
+    def test_custom_sinks_with_fixture_names_or_other_rows_survive(self):
+        sinks = [
+            {"name": "bronze_customers_table_sink", "format": "delta",
+             "options": {"tablename": "historical.destination"}, "select_exp": ["id"]},
+            {"name": "customer_kafka_sink", "format": "kafka",
+             "options": {"topic": "customers"}},
+        ]
+        payload = [{"data_flow_id": "100", "data_flow_group": "A1", "bronze_sinks": sinks}]
+        expected = copy.deepcopy(payload)
+        self.runner._remove_shared_cloudfiles_sink_fixtures(self.conf, payload)
+        self.assertEqual(payload, expected)
+
+    def test_source_onboards_probe_without_executing_its_pipeline(self):
+        self.conf.sink_onboarding_file = "probe.json"
+        self.runner.build_phase1_job(self.conf)
+        settings = self.ws.jobs.create.call_args.kwargs
+        tasks = {task.task_key: task for task in settings["tasks"]}
+        onboard = tasks["sink_upgrade_source_onboard"]
+        self.assertEqual(onboard.python_wheel_task.package_name, LEGACY.distribution)
+        self.assertEqual(settings["environments"][0].spec.dependencies, ["/source.whl"])
+        parameters = onboard.python_wheel_task.named_parameters
+        self.assertEqual(parameters["bronze_dataflowspec_table"], "bronze_sink_dataflowspec")
+        self.assertEqual(parameters["onboard_layer"], "bronze")
+        self.assertEqual(tasks["sink_upgrade_prepare"].depends_on[0].task_key,
+                         "sink_upgrade_source_onboard")
+        self.assertEqual(tasks["phase1_validate"].depends_on[0].task_key,
+                         "sink_upgrade_prepare")
+        self.assertNotIn("sink_upgrade_pipeline", tasks)
+
+    def test_target_runs_probe_without_reonboarding_even_in_append_mode(self):
+        self.conf.sink_onboarding_file = "probe.json"
+        self.conf.sink_pipeline_id = "probe-pipeline"
+        self.conf.phase2_append_onboarding = True
+        self.runner.build_phase2_job(self.conf)
+        tasks = {task.task_key: task for task in self.ws.jobs.create.call_args.kwargs["tasks"]}
+        self.assertEqual(tasks["sink_upgrade_pipeline"].pipeline_task.pipeline_id,
+                         "probe-pipeline")
+        self.assertEqual(tasks["sink_upgrade_validate"].depends_on[0].task_key,
+                         "sink_upgrade_pipeline")
+        self.assertEqual(tasks["phase2_validate"].depends_on[0].task_key,
+                         "sink_upgrade_validate")
+        self.assertNotIn("sink_upgrade_source_onboard", tasks)
+        for task in tasks.values():
+            if task.python_wheel_task:
+                self.assertEqual(
+                    task.python_wheel_task.named_parameters["bronze_dataflowspec_table"],
+                    "bronze_dataflowspec",
+                )
+
+    @patch("integration_tests.run_backward_compat_tests.sdk_create_pipeline")
+    def test_probe_pipeline_uses_target_and_separate_source_saved_specs(self, create):
+        create.return_value = SimpleNamespace(pipeline_id="probe")
+        self.runner._verify_pipeline_mode = MagicMock()
+        self.runner.create_sink_upgrade_pipeline(self.conf)
+        config = create.call_args.kwargs["configuration"]
+        self.assertEqual(config["sdp_meta_whl"], "/target.whl")
+        self.assertEqual(config["bronze.group"], "sink_upgrade")
+        self.assertEqual(config["bronze.dataflowspecTable"],
+                         "catalog.specs.bronze_sink_dataflowspec")
+        self.assertEqual(self.conf.sink_pipeline_id, "probe")
+
+    def test_cleanup_includes_probe_pipeline(self):
+        self.conf.sink_pipeline_id = "probe"
+        self.runner.cleanup(self.conf)
+        self.ws.pipelines.delete.assert_called_once_with("probe")
+
+    def _execute_probe(self, mode, *, snapshot=None, empty=False, different=False):
+        saved = json.dumps([
+            {"name": "bc_saved_lowercase_sink",
+             "options": json.dumps({"tablename": "catalog.bronze.sink_upgrade_archive"})},
+            {"name": "bc_path_control_sink", "options": json.dumps({"path": "/control"})},
+        ])
+        spark = MagicMock()
+        spark.sql.return_value.collect.return_value = [SimpleNamespace(sinks=saved)]
+        expected = spark.table.return_value.selectExpr.return_value
+        expected.count.return_value = 0 if empty else 5
+        expected.exceptAll.return_value.isEmpty.return_value = not different
+        dbutils = MagicMock()
+        parameters = {
+            "mode": mode, "uc_catalog_name": "catalog", "bronze_schema": "bronze",
+            "sdp_meta_schema": "specs", "uc_volume_path": "/volume/",
+        }
+        dbutils.widgets.get.side_effect = parameters.__getitem__
+        dbutils.fs.head.return_value = json.dumps(saved if snapshot is None else snapshot)
+        exec(compile(self.runner._sink_upgrade_notebook_source(), "sink_upgrade.py", "exec"),
+             {"spark": spark, "dbutils": dbutils})
+        return spark, dbutils, saved
+
+    def test_prepare_provisions_destination_and_snapshots_actual_source_spec(self):
+        spark, dbutils, saved = self._execute_probe("prepare")
+        dbutils.fs.put.assert_called_once_with(
+            "/volume/tmp/sink_upgrade_source.json", json.dumps(saved), True,
+        )
+        self.assertTrue(any("CREATE TABLE IF NOT EXISTS" in call.args[0]
+                            for call in spark.sql.call_args_list))
+        self.assertFalse(any("UPDATE" in call.args[0] for call in spark.sql.call_args_list))
+
+    def test_validation_checks_persisted_bytes_and_real_outputs(self):
+        spark, dbutils, _ = self._execute_probe("validate")
+        dbutils.fs.put.assert_not_called()
+        spark.read.format.assert_called_once_with("delta")
+        self.assertEqual(spark.table.call_count, 2)
+
+    def test_validation_fails_for_rewrite_empty_or_missing_rows(self):
+        for kwargs, error in (
+            ({"snapshot": "rewritten"}, "rewrote"),
+            ({"empty": True}, "did not ingest"),
+            ({"different": True}, "lost"),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(AssertionError, error):
+                self._execute_probe("validate", **kwargs)
 
 
 class StandardLegacyUpgradeRunnerTests(TestCase):

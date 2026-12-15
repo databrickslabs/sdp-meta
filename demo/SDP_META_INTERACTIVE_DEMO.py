@@ -3505,8 +3505,9 @@ display(spark.sql(f"""
 # MAGIC
 # MAGIC **Pipeline Sink** writes pipeline output to **external destinations**
 # MAGIC (delta, kafka) using `dp.create_sink` + `dp.append_flow`.
-# MAGIC This stage demonstrates writing IoT events to an external
-# MAGIC delta table location.
+# MAGIC This stage writes the same IoT events to a Delta **path** and an
+# MAGIC existing Unity Catalog **table**, using `options.path` and
+# MAGIC `options.tableName` respectively.
 # MAGIC
 # MAGIC ```
 # MAGIC Source (CSV via Autoloader)
@@ -3516,7 +3517,7 @@ display(spark.sql(f"""
 # MAGIC   │         ├── DQE (expect_or_drop / quarantine)
 # MAGIC   │         │
 # MAGIC   │         └── Sink: dp.create_sink(format="delta")
-# MAGIC   │                   writes to external Volume path
+# MAGIC   │                   writes to Volume path + UC archive table
 # MAGIC   │
 # MAGIC   └─── Quarantine Table (iot_events_quarantine)
 # MAGIC ```
@@ -3530,12 +3531,21 @@ display(spark.sql(f"""
 # MAGIC
 # MAGIC `bronze_sinks` defines external destinations. Each sink has a
 # MAGIC format, options, select expression, and optional where clause.
+# MAGIC Delta sinks accept `tableName` or `path` in both Bronze and Silver.
+# MAGIC Legacy `tablename` options in saved specs are normalized at runtime;
+# MAGIC upgrading the wheel does not require re-onboarding.
 
 # COMMAND ----------
 
 iot_sink_path = (
     f"/Volumes/{uc_catalog_name}/{uc_schema_name}"
     "/config/data/sink/iot_events"
+)
+iot_sink_table = f"{uc_catalog_name}.{uc_schema_name}.iot_events_archive"
+# A table-name sink writes to a table owned outside the pipeline.
+spark.sql(
+    f"CREATE TABLE IF NOT EXISTS {iot_sink_table} "
+    f"({ddl_files['iot_events.ddl']}) USING DELTA"
 )
 
 iot_sink_feed = {
@@ -3577,6 +3587,19 @@ iot_sink_feed = {
             ],
             "where_clause": "device_id IS NOT NULL",
         },
+        {
+            "name": "iot_events_table_sink",
+            "format": "delta",
+            "options": {
+                "tableName": iot_sink_table,
+            },
+            "select_exp": [
+                "device_id", "device_name",
+                "temp", "humidity",
+                "battery_level", "timestamp",
+            ],
+            "where_clause": "device_id IS NOT NULL",
+        },
     ],
 }
 
@@ -3590,8 +3613,8 @@ print(
     f"Onboarding updated: {len(onboarding_json)} data flows"
 )
 print(
-    f"  Added: iot_events (400) with delta sink at "
-    f"{iot_sink_path}"
+    f"  Added: iot_events (400) with Delta sinks at "
+    f"{iot_sink_path} and {iot_sink_table}"
 )
 
 # COMMAND ----------
@@ -3620,6 +3643,7 @@ print("Onboarding updated with IoT events + delta sink!")
 
 sink_pipeline_config = {
     "layer": "bronze",
+    "pipelines.externalSink.enabled": "true",
     "bronze.group": "SINK",
     "bronze.dataflowspecTable": (
         f"{uc_catalog_name}.{uc_schema_name}"
@@ -3654,9 +3678,15 @@ display(
 # COMMAND ----------
 
 # DBTITLE 1,External Delta Sink — IoT Events
-display(
-    spark.read.format("delta").load(iot_sink_path)
-)
+iot_path_results = spark.read.format("delta").load(iot_sink_path)
+iot_table_results = spark.read.table(iot_sink_table).select(*iot_path_results.columns)
+assert iot_path_results.count() > 0, "Delta path sink is empty"
+assert iot_table_results.count() > 0, "Delta tableName sink is empty"
+assert iot_path_results.exceptAll(iot_table_results).isEmpty(), "Path sink has unmatched rows"
+assert iot_table_results.exceptAll(iot_path_results).isEmpty(), "Table sink has unmatched rows"
+display(iot_path_results)
+display(iot_table_results)
+print("Delta path and tableName sinks contain the same non-empty output.")
 
 # COMMAND ----------
 

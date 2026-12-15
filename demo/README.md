@@ -81,7 +81,7 @@ end-to-end with no CLI setup required.
 | 7 | Validate incremental results — `__START_AT` / `__END_AT` history |
 | 8 | Append Flow — multi-source ingestion with file metadata columns |
 | 9 | Apply Changes From Snapshot — SCD Type 1 & 2 from CSV/Delta snapshots |
-| 10 | DLT Sink — write Bronze output to an external Delta table |
+| 10 | DLT Sink — write Bronze output to both a Delta path and an existing UC table (`tableName`), then compare the outputs |
 | 11 | **Multi-Source AUTO CDC** — three regional CDC sources (US / EU / APAC with distinct column shapes) merged into one unified `customers_regional` silver target via `silver_cdc_apply_changes_flows` |
 | 12 | Row-Level Filtering — verify UC `ROW FILTER` is enforced on Bronze + Silver `customers` |
 | 13 | Auto Loader Schema Inference & Evolution — infer without DDL, apply schema hints, add a new column, and preserve an incompatible value in rescued data |
@@ -103,6 +103,8 @@ end-to-end with no CLI setup required.
 - `_metadata.file_name` / `_metadata.file_path` file metadata columns
 - `apply_changes_from_snapshot` — snapshot-based SCD Type 1 & 2
 - `dp.create_sink` — write to external Delta destinations
+- Delta sink `path` and `tableName` destinations (Stage 10). Saved legacy
+  `tablename` options are normalized on read without re-onboarding.
 - **Multi-source AUTO CDC** — N `dp.create_auto_cdc_flow` calls against one streaming silver target, with per-flow `source_format` / `source_details` / `select_exp` normalizing each region's raw column shape before the merge (Stage 11)
 - `bronze_row_filter` / `silver_row_filter` — UC Row-Level Security via `ROW FILTER` (Stage 12)
 - Native SDP SQL Gold — no Gold DataflowSpec; a separate SQL pipeline reads published Silver and derives Gold-to-Gold ordering (Stage 13)

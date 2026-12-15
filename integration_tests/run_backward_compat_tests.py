@@ -62,6 +62,13 @@ migrates the existing pipeline IDs to ``init_sdp_meta_pipeline.py``, the
 metadata. This validates data, checkpoint, and persisted-spec continuity
 without retaining the removed compatibility packaging.
 
+Issue #542 also covers a saved-but-broken historical Delta sink: SOURCE
+onboards a separate bronze spec with lowercase ``tablename``, but does not
+execute it. TARGET runs that unchanged spec in an isolated pipeline; a
+notebook provisions its destination and verifies table/path sink output
+against the input, plus byte-for-byte preservation of the saved sinks JSON.
+The existing baseline pipelines still exercise in-place checkpoint upgrades.
+
 Usage
 -----
 
@@ -127,6 +134,7 @@ from integration_tests.run_integration_tests import (  # noqa: E402
 )
 
 from integration_tests.version_profiles import (  # noqa: E402
+    CURRENT,
     DEFAULT_SOURCE_REF,
     DEFAULT_TARGET_REF,
     KNOWN_PROFILES,
@@ -234,6 +242,9 @@ class BCRunnerConf:
     a1_onboarding_file: str = ""
     a2_onboarding_file: str = ""
     phase2_onboarding_file: str = ""
+    # Isolated #542 probe: SOURCE onboards, but only TARGET executes it.
+    sink_onboarding_file: str = ""
+    sink_pipeline_id: str = ""
 
     # Pipeline IDs (created in Phase 1, reused in Phase 2).
     bronze_a1_pipeline_id: str = ""
@@ -652,6 +663,12 @@ class BackwardCompatRunner:
         this suite compares deterministic physical row counts. Their
         group-dependent visibility is covered by the regular CloudFiles
         integration suite instead.
+
+        Only the three named #542 customers sinks in the shared CURRENT A1
+        fixture are excluded from the baseline. Historical wheels cannot
+        execute their table sinks. Arbitrary historical/user sinks remain.
+        A separate bronze probe is onboarded by SOURCE with ``tablename``
+        and executed only by TARGET, without rewriting the saved spec.
         """
         subs = {
             "{uc_volume_path}": conf.uc_volume_path,
@@ -668,6 +685,8 @@ class BackwardCompatRunner:
             for k, v in subs.items():
                 text = text.replace(k, v or "")
             payload = json.loads(text)
+            if tmpl == CURRENT.onboarding_a1_template:
+                self._remove_shared_cloudfiles_sink_fixtures(conf, payload)
             removed_metadata, removed_row_filters = (
                 self._normalize_source_baseline_fixture(conf, payload)
             )
@@ -687,6 +706,8 @@ class BackwardCompatRunner:
                 f"  rendered onboarding from {tmpl} ({conf.source_profile.name}) "
                 f"-> {out}"
             )
+
+        self._generate_sink_upgrade_fixture(conf)
 
         if conf.phase2_append_onboarding:
             with open(conf.a1_onboarding_file, "r") as fh:
@@ -715,6 +736,132 @@ class BackwardCompatRunner:
             removed_metadata = cls._remove_append_flow_source_metadata(payload)
         removed_row_filters = cls._remove_row_filter_configuration(payload)
         return removed_metadata, removed_row_filters
+
+    @staticmethod
+    def _remove_shared_cloudfiles_sink_fixtures(conf: BCRunnerConf, payload) -> None:
+        """Exclude only exact shared #542 fixtures, never arbitrary sinks."""
+        for row in payload:
+            if str(row.get("data_flow_id")) != "100" or row.get("data_flow_group") != "A1":
+                continue
+            for layer, schema in (("bronze", conf.bronze_schema), ("silver", conf.silver_schema)):
+                expected = {
+                    f"{layer}_customers_table_sink": {
+                        "tableName": f"{conf.uc_catalog_name}.{schema}.customers_sink_archive"
+                    },
+                    f"{layer}_customers_legacy_sink": {
+                        "tableName": f"{conf.uc_catalog_name}.{schema}.customers_sink_legacy_archive"
+                    },
+                    f"{layer}_customers_path_sink": {
+                        "path": f"{conf.uc_volume_path}/data/sinks/{layer}_customers"
+                    },
+                }
+                key = f"{layer}_sinks"
+                if not isinstance(row.get(key), list):
+                    continue
+                row[key] = [
+                    sink for sink in row[key]
+                    if not (
+                        sink.get("format") == "delta"
+                        and sink.get("name") in expected
+                        and len(sink.get("options") or {}) == len(expected[sink["name"]])
+                        and {
+                            key.lower(): value for key, value in (sink.get("options") or {}).items()
+                        } == {
+                            key.lower(): value for key, value in expected[sink["name"]].items()
+                        }
+                        and sink.get("select_exp") == ["id"]
+                        and not (set(sink) - {"name", "format", "options", "select_exp"})
+                    )
+                ]
+                if not row[key]:
+                    del row[key]
+
+    @staticmethod
+    def _generate_sink_upgrade_fixture(conf: BCRunnerConf) -> None:
+        """Keep the saved-but-unrunnable old sink outside baseline spec tables."""
+        conf.sink_onboarding_file = os.path.join(
+            os.path.dirname(conf.a1_onboarding_file),
+            f"backward_compat_onboarding_sink_{conf.run_id}.json",
+        )
+        destination = f"{conf.uc_catalog_name}.{conf.bronze_schema}.sink_upgrade_archive"
+        row = {
+            "data_flow_id": "542",
+            "data_flow_group": "sink_upgrade",
+            "source_system": "MYSQL",
+            "source_format": "cloudFiles",
+            "source_details": {
+                "source_database": "APP",
+                "source_table": "CUSTOMERS",
+                "source_path_it": (
+                    f"{conf.uc_volume_path}integration_tests/resources/data/customers_phase2"
+                ),
+                "source_schema_path": (
+                    f"{conf.uc_volume_path}integration_tests/resources/customers.ddl"
+                ),
+            },
+            "bronze_catalog_it": conf.uc_catalog_name,
+            "bronze_database_it": conf.bronze_schema,
+            "bronze_table": "sink_upgrade_input",
+            "bronze_table_path_it": f"{conf.uc_volume_path}data/bronze/sink_upgrade_input",
+            "bronze_reader_options": {"cloudFiles.format": "json"},
+            "bronze_sinks": [
+                {
+                    "name": "bc_saved_lowercase_sink",
+                    "format": "delta",
+                    "options": {"tablename": destination},
+                    "select_exp": ["id"],
+                },
+                {
+                    "name": "bc_path_control_sink",
+                    "format": "delta",
+                    "options": {"path": f"{conf.uc_volume_path}data/sinks/bc_path_control"},
+                    "select_exp": ["id"],
+                },
+            ],
+        }
+        with open(conf.sink_onboarding_file, "w") as handle:
+            json.dump([row], handle, indent=4)
+
+    @staticmethod
+    def _sink_upgrade_notebook_source() -> bytes:
+        """Self-contained probe setup/validation; never mutates persisted specs."""
+        return b'''# Databricks notebook source
+import json
+
+catalog = dbutils.widgets.get("uc_catalog_name")
+bronze = dbutils.widgets.get("bronze_schema")
+meta = dbutils.widgets.get("sdp_meta_schema")
+volume = dbutils.widgets.get("uc_volume_path")
+mode = dbutils.widgets.get("mode")
+table = f"{catalog}.{meta}.bronze_sink_dataflowspec"
+rows = spark.sql(f"SELECT sinks FROM {table} WHERE dataFlowId = '542'").collect()
+assert len(rows) == 1, "SOURCE must persist exactly one sink upgrade spec"
+saved = rows[0].sinks
+sinks = {sink["name"]: json.loads(sink["options"]) for sink in json.loads(saved)}
+options = sinks["bc_saved_lowercase_sink"]
+destination = f"{catalog}.{bronze}.sink_upgrade_archive"
+assert options.get("tablename", options.get("tableName")) == destination
+snapshot = f"{volume}tmp/sink_upgrade_source.json"
+if mode == "prepare":
+    # SOURCE really onboards this row; no UPDATE/handwritten persisted JSON.
+    # Old wheels save tablename; fixed SOURCE wheels may canonicalize it.
+    dbutils.fs.put(snapshot, json.dumps(saved), True)
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {destination} (id STRING) USING DELTA")
+    print(f"SOURCE persisted sink options: {options}")
+else:
+    assert mode == "validate", f"Unknown probe mode: {mode}"
+    assert saved == json.loads(dbutils.fs.head(snapshot)), "TARGET rewrote SOURCE sinks"
+    expected = spark.table(f"{catalog}.{bronze}.sink_upgrade_input").selectExpr("CAST(id AS STRING) id")
+    actual = spark.table(destination)
+    control = spark.read.format("delta").load(sinks["bc_path_control_sink"]["path"]).selectExpr(
+        "CAST(id AS STRING) id"
+    )
+    assert expected.count() > 0, "Sink probe did not ingest its fixture"
+    for output in (actual, control):
+        assert expected.exceptAll(output).isEmpty(), "Sink lost SOURCE input rows"
+        assert output.exceptAll(expected).isEmpty(), "Sink duplicated or added rows"
+    print("SOURCE-saved sink spec executed by TARGET unchanged; table/path outputs match.")
+'''
 
     @staticmethod
     def _remove_append_flow_source_metadata(payload) -> int:
@@ -823,6 +970,14 @@ class BackwardCompatRunner:
                     content=content,
                     overwrite=True,
                 )
+        if conf.sink_onboarding_file:
+            self.ws.workspace.upload(
+                path=f"{conf.runners_nb_path}/runners/sink_upgrade.py",
+                format=ImportFormat.SOURCE,
+                language=Language.PYTHON,
+                content=self._sink_upgrade_notebook_source(),
+                overwrite=True,
+            )
 
     # ----- pipeline create / update --------------------------------------
 
@@ -1114,6 +1269,53 @@ class BackwardCompatRunner:
 
     # ----- workflow building --------------------------------------------
 
+    @staticmethod
+    def _sink_probe_task(conf: BCRunnerConf, *, phase2: bool) -> jobs.Task:
+        return jobs.Task(
+            task_key="sink_upgrade_validate" if phase2 else "sink_upgrade_prepare",
+            depends_on=[jobs.TaskDependency(
+                task_key="sink_upgrade_pipeline" if phase2 else "sink_upgrade_source_onboard"
+            )],
+            notebook_task=jobs.NotebookTask(
+                notebook_path=f"{conf.runners_nb_path}/runners/sink_upgrade.py",
+                base_parameters={
+                    "uc_catalog_name": conf.uc_catalog_name,
+                    "bronze_schema": conf.bronze_schema,
+                    "sdp_meta_schema": conf.sdp_meta_schema,
+                    "uc_volume_path": conf.uc_volume_path,
+                    "mode": "validate" if phase2 else "prepare",
+                },
+            ),
+        )
+
+    def create_sink_upgrade_pipeline(self, conf: BCRunnerConf) -> None:
+        """Only TARGET runs this SOURCE-onboarded, historically broken sink."""
+        configuration = self._build_phase2_pipeline_config(conf, "bronze", "sink_upgrade")
+        configuration["bronze.dataflowspecTable"] = (
+            f"{conf.uc_catalog_name}.{conf.sdp_meta_schema}.bronze_sink_dataflowspec"
+        )
+        kwargs = {
+            "catalog": conf.uc_catalog_name,
+            "name": f"backward-compat-sink-upgrade-{conf.run_id}",
+            "configuration": configuration,
+            "libraries": [PipelineLibrary(notebook=NotebookLibrary(
+                path=self._runner_path(conf, conf.target_profile)
+            ))],
+            **self._pipeline_execution_kwargs(conf, conf.bronze_schema),
+        }
+        created = (
+            self.ws.pipelines.create(**kwargs)
+            if conf.is_standard_legacy_mode
+            else sdk_create_pipeline(self.ws, **kwargs)
+        )
+        if created is None or not created.pipeline_id:
+            raise RuntimeError("Sink upgrade pipeline creation failed")
+        conf.sink_pipeline_id = created.pipeline_id
+        self._verify_pipeline_mode(
+            conf, conf.sink_pipeline_id, conf.bronze_schema,
+            configuration, conf.target_profile,
+        )
+
     def build_phase1_job(self, conf: BCRunnerConf):
         """Phase 1 workflow: onboard A1 -> bronze A1 -> onboard A2 ->
         bronze A2 -> silver -> validate_phase1.
@@ -1234,6 +1436,31 @@ class BackwardCompatRunner:
                 ),
             ),
         ]
+        if conf.sink_onboarding_file:
+            tasks.extend([
+                jobs.Task(
+                    task_key="sink_upgrade_source_onboard",
+                    depends_on=[jobs.TaskDependency(task_key="phase1_silver_after_A2")],
+                    environment_key=env_key,
+                    python_wheel_task=jobs.PythonWheelTask(
+                        package_name=conf.source_profile.distribution,
+                        entry_point="run",
+                        named_parameters={
+                            **common_named,
+                            "bronze_dataflowspec_table": "bronze_sink_dataflowspec",
+                            "onboard_layer": "bronze",
+                            "onboarding_file_path": (
+                                f"{conf.uc_volume_path}{conf.sink_onboarding_file}"
+                            ),
+                            "overwrite": "True",
+                        },
+                    ),
+                ),
+                self._sink_probe_task(conf, phase2=False),
+            ])
+            next(task for task in tasks if task.task_key == "phase1_validate").depends_on = [
+                jobs.TaskDependency(task_key="sink_upgrade_prepare")
+            ]
         return self.ws.jobs.create(
             name=f"backward-compat-phase1-{conf.run_id}",
             environments=environments,
@@ -1568,6 +1795,20 @@ class BackwardCompatRunner:
                 ),
             ),
         ])
+        if conf.sink_onboarding_file:
+            if not conf.sink_pipeline_id:
+                raise RuntimeError("TARGET sink upgrade pipeline has not been created")
+            tasks.extend([
+                jobs.Task(
+                    task_key="sink_upgrade_pipeline",
+                    depends_on=[jobs.TaskDependency(task_key="phase2_silver")],
+                    pipeline_task=jobs.PipelineTask(pipeline_id=conf.sink_pipeline_id),
+                ),
+                self._sink_probe_task(conf, phase2=True),
+            ])
+            next(task for task in tasks if task.task_key == "phase2_validate").depends_on = [
+                jobs.TaskDependency(task_key="sink_upgrade_validate")
+            ]
         return self.ws.jobs.create(
             name=f"backward-compat-phase2-{conf.run_id}",
             environments=environments or None,
@@ -1638,6 +1879,7 @@ class BackwardCompatRunner:
             conf.bronze_a1_pipeline_id,
             conf.bronze_a2_pipeline_id,
             conf.silver_pipeline_id,
+            conf.sink_pipeline_id,
         ):
             if pid:
                 try:
@@ -1739,6 +1981,8 @@ class BackwardCompatRunner:
                 f"({conf.target_ref}) ==="
             )
             self.swap_pipelines_to_target(conf)
+            if conf.sink_onboarding_file:
+                self.create_sink_upgrade_pipeline(conf)
 
             phase2_label = (
                 f"Phase 2 ({conf.target_profile.name} / {conf.target_ref})"

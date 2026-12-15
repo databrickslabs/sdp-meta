@@ -2802,6 +2802,171 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
             ["customers_clean", "customers_germany", "customers_japan", "customers_uk"],
         )
 
+    def _assert_raw_delta_sink_spellings(self, file_format, both_keys=False):
+        with open(self.onboarding_sink_json_file) as source:
+            base = json.load(source)[0]
+        payload, expected = [], {}
+        cases = ("both",) if both_keys else ("legacy", "modern", "title", "upper")
+        spellings = {"legacy": "tablename", "modern": "tableName", "title": "TableName", "upper": "TABLENAME"}
+        for index, case in enumerate(cases):
+            flow = copy.deepcopy(base)
+            flow["data_flow_id"] = str(500 + index)
+            for layer in ("bronze", "silver"):
+                destination = f"main.archive.{layer}_{case}"
+                options = {spellings.get(case, "tableName"): destination}
+                if both_keys:
+                    options["tablename"] = f"main.archive.{layer}_ignored"
+                    options["TableName"] = f"main.archive.{layer}_ignored_title"
+                    options["TABLENAME"] = f"main.archive.{layer}_ignored_upper"
+                path = f"/tmp/archive/{layer}_{case}"
+                flow[f"{layer}_sinks"] = [
+                    {"name": f"{layer}_table", "format": "DELTA", "options": options},
+                    {"name": f"{layer}_table_path", "format": "delta", "options": {**options, "path": path}},
+                    {"name": f"{layer}_path", "format": "delta", "options": {"path": path}},
+                ]
+                expected[(flow["data_flow_id"], layer)] = [
+                    {"tableName": destination}, {"tableName": destination, "path": path}, {"path": path},
+                ]
+            payload.append(flow)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, f"mixed_sinks.{file_format}")
+            with open(path, "w") as target:
+                if file_format == "json":
+                    json.dump(payload, target)
+                else:
+                    yaml.safe_dump(payload, target)
+            with open(path) as source:
+                original = source.read()
+            params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
+            params["onboarding_file_path"] = path
+            onboarder = OnboardDataflowspec(self.spark, params)
+            with patch.object(
+                onboarder, "_normalize_raw_delta_sink_options",
+                wraps=onboarder._normalize_raw_delta_sink_options,
+            ) as normalize:
+                onboarder.onboard_dataflow_specs()
+            self.assertEqual(normalize.call_count, 1)
+
+            for layer in ("bronze", "silver"):
+                specs = self.read_dataflowspec(params["database"], params[f"{layer}_dataflowspec_table"]).collect()
+                self.assertEqual(len(specs), len(cases))
+                for spec in specs:
+                    options = [json.loads(sink["options"]) for sink in json.loads(spec.sinks)]
+                    self.assertEqual(options, expected[(spec.dataFlowId, layer)])
+            with open(path) as source:
+                self.assertEqual(source.read(), original)
+            self.assertEqual(self.spark.conf.get("spark.sql.caseSensitive"), "false")
+
+    def test_onboard_mixed_delta_sink_spellings_json(self):
+        self._assert_raw_delta_sink_spellings("json")
+
+    def test_onboard_mixed_delta_sink_spellings_yaml(self):
+        self._assert_raw_delta_sink_spellings("yaml")
+
+    def test_onboard_both_delta_sink_spellings_json(self):
+        self._assert_raw_delta_sink_spellings("json", both_keys=True)
+
+    def test_onboard_both_delta_sink_spellings_yaml(self):
+        self._assert_raw_delta_sink_spellings("yaml", both_keys=True)
+
+    def test_onboarding_json_dialect_with_and_without_legacy_sinks(self):
+        for key in ("tableName", "TABLENAME", r"TABLENA\u004dE"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, "single_quotes.json")
+                with open(path, "w") as target:
+                    target.write(
+                        "[{'data_flow_id': '1', 'bronze_sinks': [{'format': 'delta', "
+                        "'options': {'" + key + "': 'main.archive.orders'}}]}]"
+                    )
+                onboarder = self._make_onboarder()
+                df = onboarder._OnboardDataflowspec__get_onboarding_file_dataframe(path)
+                self.assertEqual(df.first().bronze_sinks[0].options.tableName, "main.archive.orders")
+
+    def test_onboarding_json_rejects_bad_values_for_all_key_spellings(self):
+        for key in ("tableName", "TABLENAME"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, "bad.json")
+                with open(path, "w") as target:
+                    target.write('[{"data_flow_id": "1", "' + key + '": "orders", "bad": }]')
+                with self.assertRaises(Exception):
+                    self._make_onboarder()._OnboardDataflowspec__get_onboarding_file_dataframe(path).collect()
+
+    def test_onboarding_json_keeps_spark_infinity_syntax(self):
+        for key in ("tableName", "TABLENAME"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, "infinity.json")
+                with open(path, "w") as target:
+                    target.write(
+                        '[{"data_flow_id":"1", "number":+INF, "bronze_sinks":[{"format":"delta", '
+                        '"options":{"' + key + '":"main.archive.orders"}}]}]'
+                    )
+                expected = self.spark.read.option("multiline", "true").json(path).first().number
+                actual = self._make_onboarder()._OnboardDataflowspec__get_onboarding_file_dataframe(path).first()
+                self.assertEqual(actual.number, expected)
+                self.assertEqual(actual.bronze_sinks[0].options.tableName, "main.archive.orders")
+
+    def test_onboarding_json_keeps_spark_bom_encoding_detection(self):
+        for encoding in ("utf-8-sig", "utf-16", "utf-32"):
+            with self.subTest(encoding=encoding), tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, "encoded.json")
+                with open(path, "w", encoding=encoding) as target:
+                    target.write('[{"data_flow_id":"1", "label":"caf\\u00e9"}]')
+                expected = self.spark.read.option("multiline", "true").json(path).first()
+                actual = self._make_onboarder()._OnboardDataflowspec__get_onboarding_file_dataframe(path).first()
+                self.assertEqual(actual, expected)
+
+    def test_onboarding_document_cache_is_reset_for_each_public_run(self):
+        onboarder = self._make_onboarder()
+        # A cached raw snapshot is shared within a run, not across retries.
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "snapshot.json")
+            with open(path, "w") as target:
+                target.write('[{"data_flow_id":"1"}]')
+            first = onboarder._get_onboarding_document(path)
+            with open(path, "w") as target:
+                target.write('[{"data_flow_id":"2"}]')
+            self.assertEqual(onboarder._get_onboarding_document(path), first)
+            for entrypoint, prepare, write in (
+                ("onboard_bronze_dataflow_spec", "_OnboardDataflowspec__prepare_bronze_dataflow_spec",
+                 "_OnboardDataflowspec__write_bronze_dataflow_spec"),
+                ("onboard_silver_dataflow_spec", "_OnboardDataflowspec__prepare_silver_dataflow_spec",
+                 "_OnboardDataflowspec__write_silver_dataflow_spec"),
+            ):
+                onboarder._onboarding_documents[path] = first
+                with patch.object(onboarder, prepare), patch.object(onboarder, write), patch.object(
+                    onboarder, "_OnboardDataflowspec__validate_annotated_bronze_consumers",
+                ):
+                    getattr(onboarder, entrypoint)()
+                self.assertIn('"2"', onboarder._get_onboarding_document(path))
+
+    def test_onboard_legacy_delta_sinks_both_layers(self):
+        with open(self.onboarding_sink_json_file) as source:
+            payload = json.load(source)
+        for layer in ("bronze", "silver"):
+            for sink in payload[0][f"{layer}_sinks"]:
+                options = sink["options"]
+                if sink["format"] == "delta" and "tableName" in options:
+                    options["tablename"] = options.pop("tableName")
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "legacy_sinks.json")
+            with open(path, "w") as target:
+                json.dump(payload, target)
+            params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
+            params["onboarding_file_path"] = path
+            OnboardDataflowspec(self.spark, params).onboard_dataflow_specs()
+
+            for layer in ("bronze", "silver"):
+                spec = self.read_dataflowspec(
+                    params["database"], params[f"{layer}_dataflowspec_table"]
+                ).first()
+                sink = json.loads(spec.sinks)[0]
+                self.assertEqual(
+                    json.loads(sink["options"]),
+                    {"tableName": f"main.{layer}.customers_cdc"},
+                )
+
     def test_onboard_bronze_create_sink(self):
         local_params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
         local_params["onboarding_file_path"] = self.onboarding_sink_json_file
@@ -2815,6 +2980,14 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
             "bronze_dataflowspec_sink")
         bronze_dataflowSpec_df.show(truncate=False)
         self.assertEqual(bronze_dataflowSpec_df.count(), 1)
+        sinks = json.loads(bronze_dataflowSpec_df.first().sinks)
+        self.assertEqual(
+            [json.loads(sink["options"]) for sink in sinks],
+            [
+                {"tableName": "main.bronze.customers_cdc"},
+                {"path": "/Volumes/main/archive/customers_cdc"},
+            ],
+        )
 
     def test_silver_bronze_create_sink(self):
         local_params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
@@ -2829,6 +3002,8 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
             "silver_dataflowspec_sink")
         silver_dataflowSpec_df.show(truncate=False)
         self.assertEqual(silver_dataflowSpec_df.count(), 1)
+        sinks = json.loads(silver_dataflowSpec_df.first().sinks)
+        self.assertEqual(json.loads(sinks[0]["options"]), {"tableName": "main.silver.customers_cdc"})
 
     def test_onboard_apply_changes_from_snapshot_positive(self):
         """Test for onboardDataflowspec."""

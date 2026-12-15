@@ -17,6 +17,22 @@
   bronze_database_it: '{bronze_schema}'
   bronze_table: customers
   bronze_table_comment: bronze customer table
+  bronze_sinks:
+  - name: bronze_customers_table_sink
+    format: delta
+    options:
+      tableName: '{uc_catalog_name}.{bronze_schema}.customers_sink_archive'
+    select_exp: [id]
+  - name: bronze_customers_path_sink
+    format: delta
+    options:
+      path: '{uc_volume_path}/data/sinks/bronze_customers'
+    select_exp: [id]
+  - name: bronze_customers_legacy_sink
+    format: delta
+    options:
+      tablename: '{uc_catalog_name}.{bronze_schema}.customers_sink_legacy_archive'
+    select_exp: [id]
   bronze_reader_options:
     cloudFiles.format: json
     cloudFiles.inferColumnTypes: 'true'
@@ -58,6 +74,22 @@
   silver_database_it: '{silver_schema}'
   silver_table: customers
   silver_table_comment: customers silver table
+  silver_sinks:
+  - name: silver_customers_table_sink
+    format: delta
+    options:
+      TableName: '{uc_catalog_name}.{silver_schema}.customers_sink_archive'
+    select_exp: [id]
+  - name: silver_customers_path_sink
+    format: delta
+    options:
+      path: '{uc_volume_path}/data/sinks/silver_customers'
+    select_exp: [id]
+  - name: silver_customers_legacy_sink
+    format: delta
+    options:
+      TABLENAME: '{uc_catalog_name}.{silver_schema}.customers_sink_legacy_archive'
+    select_exp: [id]
   silver_table_path_it: '{uc_volume_path}/data/silver/customers'
   silver_transformation_json_it: '{uc_volume_path}/integration_tests/conf/yml/silver_transformations.yml'
   silver_table_properties:

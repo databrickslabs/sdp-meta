@@ -36,13 +36,13 @@
             "name": "bronze_sink1",
             "format": "delta",
             "options": {
-                "tablename": "bronze.customers_cdc"
+                "tableName": "main.bronze.customers_cdc"
             }
         },
         {"name": "bronze_sink2",
         "format": "delta",
         "options": {
-            "tablename": "bronze.customers_cdc"
+            "path": "/Volumes/main/archive/customers_cdc"
         }
         }
         ],
@@ -78,7 +78,7 @@
             "name": "silver_sink",
             "format": "delta",
             "options": {
-                "tablename": "silver.customers_cdc"
+                "tableName": "main.silver.customers_cdc"
             }
         } ,
         {

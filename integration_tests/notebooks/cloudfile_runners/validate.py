@@ -46,6 +46,44 @@ for table, counts in tables.items():
     except AssertionError:
         log_list.append(f"Expected: {counts} Actual: {cnt}. Failed!")
 
+
+def validate_delta_sink_compatibility(spark, catalog, meta, layer):
+    """Compare real sink output while the persisted legacy key remains unchanged."""
+    spec_table = f"{catalog}.{meta}.{layer}_dataflowspec_cdc"
+    rows = spark.sql(
+        f"SELECT sinks FROM {spec_table} WHERE dataFlowId = '100' AND dataFlowGroup = 'A1'"
+    ).collect()
+    assert len(rows) == 1, f"Expected one customers spec in {spec_table}"
+    sinks = {sink["name"]: json.loads(sink["options"]) for sink in json.loads(rows[0].sinks)}
+    modern = sinks[f"{layer}_customers_table_sink"]
+    legacy = sinks[f"{layer}_customers_legacy_sink"]
+    path = sinks[f"{layer}_customers_path_sink"]
+    assert "tableName" in modern and "tablename" not in modern
+    assert "tablename" in legacy and "tableName" not in legacy, "Legacy spec was unexpectedly rewritten"
+    path_output = spark.read.format("delta").load(path["path"]).select("id")
+    count = path_output.count()
+    assert count > 0, f"{layer} Delta path sink is empty"
+    for destination in (modern["tableName"], legacy["tablename"]):
+        table_output = spark.read.table(destination).select("id")
+        assert table_output.count() == count, f"{destination}: sink row count differs from path"
+        assert path_output.exceptAll(table_output).isEmpty(), f"{destination}: missing sink rows"
+        assert table_output.exceptAll(path_output).isEmpty(), f"{destination}: unexpected sink rows"
+    return count
+
+
+sink_failures = []
+for layer in ("bronze", "silver"):
+    try:
+        sink_count = validate_delta_sink_compatibility(spark, uc_catalog_name, sdp_meta_schema, layer)
+        log_list.append(
+            f"{layer.title()} Delta tableName/path and saved tablename sinks: "
+            f"identical {sink_count} rows, no legacy-spec rewrite. Passed!"
+        )
+    except Exception as exc:
+        message = f"{layer.title()} Delta sink compatibility failed: {exc}. Failed!"
+        log_list.append(message)
+        sink_failures.append(message)
+
 # Regression coverage for issue #496. Flow 192 has ONLY
 # expect_or_quarantine rules, so the pipeline must still declare both the
 # main target and its quarantine target. The quarantine output must contain
@@ -277,3 +315,5 @@ if uc_enabled:
 
 pd_df = pd.DataFrame(log_list)
 pd_df.to_csv(output_file_path)
+if sink_failures:
+    raise AssertionError("Delta sink compatibility validation failed:\n" + "\n".join(sink_failures))

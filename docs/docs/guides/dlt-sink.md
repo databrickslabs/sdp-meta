@@ -74,6 +74,17 @@ Same structure as `bronze_sink`:
 | Option | Description |
 |---|---|
 | `tableName` | Fully qualified table name: `catalog.schema.table` |
+| `path` | Delta destination path, as an alternative to `tableName` |
+
+Use `tableName` or `path` for both Bronze and Silver Delta sinks. The legacy
+spelling `tablename` (including other casings such as `TableName` and `TABLENAME`)
+is normalized to `tableName` during onboarding
+and when loading previously saved specs; re-onboarding is not required.
+Onboarding normalizes the raw JSON/YAML before Spark infers its schema, so
+spellings can be mixed across flows or sinks in one file. If both spellings
+occur in one sink, `tableName` takes precedence; without that exact spelling,
+the first case-insensitive match in source order wins. The source file and other
+sink formats are unchanged.
 
 **Kafka sink options:**
 
