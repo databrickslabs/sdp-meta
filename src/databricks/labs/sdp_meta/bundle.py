@@ -1757,7 +1757,7 @@ def _sdp_meta_sanity_checks(
             return flows
 
         onboarding_path = conf_dir / file_name
-        rel = onboarding_path.relative_to(bundle_dir)
+        rel = onboarding_path.relative_to(bundle_dir).as_posix()
         if not onboarding_path.is_file():
             errors.append(
                 f"Onboarding file {rel} referenced by variables.yml is missing"
@@ -4030,7 +4030,7 @@ def _relative_bundle_path_override(field: str):
     def _validate(value):
         value = _nonempty_str_override(field)(value)
         path = Path(value)
-        if path.is_absolute() or any(part in ("", ".", "..") for part in path.parts):
+        if path.is_absolute() or path.root or any(part in ("", ".", "..") for part in path.parts):
             raise ValueError(
                 f"quickstart override {field}={value!r} must be a relative "
                 "path inside the bundle"

@@ -694,7 +694,9 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
             for filename in files:
                 if filename.lower().endswith((".json", ".yml", ".yaml")):
                     discovered.add(
-                        os.path.relpath(os.path.join(directory, filename), fixture_root)
+                        os.path.relpath(
+                            os.path.join(directory, filename), fixture_root
+                        ).replace(os.sep, "/")
                     )
 
         self.assertEqual(discovered, set(golden["fixtures"]))
@@ -849,12 +851,11 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
         params["bronze_dataflowspec_table"] = "bronze_eventhub_quality_spec"
         del params["silver_dataflowspec_table"]
         del params["silver_dataflowspec_path"]
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".json", encoding="utf-8"
-        ) as onboarding_file, tempfile.TemporaryDirectory() as directory:
-            json.dump(onboarding, onboarding_file)
-            onboarding_file.flush()
-            params["onboarding_file_path"] = onboarding_file.name
+        with tempfile.TemporaryDirectory() as directory:
+            onboarding_path = os.path.join(directory, "onboarding.json")
+            with open(onboarding_path, "w", encoding="utf-8") as onboarding_file:
+                json.dump(onboarding, onboarding_file)
+            params["onboarding_file_path"] = onboarding_path
             params["bronze_dataflowspec_path"] = (
                 f"{directory}/bronze_eventhub_quality_spec"
             )
@@ -901,12 +902,11 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
         params["bronze_dataflowspec_table"] = "bronze_standard_dataflowspec"
         del params["silver_dataflowspec_table"]
         del params["silver_dataflowspec_path"]
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".json", encoding="utf-8"
-        ) as onboarding_file, tempfile.TemporaryDirectory() as directory:
-            json.dump(onboarding, onboarding_file)
-            onboarding_file.flush()
-            params["onboarding_file_path"] = onboarding_file.name
+        with tempfile.TemporaryDirectory() as directory:
+            onboarding_path = os.path.join(directory, "onboarding.json")
+            with open(onboarding_path, "w", encoding="utf-8") as onboarding_file:
+                json.dump(onboarding, onboarding_file)
+            params["onboarding_file_path"] = onboarding_path
             params["bronze_dataflowspec_path"] = (
                 f"{directory}/bronze_standard_dataflowspec"
             )

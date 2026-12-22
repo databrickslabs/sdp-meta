@@ -27,8 +27,9 @@ class AppendFlowWriter:
         self.row_filter = row_filter
 
     def read_af_view(self):
-        """Write to Delta."""
-        return self.spark.readStream.table(f"{self.append_flow.name}_view")
+        """Read the append flow view; ``once`` flows must return a batch DataFrame."""
+        reader = self.spark.read if self.append_flow.once else self.spark.readStream
+        return reader.table(f"{self.append_flow.name}_view")
 
     def write_flow(self):
         """Write Append Flow."""

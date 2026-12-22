@@ -64,6 +64,15 @@
 - Interactive `bundle-init` now includes three optional Gold prompts:
   `gold_enabled`, `gold_target_schema`, and `gold_models_path`.
 
+### Fixed
+- Append flows with `once: true` now read their source as a batch, as Lakeflow
+  requires, instead of failing at run time. This enables one-time historical
+  backfills from files, Delta, Kafka, and Event Hubs
+  ([#271](https://github.com/databrickslabs/sdp-meta/issues/271)).
+- Path handling on Windows: the installer's project-root search now ends at a
+  drive root, root-relative paths such as `/gold/models` are rejected, and
+  bundle validation messages use forward slashes.
+
 ## [v0.1.1]
 ### Added
 - **Multiple pipeline topologies per DAB bundle**: `bundle-add-pipeline` adds independently configured bronze, silver, split, or combined pipelines with their own data-flow groups and target schemas. `bundle-validate` validates each pipeline and its job wiring independently. [Issue #446](https://github.com/databrickslabs/sdp-meta/issues/446)

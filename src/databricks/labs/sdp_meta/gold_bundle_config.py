@@ -239,7 +239,7 @@ def _glob_component(part):
 
 def _include_files(bundle_dir, pattern):
     where = f"databricks.yml: include {pattern!r}"
-    if Path(pattern).is_absolute():
+    if Path(pattern).is_absolute() or Path(pattern).root:
         raise ValueError(f"{where}: expected a relative path")
     if "\\" in pattern or "\x00" in pattern:
         raise ValueError(f"{where}: unsupported path escape")

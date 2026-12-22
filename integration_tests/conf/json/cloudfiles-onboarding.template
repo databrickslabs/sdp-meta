@@ -272,5 +272,53 @@
    "bronze_database_quarantine_it": "{bronze_schema}",
    "bronze_quarantine_table": "quarantine_only_customers_quarantine",
    "bronze_quarantine_table_path_it": "{uc_volume_path}/data/bronze/quarantine_only_customers_quarantine"
+},
+{
+   "data_flow_id": "193",
+   "data_flow_group": "A1",
+   "source_system": "MYSQL",
+   "source_format": "cloudFiles",
+   "source_details": {
+      "source_database": "APP",
+      "source_table": "CUSTOMERS",
+      "source_path_it": "{uc_volume_path}/integration_tests/resources/data/customers",
+      "source_metadata": {
+            "select_metadata_cols": {
+               "input_file_path": "_metadata.file_path"
+            }
+      },
+      "source_schema_path": "{uc_volume_path}/integration_tests/resources/customers.ddl"
+   },
+   "bronze_catalog_it": "{uc_catalog_name}",
+   "bronze_database_it": "{bronze_schema}",
+   "bronze_table": "once_backfill_customers",
+   "bronze_reader_options": {
+      "cloudFiles.format": "json",
+      "cloudFiles.inferColumnTypes": "true",
+      "cloudFiles.rescuedDataColumn": "_rescued_data"
+   },
+   "bronze_table_path_it": "{uc_volume_path}/data/bronze/once_backfill_customers",
+   "bronze_append_flows": [
+      {
+            "name": "customers_once_backfill_flow",
+            "create_streaming_table": false,
+            "source_format": "cloudFiles",
+            "source_details": {
+               "source_path_it": "{uc_volume_path}/integration_tests/resources/data/customers_af",
+               "source_metadata": {
+                  "select_metadata_cols": {
+                     "input_file_path": "_metadata.file_path"
+                  }
+               },
+               "source_schema_path": "{uc_volume_path}/integration_tests/resources/customers.ddl"
+            },
+            "reader_options": {
+               "cloudFiles.format": "json",
+               "cloudFiles.inferColumnTypes": "true",
+               "cloudFiles.rescuedDataColumn": "_rescued_data"
+            },
+            "once": true
+      }
+   ]
 }
 ]

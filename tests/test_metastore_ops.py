@@ -1,4 +1,5 @@
 """Test for MetastoreOps class."""
+import os
 from datetime import datetime, timedelta
 
 from tests.utils import SDPFrameworkTestCase
@@ -186,7 +187,7 @@ class MetastoreOpsTests(SDPFrameworkTestCase):
 
         self.deltaPipelinesMetaStoreOps.register_table_in_metastore(db_name, table, path)
         location = self.deltaPipelinesMetaStoreOps.get_table_location(db_name, table)
-        self.assertEqual(location, f"file:{path}")
+        self.assertEqual(location, "file:/" + path.replace(os.sep, "/").lstrip("/"))
 
     def test_merge_evolves_managed_legacy_bronze_spec_schema(self):
         self._assert_additive_spec_merge(

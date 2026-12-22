@@ -1176,12 +1176,11 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
         legacy_rows[0]["bronze_quarantine_table_path_dev"] = (
             "tests/resources/data/bronze/customers_quarantine"
         )
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".json", encoding="utf-8"
-        ) as filtered:
-            json.dump(legacy_rows, filtered)
-            filtered.flush()
-            onboarding_params_map['onboarding_file_path'] = filtered.name
+        with tempfile.TemporaryDirectory() as directory:
+            filtered_path = os.path.join(directory, "onboarding.json")
+            with open(filtered_path, "w", encoding="utf-8") as filtered:
+                json.dump(legacy_rows, filtered)
+            onboarding_params_map['onboarding_file_path'] = filtered_path
             o_dfs = OnboardDataflowspec(self.spark, onboarding_params_map)
             o_dfs.onboard_bronze_dataflow_spec()
         bronze_dataflowSpec_df = self.spark.read.format("delta").load(
@@ -1413,6 +1412,36 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
 
         custom_transform.assert_called_once_with(append_df, spec)
         self.assertIs(result, transformed_df)
+
+    @patch('databricks.labs.sdp_meta.dataflow_pipeline.dp')
+    def test_read_append_flows_reads_batch_only_for_once(self, mock_dlt):
+        flows = [
+            {
+                "name": f"{source_format}_{once}",
+                "create_streaming_table": False,
+                "source_format": source_format,
+                "source_details": {},
+                "once": once,
+            }
+            for source_format in ("cloudFiles", "delta", "kafka", "eventhub")
+            for once in (True, False)
+        ]
+        spec_map = copy.deepcopy(self.bronze_dataflow_spec_map)
+        spec_map["appendFlows"] = json.dumps(flows)
+        pipeline = DataflowPipeline(self.spark, BronzeDataflowSpec(**spec_map), "customers_inputview")
+
+        def read_source():
+            return MagicMock()
+
+        with patch("databricks.labs.sdp_meta.dataflow_pipeline.PipelineReaders") as readers:
+            for method in ("read_dlt_cloud_files", "read_dlt_delta", "read_kafka"):
+                setattr(readers.return_value, method, read_source)
+            pipeline.read_append_flows()
+
+        self.assertEqual(
+            [call.kwargs["batch"] for call in readers.call_args_list],
+            [flow["once"] for flow in flows],
+        )
 
     def test_get_dq_expectations_with_expect_all(self):
         onboarding_params_map = copy.deepcopy(self.onboarding_bronze_silver_params_map)

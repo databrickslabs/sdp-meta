@@ -557,8 +557,8 @@ class QualityValidationTests(SDPFrameworkTestCase):
 
         params = dict(self.onboarding_bronze_silver_params_map)
         params["onboarding_file_path"] = onboarding_path
-        params["silver_dataflowspec_path"] = os.path.join(
-            self.onboarding_spec_paths, "silver_quality_specs"
+        params["silver_dataflowspec_path"] = (
+            f"{self.onboarding_spec_paths}/silver_quality_specs"
         )
         return params
 

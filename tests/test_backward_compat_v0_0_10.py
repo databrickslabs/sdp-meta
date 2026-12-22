@@ -49,6 +49,7 @@ which is exactly what we want.
 """
 import copy
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -337,12 +338,11 @@ class TestV010OnboardingFileCompatibility(SDPFrameworkTestCase):
                 flow[f"{layer}_quarantine_table_path_dev"] = (
                     f"tests/resources/data/{layer}/{table}_quarantine"
                 )
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".json", encoding="utf-8"
-        ) as migrated:
-            json.dump(onboarding, migrated)
-            migrated.flush()
-            params["onboarding_file_path"] = migrated.name
+        with tempfile.TemporaryDirectory() as directory:
+            migrated_path = os.path.join(directory, "onboarding.json")
+            with open(migrated_path, "w", encoding="utf-8") as migrated:
+                json.dump(onboarding, migrated)
+            params["onboarding_file_path"] = migrated_path
             OnboardDataflowspec(self.spark, params).onboard_dataflow_specs()
         return params
 

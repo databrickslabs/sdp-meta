@@ -15,13 +15,60 @@ class PipelineReaders:
     Returns:
         _type_: _description_
     """
-    def __init__(self, spark, source_format, source_details, reader_config_options, schema_json=None):
-        """Init."""
+    def __init__(self, spark, source_format, source_details, reader_config_options, schema_json=None,
+                 batch=False):
+        """Init.
+
+        ``batch=True`` returns batch DataFrames instead of streaming ones, as
+        Lakeflow requires for append flows declared with ``once=True``.
+        """
         self.spark = spark
         self.source_format = source_format
         self.source_details = source_details
         self.reader_config_options = reader_config_options
         self.schema_json = schema_json
+        self.batch = batch
+
+    def _reader(self):
+        """Return the batch or streaming Spark reader for this source."""
+        return self.spark.read if self.batch else self.spark.readStream
+
+    def _get_batch_file_source(self):
+        """Translate Auto Loader settings into a batch file format and options.
+
+        ``cloudFiles`` is a streaming-only source. ``cloudFiles.*`` options that
+        control file discovery have no batch meaning and are dropped. Inference
+        keeps Auto Loader's defaults, so a backfill produces the same column
+        types as the stream that feeds the same table.
+        """
+        options = self.reader_config_options or {}
+        auto_loader_options = {
+            key.lower(): value for key, value in options.items() if key.lower().startswith("cloudfiles.")
+        }
+        batch_options = {
+            key: value for key, value in options.items() if not key.lower().startswith("cloudfiles.")
+        }
+        file_format = auto_loader_options.get("cloudfiles.format")
+        if not file_format:
+            raise ValueError(
+                "cloudFiles.format is required in reader_options to read a cloudFiles source with once=true"
+            )
+        rescued_data_column = auto_loader_options.get("cloudfiles.rescueddatacolumn")
+        if rescued_data_column:
+            batch_options.setdefault("rescuedDataColumn", rescued_data_column)
+        if not self.schema_json:
+            if auto_loader_options.get("cloudfiles.schemahints"):
+                raise ValueError(
+                    "cloudFiles.schemaHints is not supported with once=true; "
+                    "set source_schema_path in source_details instead"
+                )
+            infer_types = str(auto_loader_options.get("cloudfiles.infercolumntypes", "false")).lower() == "true"
+            option_names = {key.lower() for key in batch_options}
+            if file_format.lower() == "json" and "primitivesasstring" not in option_names:
+                batch_options["primitivesAsString"] = str(not infer_types).lower()
+            elif file_format.lower() in ("csv", "xml") and "inferschema" not in option_names:
+                batch_options["inferSchema"] = str(infer_types).lower()
+        return file_format, batch_options
 
     def read_dlt_cloud_files(self) -> DataFrame:
         """Read dlt cloud files.
@@ -32,18 +79,21 @@ class PipelineReaders:
         logger.info("In read_dlt_cloud_files func")
         input_df = None
         source_path = self.source_details["path"]
+        source_format, reader_options = self.source_format, self.reader_config_options
+        if self.batch and source_format == "cloudFiles":
+            source_format, reader_options = self._get_batch_file_source()
         if self.schema_json and self.source_format != "delta":
             schema = StructType.fromJson(self.schema_json)
             input_df = (
-                self.spark.readStream.format(self.source_format)
-                .options(**self.reader_config_options)
+                self._reader().format(source_format)
+                .options(**reader_options)
                 .schema(schema)
                 .load(source_path)
             )
         else:
             input_df = (
-                self.spark.readStream.format(self.source_format)
-                .options(**self.reader_config_options)
+                self._reader().format(source_format)
+                .options(**reader_options)
                 .load(source_path)
             )
         if self.source_details and "source_metadata" in self.source_details.keys():
@@ -93,7 +143,7 @@ class PipelineReaders:
         if self.source_format == "snapshot":
             reader = self.spark.read
         else:
-            reader = self.spark.readStream
+            reader = self._reader()
 
         if self.reader_config_options:
             return reader.options(**self.reader_config_options).table(table_path)
@@ -127,8 +177,7 @@ class PipelineReaders:
         elif self.source_format == "kafka":
             kafka_options = self.get_kafka_options()
         raw_df = (
-            self.spark
-            .readStream
+            self._reader()
             .format("kafka")
             .options(**kafka_options)
             .load()

@@ -156,6 +156,33 @@ python demo/launch_af_cloudfiles_demo.py \
 
 For Azure, use `--cloud_provider_name=azure`.
 
+## One-time backfill with `once`
+
+Set `"once": true` on an append flow to load history a single time next to the stream that feeds the same table. SDP-META reads the source of a `once` flow as a batch, which [Lakeflow requires](https://docs.databricks.com/aws/en/ldp/developer/ldp-python-ref-append-flow).
+
+```json
+"bronze_append_flows": [
+  {
+    "name": "orders_history",
+    "create_streaming_table": false,
+    "source_format": "cloudFiles",
+    "source_details": { "source_path_dev": "/Volumes/main/landing/orders_history/" },
+    "reader_options": { "cloudFiles.format": "parquet" },
+    "once": true
+  }
+]
+```
+
+For `cloudFiles` sources, `cloudFiles.format` selects the batch file format and is required. Other options behave as follows:
+
+- `cloudFiles.inferColumnTypes` is honored. Without it, JSON, CSV, and XML columns are read as strings, as Auto Loader does.
+- `cloudFiles.rescuedDataColumn` is honored.
+- `cloudFiles.schemaHints` is rejected unless the flow has a `source_schema_path`.
+- Other `cloudFiles.*` options control file discovery and are ignored. Options without the `cloudFiles.` prefix are passed to the reader.
+- Unlike Auto Loader, a batch read does not descend into subdirectories other than `key=value` partitions. Set `"recursiveFileLookup": "true"` to include them; this turns off partition columns.
+
+`delta`, `kafka`, and `eventhub` append flows also support `once`. A Kafka or Event Hubs batch read starts at the earliest retained offset unless you set `startingOffsets`.
+
 ## Related
 
 - [Onboarding File Fields — cloudFiles source_details](../reference/onboarding-fields#source_details--cloudfiles)
