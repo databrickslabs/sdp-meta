@@ -231,6 +231,35 @@ except AssertionError:
         f"transformed={transform_stats.transformed_rows}. Failed!"
     )
 
+# Regression coverage for issue #271. Flow 193 backfills customers_af through an
+# append flow with once=true, which Lakeflow only accepts from a batch read. The
+# backfill must load every row exactly once next to the streaming source.
+once_backfill_table = (
+    f"{uc_catalog_name}.{bronze_schema}.once_backfill_customers"
+    if uc_enabled
+    else f"{bronze_schema}.once_backfill_customers"
+)
+log_list.append("Validating one-time backfill through a once append flow.")
+try:
+    backfill_stats = spark.sql(
+        f"""
+        SELECT
+          COUNT_IF(input_file_path LIKE '%/customers_af/%') AS backfill_rows,
+          COUNT_IF(input_file_path LIKE '%/customers/%') AS stream_rows
+        FROM {once_backfill_table}
+        """
+    ).collect()[0]
+    assert backfill_stats.backfill_rows == 26000, (
+        f"expected 26000 backfill rows, found {backfill_stats.backfill_rows}"
+    )
+    assert backfill_stats.stream_rows > 0, "streaming source is empty"
+    log_list.append(
+        f"once append flow loaded {backfill_stats.backfill_rows} rows next to "
+        f"{backfill_stats.stream_rows} streamed rows. Passed!"
+    )
+except Exception as exc:
+    log_list.append(f"once append flow validation failed: {exc}. Failed!")
+
 # Row filter wiring assertion (UC only). The cloudfiles customers flow declares
 # bronze_row_filter / silver_row_filter on `operation` referencing the UDF
 # `<catalog>.<bronze_schema>.customer_op_filter`. Confirm via

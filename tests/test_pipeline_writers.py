@@ -21,12 +21,22 @@ class TestAppendFlowWriter(SDPFrameworkTestCase):
         mock_spark = MagicMock()
         mock_append_flow = MagicMock()
         mock_append_flow.name = "test_flow"
+        mock_append_flow.once = False
         appendflow_writer = AppendFlowWriter(
             mock_spark, mock_append_flow, "test_target", "test_schema",
             {"property": "value"}, ["col1"], ["col2"]
         )
         appendflow_writer.read_af_view()
         mock_spark.readStream.table.assert_called_once_with("test_flow_view")
+        mock_spark.read.table.assert_not_called()
+
+    def test_read_af_view_once_is_batch(self):
+        mock_spark = MagicMock()
+        mock_append_flow = MagicMock(once=True)
+        mock_append_flow.name = "backfill"
+        AppendFlowWriter(mock_spark, mock_append_flow, "test_target", None).read_af_view()
+        mock_spark.read.table.assert_called_once_with("backfill_view")
+        mock_spark.readStream.table.assert_not_called()
 
     @patch('databricks.labs.sdp_meta.pipeline_writers.dp')
     def test_write_flow(self, mock_dp):

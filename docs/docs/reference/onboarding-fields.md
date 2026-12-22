@@ -140,7 +140,7 @@ Example:
 | `bronze_quarantine_table_partitions` | array | Partition columns for the quarantine table |
 | `bronze_quarantine_table_cluster_by` | array | Liquid clustering columns for the quarantine table |
 | `bronze_quarantine_table_properties` | object | Table properties for the quarantine table |
-| `bronze_append_flows` | array | Additional `append_flow` definitions — each element specifies an extra source that appends to the same bronze target. See [Multi-Source CDC guide](../guides/multi-source-cdc) |
+| `bronze_append_flows` | array | Additional `append_flow` definitions — each element specifies an extra source that appends to the same bronze target. Set `once: true` for a [one-time backfill](../guides/autoloader#one-time-backfill-with-once). See [Multi-Source CDC guide](../guides/multi-source-cdc) |
 
 :::warning
 If legacy or opt-in rules contain `expect_or_quarantine`,
@@ -176,7 +176,7 @@ table name.
 | `silver_quarantine_table_partitions` | array | Partition columns for the quarantine table |
 | `silver_quarantine_table_cluster_by` | array | Liquid clustering columns for the quarantine table |
 | `silver_quarantine_table_properties` | object | Table properties for the quarantine table |
-| `silver_append_flows` | array | Additional `append_flow` definitions for the silver layer |
+| `silver_append_flows` | array | Additional `append_flow` definitions for the silver layer. `once: true` reads the source as a one-time batch |
 | `silver_sink` | object | Declarative Pipeline Sink API configuration for silver output — see [DLT Sink guide](../guides/dlt-sink) |
 | `silver_transformation_json_{env}` | string | Path to the silver transformations JSON/YAML file — see [Silver Transformations](./silver-transformations) |
 

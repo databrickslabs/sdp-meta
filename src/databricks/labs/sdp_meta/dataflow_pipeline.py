@@ -269,7 +269,8 @@ class DataflowPipeline:
                     append_flow.source_format,
                     append_flow.source_details,
                     append_flow.reader_options,
-                    json.loads(flow_schema) if flow_schema else None
+                    json.loads(flow_schema) if flow_schema else None,
+                    batch=bool(append_flow.once)
                 )
                 if append_flow.source_format == "cloudFiles":
                     reader = pipeline_reader.read_dlt_cloud_files

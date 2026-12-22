@@ -231,6 +231,22 @@ class IntegrationRunnerYamlTests(unittest.TestCase):
             },
         )
 
+    def test_cloudfiles_once_backfill_flow_matches_json_and_yaml(self):
+        """Issue #271 integration flow: a once append flow next to a stream."""
+        flows = []
+        for path, load in (
+            ("integration_tests/conf/json/cloudfiles-onboarding.template", json.load),
+            ("integration_tests/conf/yml/cloudfiles-onboarding.template.yml", yaml.safe_load),
+        ):
+            with open(os.path.join(_PROJECT_ROOT, path)) as fh:
+                flows.append(next(row for row in load(fh) if row["data_flow_id"] == "193"))
+
+        json_flow, yaml_flow = flows
+        self.assertEqual(json_flow, yaml_flow)
+        self.assertEqual(json_flow["data_flow_group"], "A1")
+        self.assertEqual(json_flow["bronze_table"], "once_backfill_customers")
+        self.assertIs(json_flow["bronze_append_flows"][0]["once"], True)
+
     def test_interactive_demo_dqe_without_quarantine_metadata_parity(self):
         json_path = os.path.join(
             _PROJECT_ROOT, "demo/conf/json/sample_onboarding.json"
