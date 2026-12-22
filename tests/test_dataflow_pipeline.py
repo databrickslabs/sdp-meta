@@ -1176,12 +1176,11 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
         legacy_rows[0]["bronze_quarantine_table_path_dev"] = (
             "tests/resources/data/bronze/customers_quarantine"
         )
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".json", encoding="utf-8"
-        ) as filtered:
-            json.dump(legacy_rows, filtered)
-            filtered.flush()
-            onboarding_params_map['onboarding_file_path'] = filtered.name
+        with tempfile.TemporaryDirectory() as directory:
+            filtered_path = os.path.join(directory, "onboarding.json")
+            with open(filtered_path, "w", encoding="utf-8") as filtered:
+                json.dump(legacy_rows, filtered)
+            onboarding_params_map['onboarding_file_path'] = filtered_path
             o_dfs = OnboardDataflowspec(self.spark, onboarding_params_map)
             o_dfs.onboard_bronze_dataflow_spec()
         bronze_dataflowSpec_df = self.spark.read.format("delta").load(

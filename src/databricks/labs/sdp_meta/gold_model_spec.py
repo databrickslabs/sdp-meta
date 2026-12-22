@@ -254,7 +254,7 @@ def gold_delivery_errors(
         if actual_path != expected_path:
             actual_path = actual_path.relative_to(root) if actual_path.is_relative_to(root) else actual_path
             errors.append(
-                f"{prefix}: dataset {spec['name']!r} is declared in {actual_path}, "
+                f"{prefix}: dataset {spec['name']!r} is declared in {actual_path.as_posix()}, "
                 f"expected {spec['model']['path']}"
             )
 

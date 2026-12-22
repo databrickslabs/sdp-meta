@@ -303,7 +303,7 @@ class PipelineReadersTests(SDPFrameworkTestCase):
         source_format_map = {"sourceFormat": "delta"}
         bronze_map.update(source_format_map)
         self.spark.sql("CREATE DATABASE IF NOT EXISTS source_bronze")
-        full_path = os.path.abspath("tests/resources/delta/customers")
+        full_path = os.path.abspath("tests/resources/delta/customers").replace(os.sep, "/")
         self.spark.sql(f"CREATE TABLE if not exists source_bronze.customer USING DELTA LOCATION '{full_path}' ")
 
         source_details_map = {"sourceDetails": {"source_database": "source_bronze", "source_table": "customer"}}
@@ -326,7 +326,7 @@ class PipelineReadersTests(SDPFrameworkTestCase):
         source_format_map = {"sourceFormat": "delta"}
         bronze_map.update(source_format_map)
         self.spark.sql("CREATE DATABASE IF NOT EXISTS source_bronze")
-        full_path = os.path.abspath("tests/resources/delta/customers")
+        full_path = os.path.abspath("tests/resources/delta/customers").replace(os.sep, "/")
         self.spark.sql(f"CREATE TABLE if not exists source_bronze.customer USING DELTA LOCATION '{full_path}' ")
         source_details_map = {"sourceDetails": {"source_database": "source_bronze", "source_table": "customer"}}
         bronze_map.update(source_details_map)
@@ -671,7 +671,7 @@ class PipelineReadersTests(SDPFrameworkTestCase):
         source_format_map = {"sourceFormat": "snapshot"}
         bronze_map.update(source_format_map)
         self.spark.sql("CREATE DATABASE IF NOT EXISTS source_bronze")
-        full_path = os.path.abspath("tests/resources/delta/customers")
+        full_path = os.path.abspath("tests/resources/delta/customers").replace(os.sep, "/")
         self.spark.sql(f"CREATE TABLE if not exists source_bronze.customer USING DELTA LOCATION '{full_path}' ")
 
         source_details_map = {"sourceDetails": {"source_database": "source_bronze", "source_table": "customer"}}

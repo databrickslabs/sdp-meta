@@ -69,6 +69,9 @@
   requires, instead of failing at run time. This enables one-time historical
   backfills from files, Delta, Kafka, and Event Hubs
   ([#271](https://github.com/databrickslabs/sdp-meta/issues/271)).
+- Path handling on Windows: the installer's project-root search now ends at a
+  drive root, root-relative paths such as `/gold/models` are rejected, and
+  bundle validation messages use forward slashes.
 
 ## [v0.1.1]
 ### Added

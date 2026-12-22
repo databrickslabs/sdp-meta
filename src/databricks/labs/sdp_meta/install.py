@@ -187,8 +187,8 @@ class WorkspaceInstaller:
 
     @staticmethod
     def _find_dir_with_leaf(folder: Path, leaf: str) -> Path:
-        root = folder.root
-        while str(folder.absolute()) != root:
+        folder = folder.absolute()
+        while folder != folder.parent:
             if (folder / leaf).exists():
                 return folder
             folder = folder.parent

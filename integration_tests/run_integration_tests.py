@@ -1098,7 +1098,7 @@ class SDPMETARunner:
         if marker not in spec_path:
             return None
         rel = spec_path.split(marker, 1)[1]
-        local = os.path.join(runner_conf.int_tests_dir, "conf", rel)
+        local = os.path.join(runner_conf.int_tests_dir, "conf", rel).replace(os.sep, "/")
         return local if os.path.exists(local) else None
 
     def upload_files_to_databricks(self, runner_conf: SDPMetaRunnerConf):
