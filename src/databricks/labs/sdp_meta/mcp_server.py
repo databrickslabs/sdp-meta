@@ -269,6 +269,8 @@ class FlowInput(BaseModel):
     source_schema_path: Optional[str] = None
     kafka_bootstrap_servers: Optional[str] = None
     kafka_topic: Optional[str] = None
+    kafka_subscribe_pattern: Optional[str] = None
+    kafka_assign: Optional[str] = None
     starting_offsets: str = "earliest"
     snapshot_format: str = "delta"
     bronze_table: Optional[str] = None

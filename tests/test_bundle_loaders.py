@@ -252,6 +252,7 @@ class TestLoadBundleAddFlowConfig(unittest.TestCase):
                 "subscribe (topic name)": "events",
             },
         )
+        choices["Subscription strategy"] = "subscribe"
         wsi = _make_wsi(questions=questions, choices=choices)
         cfg = _load_bundle_add_flow_config(wsi)
         flow = cfg.flows[0]
@@ -267,6 +268,7 @@ class TestLoadBundleAddFlowConfig(unittest.TestCase):
                 "eventhub.name": "events",
             },
         )
+        choices["Subscription strategy"] = "subscribe"
         wsi = _make_wsi(questions=questions, choices=choices)
         cfg = _load_bundle_add_flow_config(wsi)
         flow = cfg.flows[0]
@@ -275,6 +277,26 @@ class TestLoadBundleAddFlowConfig(unittest.TestCase):
         # for the namespace and name (it's the EH-via-Kafka-API pattern).
         self.assertEqual(flow.kafka_bootstrap_servers, "my-eh-ns")
         self.assertEqual(flow.kafka_topic, "events")
+
+    def test_single_flow_subscription_strategy_asks_only_for_its_value(self):
+        for source_format, server_prompt in (
+            ("kafka", "kafka.bootstrap.servers"), ("eventhub", "eventhub.namespace"),
+        ):
+            for strategy, prompt, field, value in (
+                ("subscribePattern", "subscribePattern (Java regular expression)",
+                 "kafka_subscribe_pattern", "orders-.*"),
+                ("assign", 'assign (JSON, e.g. {"orders":[0,1]})', "kafka_assign", '{"orders":[0]}'),
+            ):
+                with self.subTest(source_format=source_format, strategy=strategy):
+                    questions, choices = self._single_flow_questions(
+                        source_format, **{server_prompt: "server", prompt: value}
+                    )
+                    choices["Subscription strategy"] = strategy
+                    flow = _load_bundle_add_flow_config(
+                        _make_wsi(questions=questions, choices=choices)
+                    ).flows[0]
+                    self.assertEqual(getattr(flow, field), value)
+                    self.assertIsNone(flow.kafka_topic)
 
     def test_single_flow_snapshot_branch(self):
         questions, choices = self._single_flow_questions(
@@ -409,6 +431,38 @@ class TestBuildSourceDetails(unittest.TestCase):
         self.assertEqual(details["subscribe"], "t")
         self.assertEqual(details["startingOffsets"], "earliest")
         self.assertEqual(details["source_schema_path"], "/path/schema.ddl")
+
+    def test_each_subscription_strategy_is_serialized_alone(self):
+        for source_format, topic_field in (("kafka", "subscribe"), ("eventhub", "eventhub.name")):
+            for flow_field, value, option, expected in (
+                ("kafka_topic", "a,b", topic_field, "a,b"),
+                ("kafka_subscribe_pattern", "a-.*", "subscribePattern", "a-.*"),
+                ("kafka_assign", '{ "a": [0, 1] }', "assign", '{"a":[0,1]}'),
+            ):
+                with self.subTest(source_format=source_format, option=option):
+                    details = _build_source_details(FlowSpec(
+                        source_format=source_format,
+                        kafka_bootstrap_servers="b:9092",
+                        **{flow_field: value},
+                    ), "main")
+                    strategies = {"subscribe", "eventhub.name", "subscribePattern", "assign"}
+                    self.assertEqual(
+                        {k: v for k, v in details.items() if k in strategies},
+                        {option: expected},
+                    )
+
+    def test_conflicting_or_invalid_subscription_is_rejected(self):
+        for fields, message in (
+            ({"kafka_topic": "a", "kafka_subscribe_pattern": "a.*"},
+             "got kafka_topic, kafka_subscribe_pattern"),
+            ({"kafka_assign": "a:0"}, "`assign` must be a JSON object"),
+        ):
+            with self.subTest(fields=fields):
+                with self.assertRaises(ValueError) as cm:
+                    _build_source_details(FlowSpec(
+                        source_format="kafka", kafka_bootstrap_servers="b:9092", **fields,
+                    ), "main")
+                self.assertIn(message, str(cm.exception))
 
     def test_eventhub_requires_topic(self):
         spec = FlowSpec(source_format="eventhub", kafka_bootstrap_servers="ns")

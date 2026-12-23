@@ -41,6 +41,12 @@ from databricks.labs.sdp_meta.identifiers import (
     validate_source_format,
     validate_uc_identifier,
 )
+from databricks.labs.sdp_meta.kafka_subscription import (
+    EVENTHUB_NAME,
+    SUBSCRIPTION_OPTIONS,
+    kafka_subscription_errors,
+    resolve_kafka_subscription,
+)
 from databricks.labs.sdp_meta.quality.fields import quality_rules_path_field
 from databricks.labs.sdp_meta.quality.onboarding_preflight import (
     collect_quality_configuration_errors,
@@ -1781,6 +1787,14 @@ def _sdp_meta_sanity_checks(
                 f"`{dotted_field}` is still the placeholder "
                 f"{value!r}. Replace it with a real value before deploying."
             )
+        for flow in flows:
+            # A Silver-only row does not read its source, so skip the Bronze check.
+            layers = ("bronze", "silver") if flow.get("bronze_table") else ("silver",)
+            for layer in layers:
+                errors.extend(
+                    f"{rel}: {message}"
+                    for message in kafka_subscription_errors(flow, layer)
+                )
         return flows
 
     onboarding_file_name = _default("onboarding_file_name")
@@ -3249,6 +3263,8 @@ _CSV_FIELD_ALIASES = {
     "source_schema_path": ["source_schema_path"],
     "kafka_bootstrap_servers": ["kafka_bootstrap_servers", "bootstrap_servers"],
     "kafka_topic": ["kafka_topic", "subscribe", "topic"],
+    "kafka_subscribe_pattern": ["kafka_subscribe_pattern", "subscribePattern"],
+    "kafka_assign": ["kafka_assign", "assign"],
     "bronze_table": ["bronze_table"],
     "silver_table": ["silver_table"],
     "layer": ["layer"],
@@ -3276,7 +3292,11 @@ class FlowSpec:
     source_table: Optional[str] = None
     source_schema_path: Optional[str] = None
     kafka_bootstrap_servers: Optional[str] = None
+    # Kafka/Event Hubs flows set exactly one of the next three fields.
+    # kafka_topic is `subscribe` for kafka and `eventhub.name` for eventhub.
     kafka_topic: Optional[str] = None
+    kafka_subscribe_pattern: Optional[str] = None
+    kafka_assign: Optional[str] = None
     starting_offsets: str = "earliest"
     snapshot_format: str = "delta"
     bronze_table: Optional[str] = None
@@ -3500,6 +3520,33 @@ def _flow_to_dict(spec: FlowSpec, variables: Dict[str, Any], assigned_id: str) -
     return flow
 
 
+def _flow_subscription(spec: FlowSpec) -> Dict[str, str]:
+    """Return the validated subscription entry for a Kafka or Event Hubs flow."""
+    topic_field = EVENTHUB_NAME if spec.source_format == "eventhub" else "subscribe"
+    flow_fields = {
+        topic_field: ("kafka_topic", spec.kafka_topic),
+        "subscribePattern": ("kafka_subscribe_pattern", spec.kafka_subscribe_pattern),
+        "assign": ("kafka_assign", spec.kafka_assign),
+    }
+    supplied = {
+        option: value for option, (_, value) in flow_fields.items() if value
+    }
+    if len(supplied) != 1:
+        choices = ", ".join(
+            f"{name} ({option})" for option, (name, _) in flow_fields.items()
+        )
+        raise ValueError(
+            f"exactly one of {choices} is required for "
+            f"source_format={spec.source_format}; got "
+            f"{', '.join(flow_fields[option][0] for option in supplied) or 'none'}"
+        )
+    resolved = resolve_kafka_subscription(
+        spec.source_format, supplied, kind=f"source_format={spec.source_format}"
+    )
+    # Keep eventhub.name in the onboarding file for backward compatibility.
+    return supplied if topic_field in supplied else resolved
+
+
 def _build_source_details(spec: FlowSpec, catalog: str) -> Dict[str, Any]:
     sf = spec.source_format
     if sf == "cloudFiles":
@@ -3521,26 +3568,24 @@ def _build_source_details(spec: FlowSpec, catalog: str) -> Dict[str, Any]:
         }
         return details
     if sf == "kafka":
-        if not spec.kafka_bootstrap_servers or not spec.kafka_topic:
+        if not spec.kafka_bootstrap_servers:
             raise ValueError(
-                "kafka_bootstrap_servers and kafka_topic are required for source_format=kafka"
+                "kafka_bootstrap_servers and one of kafka_topic, "
+                "kafka_subscribe_pattern or kafka_assign are required for "
+                "source_format=kafka"
             )
         details = {
             "kafka.bootstrap.servers": spec.kafka_bootstrap_servers,
-            "subscribe": spec.kafka_topic,
+            **_flow_subscription(spec),
             "startingOffsets": spec.starting_offsets,
         }
         if spec.source_schema_path:
             details["source_schema_path"] = spec.source_schema_path
         return details
     if sf == "eventhub":
-        if not spec.kafka_topic:
-            raise ValueError(
-                "kafka_topic (treated as eventhub.name) is required for source_format=eventhub"
-            )
         details = {
             "eventhub.namespace": spec.kafka_bootstrap_servers or "<your-eventhub-namespace>",
-            "eventhub.name": spec.kafka_topic,
+            **_flow_subscription(spec),
             "eventhub.port": "9093",
             "eventhub.accessKeyName": "<your-sas-policy-name>",
             "eventhub.accessKeySecretName": "<your-secret-name>",
@@ -4212,6 +4257,24 @@ def _load_bundle_add_pipeline_config(wsi) -> BundleAddPipelineCommand:
     )
 
 
+def _ask_subscription(wsi, topic_question: str) -> Dict[str, str]:
+    """Ask for a Kafka/Event Hubs subscription strategy, then only its value."""
+    strategy = wsi._choice("Subscription strategy", list(SUBSCRIPTION_OPTIONS))
+    if strategy == "subscribePattern":
+        return {
+            "kafka_subscribe_pattern": wsi._question(
+                "subscribePattern (Java regular expression)"
+            )
+        }
+    if strategy == "assign":
+        return {
+            "kafka_assign": wsi._question(
+                'assign (JSON, e.g. {"orders":[0,1]})'
+            )
+        }
+    return {"kafka_topic": wsi._question(topic_question)}
+
+
 def _load_bundle_add_flow_config(wsi) -> BundleAddFlowCommand:
     """Interactive loader for `bundle-add-flow`.
 
@@ -4279,12 +4342,12 @@ def _load_bundle_add_flow_config(wsi) -> BundleAddFlowCommand:
         spec_kwargs["kafka_bootstrap_servers"] = wsi._question(
             "kafka.bootstrap.servers", default="<your-kafka-host>:9092"
         )
-        spec_kwargs["kafka_topic"] = wsi._question("subscribe (topic name)")
+        spec_kwargs.update(_ask_subscription(wsi, "subscribe (topic name)"))
     elif source_format == "eventhub":
         spec_kwargs["kafka_bootstrap_servers"] = wsi._question(
             "eventhub.namespace", default="<your-eventhub-namespace>"
         )
-        spec_kwargs["kafka_topic"] = wsi._question("eventhub.name")
+        spec_kwargs.update(_ask_subscription(wsi, EVENTHUB_NAME))
     elif source_format == "snapshot":
         spec_kwargs["source_path"] = wsi._question(
             "Snapshot source path (e.g. /Volumes/raw/snapshots/orders/)", default=""

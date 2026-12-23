@@ -57,7 +57,7 @@ Full example files:
 | `source_schema_path` | string | Path to the Spark DDL schema file |
 | `eventhub.accessKeyName` | string | Name of the SAS policy key |
 | `eventhub.accessKeySecretName` | string | Databricks Secrets key name containing the access key value |
-| `eventhub.name` | string | Event Hub topic name |
+| `eventhub.name` | string | Event Hub name. Same as `subscribe`; set exactly one of `eventhub.name`, `subscribe`, `subscribePattern` or `assign` |
 | `eventhub.secretsScopeName` | string | Databricks Secrets scope name |
 | `kafka.sasl.mechanism` | string | SASL mechanism, e.g. `PLAIN` |
 | `kafka.security.protocol` | string | Security protocol, e.g. `SASL_SSL` |
@@ -72,7 +72,9 @@ Full example files:
 |---|---|---|
 | `source_schema_path` | string | Path to the Spark DDL schema file |
 | `kafka.bootstrap.servers` | string | Kafka broker address(es), e.g. `host:9092` |
-| `subscribe` | string | Kafka topic name |
+| `subscribe` | string | One or more comma-separated topics. Set exactly one of `subscribe`, `subscribePattern` or `assign` |
+| `subscribePattern` | string | Java regular expression matching the topics to read |
+| `assign` | string | JSON object string mapping topics to partitions, e.g. `{"orders":[0,1]}` |
 | `kafka.sasl.mechanism` | string | SASL mechanism if using authenticated Kafka |
 | `kafka.security.protocol` | string | Security protocol |
 

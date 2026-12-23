@@ -5,8 +5,13 @@
 #
 # Recognized columns (others are ignored):
 #   source_format, source_path, source_database, source_table, source_schema_path,
-#   kafka_bootstrap_servers, kafka_topic, starting_offsets, snapshot_format,
+#   kafka_bootstrap_servers, kafka_topic, kafka_subscribe_pattern, kafka_assign,
+#   starting_offsets, snapshot_format,
 #   bronze_table, silver_table, data_flow_id, data_flow_group, source_system
+#
+# Kafka and Event Hubs rows set exactly one of kafka_topic,
+# kafka_subscribe_pattern (Java regular expression) or kafka_assign (quoted
+# JSON, e.g. "{""orders"":[0,1]}").
 #
 # Use `data_flow_id=auto` to let the CLI auto-increment from max+1.
 source_format,source_path,source_database,source_table,bronze_table,silver_table,data_flow_id,source_system

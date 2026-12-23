@@ -4,6 +4,10 @@ import json
 from pyspark.sql import DataFrame
 from pyspark.sql.types import StructType
 from pyspark.sql.functions import from_json, col
+from databricks.labs.sdp_meta.kafka_subscription import (
+    resolve_kafka_subscription,
+    without_subscription_options,
+)
 
 logger = logging.getLogger('databricks.labs.sdp_meta')
 logger.setLevel(logging.INFO)
@@ -145,10 +149,12 @@ class PipelineReaders:
 
     def get_eventhub_kafka_options(self):
         """Get eventhub options from dataflowspec."""
+        subscription = resolve_kafka_subscription(
+            "eventhub", self.source_details, self.reader_config_options
+        )
         dbutils = self.get_db_utils()
         eh_namespace = self.source_details.get("eventhub.namespace")
         eh_port = self.source_details.get("eventhub.port")
-        eh_name = self.source_details.get("eventhub.name")
         eh_shared_key_name = self.source_details.get("eventhub.accessKeyName")
         secret_name = self.source_details.get("eventhub.accessKeySecretName")
         if not secret_name:
@@ -163,12 +169,12 @@ class PipelineReaders:
 
         eh_conn_options = {
             "kafka.bootstrap.servers": f"{eh_namespace}.servicebus.windows.net:{eh_port}",
-            "subscribe": eh_name,
+            **subscription,
             "kafka.sasl.mechanism": "PLAIN",
             "kafka.security.protocol": "SASL_SSL",
             "kafka.sasl.jaas.config": sasl_config
         }
-        kafka_options = {**eh_conn_options, **self.reader_config_options}
+        kafka_options = {**eh_conn_options, **without_subscription_options(self.reader_config_options)}
         return kafka_options
 
     def get_kafka_options(self):
@@ -189,13 +195,11 @@ class PipelineReaders:
                 raise Exception(
                     f"Kafka broker details not found for source_details={self.source_details}!"
                 )
-        topic = self.source_details.get("subscribe", None)
-        if not topic:
-            raise Exception(f"Kafka topic details not found for source_details={self.source_details}!")
         kafka_base_ops = {
             "kafka.bootstrap.servers": kafka_broker,
-            "subscribe": self.source_details.get("subscribe")
+            **resolve_kafka_subscription("kafka", self.source_details, self.reader_config_options)
         }
+        reader_options = without_subscription_options(self.reader_config_options)
         ssl_truststore_location = self.source_details.get("kafka.ssl.truststore.location", None)
         ssl_keystore_location = self.source_details.get("kafka.ssl.keystore.location", None)
         if ssl_truststore_location and ssl_keystore_location:
@@ -211,7 +215,7 @@ class PipelineReaders:
                     "kafka.ssl.keystore.password": dbutils.secrets.get(keystore_scope, keystore_key),
                     "kafka.ssl.truststore.password": dbutils.secrets.get(truststore_scope, truststore_key)
                 }
-                kafka_options = {**kafka_base_ops, **kafka_ssl_conn, **self.reader_config_options}
+                kafka_options = {**kafka_base_ops, **kafka_ssl_conn, **reader_options}
             else:
                 params = ["kafka.ssl.truststore.secrets.scope",
                           "kafka.ssl.truststore.secrets.key",
@@ -220,5 +224,5 @@ class PipelineReaders:
                           ]
                 raise Exception(f"Kafka ssl required params are: {params}! provided options are :{self.source_details}")
         else:
-            kafka_options = {**kafka_base_ops, **self.reader_config_options}
+            kafka_options = {**kafka_base_ops, **reader_options}
         return kafka_options
