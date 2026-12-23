@@ -1,0 +1,84 @@
+- data_flow_id: '100'
+  data_flow_group: A1
+  source_system: Orders
+  source_format: kafka
+  source_details:
+    kafka.bootstrap.servers: '{kafka_bootstrap_servers}'
+    subscribe: orders,customers
+  bronze_reader_options:
+    startingOffsets: earliest
+  bronze_database_it: '{uc_catalog_name}.{bronze_schema}'
+  bronze_table: kafka_topics
+- data_flow_id: '101'
+  data_flow_group: A1
+  source_system: Orders
+  source_format: kafka
+  source_details:
+    kafka.bootstrap.servers: '{kafka_bootstrap_servers}'
+    subscribePattern: orders-.*
+  bronze_reader_options:
+    startingOffsets: earliest
+  bronze_database_it: '{uc_catalog_name}.{bronze_schema}'
+  bronze_table: kafka_topic_pattern
+- data_flow_id: '102'
+  data_flow_group: A1
+  source_system: Orders
+  source_format: kafka
+  source_details:
+    kafka.bootstrap.servers: '{kafka_bootstrap_servers}'
+    assign: '{"orders":[0,1],"customers":[2]}'
+  bronze_reader_options:
+    startingOffsets: earliest
+  bronze_database_it: '{uc_catalog_name}.{bronze_schema}'
+  bronze_table: kafka_topic_partitions
+- data_flow_id: '103'
+  data_flow_group: A1
+  source_system: Orders
+  source_format: eventhub
+  source_details:
+    eventhub.namespace: '{eventhub_namespace}'
+    eventhub.name: orders
+    eventhub.port: '9093'
+    eventhub.accessKeyName: consumer
+    eventhub.accessKeySecretName: consumer
+    eventhub.secretsScopeName: '{eventhub_secrets_scope_name}'
+    kafka.sasl.mechanism: PLAIN
+    kafka.security.protocol: SASL_SSL
+  bronze_reader_options:
+    startingOffsets: earliest
+  bronze_database_it: '{uc_catalog_name}.{bronze_schema}'
+  bronze_table: eventhub_topic
+- data_flow_id: '104'
+  data_flow_group: A1
+  source_system: Orders
+  source_format: eventhub
+  source_details:
+    eventhub.namespace: '{eventhub_namespace}'
+    subscribePattern: orders-.*
+    eventhub.port: '9093'
+    eventhub.accessKeyName: consumer
+    eventhub.accessKeySecretName: consumer
+    eventhub.secretsScopeName: '{eventhub_secrets_scope_name}'
+    kafka.sasl.mechanism: PLAIN
+    kafka.security.protocol: SASL_SSL
+  bronze_reader_options:
+    startingOffsets: earliest
+  bronze_database_it: '{uc_catalog_name}.{bronze_schema}'
+  bronze_table: eventhub_topic_pattern
+- data_flow_id: '105'
+  data_flow_group: A1
+  source_system: Orders
+  source_format: eventhub
+  source_details:
+    eventhub.namespace: '{eventhub_namespace}'
+    assign: '{"orders":[0,1]}'
+    eventhub.port: '9093'
+    eventhub.accessKeyName: consumer
+    eventhub.accessKeySecretName: consumer
+    eventhub.secretsScopeName: '{eventhub_secrets_scope_name}'
+    kafka.sasl.mechanism: PLAIN
+    kafka.security.protocol: SASL_SSL
+  bronze_reader_options:
+    startingOffsets: earliest
+  bronze_database_it: '{uc_catalog_name}.{bronze_schema}'
+  bronze_table: eventhub_topic_partitions

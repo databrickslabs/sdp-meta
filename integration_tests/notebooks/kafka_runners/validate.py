@@ -13,6 +13,9 @@ log_list.append("Completed Bronze Eventhub Lakeflow Spark Declarative Pipeline."
 TABLES = {
     f"{uc_catalog_name}.{bronze_schema}.bronze_{run_id}_iot": 20,
     f"{uc_catalog_name}.{bronze_schema}.bronze_{run_id}_iot_quarantine": 2,
+    f"{uc_catalog_name}.{bronze_schema}.bronze_{run_id}_iot_pattern": 20,
+    # Only partition 0 is assigned, so the count depends on the topic's partitions.
+    f"{uc_catalog_name}.{bronze_schema}.bronze_{run_id}_iot_assign": 1,
 }
 
 log_list.append("Validating Lakeflow Spark Declarative Pipeline for Eventhub Bronze Table Counts...")

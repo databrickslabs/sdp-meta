@@ -55,5 +55,45 @@
                     "where_clause":"value is not null"                    
                 }
         ]        
+    },
+    {
+        "data_flow_id": "104",
+        "data_flow_group": "A1",
+        "source_system": "Sensor Device",
+        "source_format": "kafka",
+        "source_details": {
+            "source_schema_path": "{uc_volume_path}/integration_tests/resources/eventhub_iot_schema.ddl",
+            "subscribePattern": "^{kafka_source_topic}$",
+            "kafka.security.protocol": "PLAINTEXT",
+            "kafka_source_servers_secrets_scope_name": "{kafka_source_servers_secrets_scope_name}",
+            "kafka_source_servers_secrets_scope_key": "{kafka_source_servers_secrets_scope_key}"
+        },
+        "bronze_reader_options": {
+            "startingOffsets": "earliest"
+        },
+        "bronze_catalog_it": "{uc_catalog_name}",
+        "bronze_database_it": "{bronze_schema}",
+        "bronze_table": "bronze_{run_id}_iot_pattern",
+        "bronze_table_path_it": "{uc_volume_path}/data/bronze/iot_pattern"
+    },
+    {
+        "data_flow_id": "105",
+        "data_flow_group": "A1",
+        "source_system": "Sensor Device",
+        "source_format": "kafka",
+        "source_details": {
+            "source_schema_path": "{uc_volume_path}/integration_tests/resources/eventhub_iot_schema.ddl",
+            "assign": "{\"{kafka_source_topic}\":[0]}",
+            "kafka.security.protocol": "PLAINTEXT",
+            "kafka_source_servers_secrets_scope_name": "{kafka_source_servers_secrets_scope_name}",
+            "kafka_source_servers_secrets_scope_key": "{kafka_source_servers_secrets_scope_key}"
+        },
+        "bronze_reader_options": {
+            "startingOffsets": "earliest"
+        },
+        "bronze_catalog_it": "{uc_catalog_name}",
+        "bronze_database_it": "{bronze_schema}",
+        "bronze_table": "bronze_{run_id}_iot_assign",
+        "bronze_table_path_it": "{uc_volume_path}/data/bronze/iot_assign"
     }
 ]

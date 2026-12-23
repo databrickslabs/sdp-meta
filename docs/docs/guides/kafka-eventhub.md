@@ -43,7 +43,7 @@ SDP-META supports streaming ingestion from Apache Kafka and Azure Event Hubs. Ev
 |---|---|
 | `source_schema_path` | Path to the Spark DDL schema file |
 | `kafka.bootstrap.servers` | Comma-separated broker addresses |
-| `subscribe` | Kafka topic name |
+| `subscribe`, `subscribePattern` or `assign` | Topics to read; set exactly one. See [Choosing topics](#choosing-topics) |
 | `kafka.sasl.mechanism` | SASL mechanism, e.g. `PLAIN`, `SCRAM-SHA-256` |
 | `kafka.security.protocol` | Security protocol, e.g. `SASL_SSL`, `PLAINTEXT` |
 
@@ -58,6 +58,31 @@ python integration_tests/run_integration_tests.py \
   --kafka_topic_name=sdp-meta-integration-test \
   --kafka_broker=host:9092
 ```
+
+## Choosing topics
+
+Every Kafka and Event Hubs source must select its topics with exactly one of these `source_details` fields. They map to the options of [Spark's Kafka source](https://spark.apache.org/docs/latest/streaming/structured-streaming-kafka-integration.html#creating-a-kafka-source-for-streaming-queries).
+
+| Field | Reads | Example |
+|---|---|---|
+| `subscribe` | One or more comma-separated topics | `"orders,customers"` |
+| `subscribePattern` | Every topic matching a Java regular expression | `"orders-.*"` |
+| `assign` | Specific partitions, as a JSON object string | `"{\"orders\":[0,1],\"customers\":[2]}"` |
+
+```json
+"source_details": {
+  "kafka.bootstrap.servers": "broker-host:9092",
+  "subscribePattern": "orders-.*"
+}
+```
+
+- For Event Hubs, `eventhub.name` is the same as `subscribe`, so set only one of them.
+- The same rules apply to `bronze_append_flows` and `bronze_cdc_apply_changes_flows`.
+- Set the topics in `source_details` only. Reader options cannot add or replace them.
+- Onboarding and `bundle-validate` report a missing, empty, malformed or conflicting selection before a pipeline starts.
+- Changing the selection of an existing flow is subject to Spark's checkpoint rules. Plan a full refresh or a new flow if the running query cannot continue.
+
+`examples/json/kafka-subscription-onboarding.template` and its YAML version contain a flow for each choice.
 
 ## Azure Event Hubs
 
@@ -105,7 +130,7 @@ databricks secrets put-secret eventhubs_creds producer --string-value "<your-sas
 | `source_schema_path` | Path to the Spark DDL schema file |
 | `eventhub.accessKeyName` | Name of the SAS policy |
 | `eventhub.accessKeySecretName` | Databricks Secrets key name containing the SAS key value |
-| `eventhub.name` | Event Hub topic name |
+| `eventhub.name` | Event Hub name, the same as `subscribe`. Use `subscribePattern` or `assign` instead to read by pattern or partition. See [Choosing topics](#choosing-topics) |
 | `eventhub.secretsScopeName` | Databricks Secrets scope |
 | `kafka.sasl.mechanism` | Always `PLAIN` for Event Hubs |
 | `kafka.security.protocol` | Always `SASL_SSL` for Event Hubs |

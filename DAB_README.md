@@ -183,7 +183,7 @@ databricks labs sdp-meta bundle-add-flow
 # pick mode = csv, point at conf/samples/flows.csv
 ```
 
-CSV columns recognized (extras silently ignored): `source_format`, `source_path`, `source_database`, `source_table`, `source_schema_path`, `kafka_bootstrap_servers`, `kafka_topic`, `starting_offsets`, `snapshot_format`, `bronze_table`, `silver_table`, `data_flow_id`, `data_flow_group`, `source_system`.
+CSV columns recognized (extras silently ignored): `source_format`, `source_path`, `source_database`, `source_table`, `source_schema_path`, `kafka_bootstrap_servers`, `kafka_topic`, `kafka_subscribe_pattern`, `kafka_assign`, `starting_offsets`, `snapshot_format`, `bronze_table`, `silver_table`, `data_flow_id`, `data_flow_group`, `source_system`.
 
 ### Behavior
 
@@ -191,7 +191,7 @@ CSV columns recognized (extras silently ignored): `source_format`, `source_path`
 - **YAML/JSON respected** — the existing onboarding file's format is preserved on write.
 - **Layer-aware** — bronze-only bundles only get bronze keys, silver-only get silver keys, etc.; the same defaults the template uses (target schemas, DQE/transformation paths) are applied.
 - **`--dry-run`** — preview the flow ids, source formats, and table names that would be appended without modifying the file.
-- **`source_format` validation** — `kafka` requires `kafka_bootstrap_servers` + `kafka_topic`; `eventhub` requires `kafka_topic`. Failing fast keeps malformed flows out of the file.
+- **`source_format` validation** — `kafka` requires `kafka_bootstrap_servers`, and both `kafka` and `eventhub` require exactly one of `kafka_topic`, `kafka_subscribe_pattern` or `kafka_assign`. Failing fast keeps malformed flows out of the file.
 
 ### Pair with `bundle-validate`
 
@@ -241,7 +241,7 @@ The engine handles, on every call, the things you'd otherwise have to re-impleme
 | Bundle defaults | Pulls catalog, target schemas, layer, dataflow_group, and DQE paths from the bundle's `resources/variables.yml`. |
 | Layer-awareness | Bronze-only bundles emit only bronze keys; silver-only emit only silver; combined emit both. |
 | Atomicity | The list is validated end-to-end; either every flow is appended or nothing is (no partial writes). |
-| Source-format validation | Per-format required fields are enforced (e.g. `kafka` requires `kafka_bootstrap_servers` + `kafka_topic`). |
+| Source-format validation | Per-format required fields are enforced (e.g. `kafka` requires `kafka_bootstrap_servers` and exactly one of `kafka_topic`, `kafka_subscribe_pattern` or `kafka_assign`). |
 
 ### Four shipped recipes (rendered into every bundle under `recipes/`)
 

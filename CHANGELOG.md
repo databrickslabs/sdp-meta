@@ -54,6 +54,11 @@
   idempotent `bundle-add-gold` command for existing bundles.
 - Added a native SDP SQL Gold stage to the interactive retail demo, sharing
   runnable customer, product, and store models with the DAB Gold scenario.
+- Added `subscribePattern` and `assign` for Kafka and Event Hubs sources, in
+  onboarding files, `bundle-add-flow`, CSV batches, and the MCP server.
+  Existing `subscribe` and `eventhub.name` configurations are unchanged;
+  missing or conflicting selections now fail during onboarding
+  ([#484](https://github.com/databrickslabs/sdp-meta/issues/484)).
 
 ### Changed
 - DAB pipeline jobs use native `pipeline_task` entries by default; managed

@@ -19,6 +19,9 @@ For `source_format=eventhub`:
   (additional access-key / scope details remain as the seeded onboarding
   template's defaults; edit them in `conf/onboarding.{{if eq .onboarding_file_format "yaml"}}yml{{else}}json{{end}}`.)
 
+To read topics by pattern or by partition in a single flow, use
+`bundle-add-flow` with `kafka_subscribe_pattern` or `kafka_assign` instead.
+
 Run from the bundle root (defaults to dry-run; use `--apply` to write):
 
     # 10 Kafka topics

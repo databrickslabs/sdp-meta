@@ -31,6 +31,7 @@ from databricks.labs.sdp_meta.identifiers import (
     validate_uc_full_name,
     validate_uc_identifier,
 )
+from databricks.labs.sdp_meta.kafka_subscription import kafka_subscription_errors
 from databricks.labs.sdp_meta.metastore_ops import DeltaPipelinesInternalTableOps, DeltaPipelinesMetaStoreOps
 from databricks.labs.sdp_meta.quality.fields import (
     DQX_ANNOTATE,
@@ -961,6 +962,10 @@ class OnboardDataflowspec:
                                 cdc_block[col_field],
                                 kind=f"flow {flow_id} {cdc_field}.{col_field}",
                             )
+
+                # Kafka and Event Hubs sources (primary, append and CDC
+                # flows) must select exactly one Spark subscription.
+                errors.extend(kafka_subscription_errors(row_dict, layer))
 
                 # Each append flow has its own source_format which drives
                 # a separate read path; validate every one.

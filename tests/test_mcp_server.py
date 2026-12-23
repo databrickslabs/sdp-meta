@@ -497,6 +497,24 @@ class BundleAddFlowToolTests(unittest.TestCase):
         self.assertEqual(result["returncode"], 0)
         self.assertEqual(result["flows_added"][0]["bronze_table"], "raw_orders")
 
+    @patch("databricks.labs.sdp_meta.bundle.bundle_add_flow", return_value=0)
+    def test_add_flow_accepts_each_kafka_subscription_strategy(self, mock_add):
+        for field, value in (
+            ("kafka_topic", "orders"),
+            ("kafka_subscribe_pattern", "orders-.*"),
+            ("kafka_assign", '{"orders":[0]}'),
+        ):
+            with self.subTest(field=field):
+                mcp_server.call_tool(
+                    "sdp_meta_bundle_add_flow",
+                    {
+                        "bundle_dir": str(self.root / "b"),
+                        "flows": [{"source_format": "kafka", "bronze_table": "t", field: value}],
+                        "dry_run": True,
+                    },
+                )
+                self.assertEqual(getattr(mock_add.call_args[0][0].flows[0], field), value)
+
     @patch("databricks.labs.sdp_meta.bundle.bundle_add_flow")
     def test_add_flow_sandboxes_onboarding_file(self, mock_add):
         mock_add.return_value = 0

@@ -6054,6 +6054,49 @@ class BundleAddFlowTests(unittest.TestCase):
             self.assertEqual([d["data_flow_id"] for d in doc], ["100", "101", "500"])
             self.assertEqual([d["bronze_table"] for d in doc], ["orders", "customers", "line_items"])
 
+    def test_csv_writes_each_kafka_subscription_strategy(self):
+        with _tempdir() as tmp:
+            self._make_bundle(tmp, seed_flows=[])
+            csv_path = tmp / "flows.csv"
+            csv_path.write_text(
+                "source_format,bronze_table,kafka_bootstrap_servers,kafka_topic,"
+                "kafka_subscribe_pattern,kafka_assign\n"
+                'kafka,t1,b:9092,"orders,customers",,\n'
+                "kafka,t2,b:9092,,orders-.*,\n"
+                'eventhub,t3,ns,,,"{""orders"":[0,1]}"\n'
+            )
+            cmd = BundleAddFlowCommand(bundle_dir=str(tmp), from_csv=str(csv_path))
+            self.assertEqual(bundle_add_flow(cmd), 0)
+            details = [
+                flow["source_details"]
+                for flow in yaml.safe_load((tmp / "conf" / "onboarding.yml").read_text())
+            ]
+            self.assertEqual(details[0]["subscribe"], "orders,customers")
+            self.assertEqual(details[1]["subscribePattern"], "orders-.*")
+            self.assertEqual(details[2]["assign"], '{"orders":[0,1]}')
+            self.assertNotIn("subscribe", details[1])
+            self.assertNotIn("eventhub.name", details[2])
+
+    def test_validate_reports_conflicting_kafka_subscription(self):
+        flow = {
+            "data_flow_id": "100",
+            "data_flow_group": "G1",
+            "source_format": "kafka",
+            "source_details": {
+                "kafka.bootstrap.servers": "b:9092",
+                "subscribe": "orders",
+                "subscribePattern": "orders-.*",
+            },
+        }
+        for extra, expected in (({"bronze_table": "orders"}, 1), ({"silver_table": "orders"}, 0)):
+            with self.subTest(extra=extra), _tempdir() as tmp:
+                self._make_bundle(tmp, seed_flows=[{**flow, **extra}])
+                errors = [
+                    error for error in _sdp_meta_sanity_checks(tmp)
+                    if "conflicting subscription options" in error
+                ]
+                self.assertEqual(len(errors), expected)
+
     def test_csv_skips_comment_and_blank_lines(self):
         """Leading `#` comment lines and blanks are ignored; the first surviving
         line is the header. This is what makes the shipped self-documenting

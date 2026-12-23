@@ -1671,6 +1671,66 @@ class OnboardDataflowspecTests(SDPFrameworkTestCase):
     #
     # The four tests below pin the fixes.
 
+    def test_kafka_subscription_is_validated_and_persisted(self):
+        """Issue #484: every Kafka source selects exactly one strategy."""
+        def row(flow_id, source_details, **extra):
+            return {
+                "data_flow_id": flow_id,
+                "data_flow_group": "A1",
+                "source_format": "kafka",
+                "source_details": {"kafka.bootstrap.servers": "b:9092", **source_details},
+                "bronze_database_dev": "bronze",
+                "bronze_table": f"events_{flow_id}",
+                "bronze_reader_options": {"startingOffsets": "earliest"},
+                "bronze_table_path_dev": f"tests/resources/delta/events_{flow_id}",
+                **extra,
+            }
+
+        def onboard(rows):
+            path = os.path.join(self.onboarding_spec_paths, "onboarding.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(rows, handle)
+            params = copy.deepcopy(self.onboarding_bronze_silver_params_map)
+            params["onboarding_file_path"] = path
+            del params["silver_dataflowspec_table"]
+            del params["silver_dataflowspec_path"]
+            OnboardDataflowspec(self.spark, params).onboard_bronze_dataflow_spec()
+            return {
+                spec["dataFlowId"]: spec["sourceDetails"]
+                for spec in self.spark.read.format("delta").load(
+                    params["bronze_dataflowspec_path"]
+                ).collect()
+            }
+
+        # Mixed strategies share one inferred schema, so unused ones are null.
+        strategies = {
+            "1": {"subscribe": "orders,customers"},
+            "2": {"subscribePattern": "orders-.*"},
+            "3": {"assign": '{"orders":[0,1]}'},
+        }
+        persisted = onboard([row(flow_id, details) for flow_id, details in strategies.items()])
+        for flow_id, details in strategies.items():
+            self.assertEqual(
+                persisted[flow_id], {"kafka.bootstrap.servers": "b:9092", **details}
+            )
+
+        with self.assertRaises(ValueError) as context:
+            onboard([
+                row("4", {}),
+                row("5", {"subscribe": "a"}, bronze_append_flows=[{
+                    "name": "extra",
+                    "source_format": "kafka",
+                    "source_details": {"subscribe": "a", "subscribePattern": "a.*"},
+                    "create_streaming_table": False,
+                }]),
+            ])
+        message = str(context.exception)
+        self.assertIn("flow 4 source_details: Kafka topic details not found", message)
+        self.assertIn(
+            "flow 5 bronze_append_flows[0].source_details: conflicting subscription options",
+            message,
+        )
+
     def test_issue343_bronze_only_entrypoint_runs_preflight(self):
         """``onboard_bronze_dataflow_spec`` must run pre-flight itself.
 
