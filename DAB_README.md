@@ -408,7 +408,7 @@ from databricks.labs.sdp_meta.dataflow_pipeline import DataflowPipeline
 DataflowPipeline.invoke_dlt_pipeline(spark, layer)
 ```
 
-`invoke_dlt_pipeline` accepts several optional kwargs that hook user code into the pipeline. Three patterns ship as worked examples in [`examples/`](./examples/) — each is a one- or two-cell change to the runner notebook. Pick the variant that matches your source and copy the relevant block in **above** the `invoke_dlt_pipeline(...)` call, then update that call to pass the new function(s).
+`invoke_dlt_pipeline` accepts several optional kwargs that hook user code into the pipeline. The first three patterns below ship as worked examples in [`examples/`](./examples/) — each is a one- or two-cell change to the runner notebook. Pick the variant that matches your source and copy the relevant block in **above** the `invoke_dlt_pipeline(...)` call, then update that call to pass the new function(s).
 
 > Important: keep cell 1 of the notebook untouched. Serverless SDP rejects the runner with `SyntaxError: incomplete input` if there is any multi-line Python before `%pip install` in cell 1. Add your callbacks in **cell 2** (or in a new third cell, with a `# COMMAND ----------` break before it).
 
@@ -490,6 +490,22 @@ DataflowPipeline.invoke_dlt_pipeline(
 ```
 
 The kwargs are independent — pass only the layer(s) you actually customize. They also compose with Pattern 1/2 (you can pass snapshot callbacks **and** transform funcs in the same call).
+
+### Pattern 4 — ForEachBatch sinks
+
+For a `bronze_sinks` or `silver_sinks` entry with `format: foreachBatch`, pass the function named by its `options.handler`:
+
+```python
+def upsert_customers(batch_df, batch_id):
+    ...  # write the micro-batch; make it safe to run twice
+
+DataflowPipeline.invoke_dlt_pipeline(
+    spark, layer,
+    bronze_foreach_batch_handlers={"upsert_customers": upsert_customers},
+)
+```
+
+Use `silver_foreach_batch_handlers` for silver. See the [ForEachBatch sink guide](https://databrickslabs.github.io/sdp-meta/guides/dlt-sink#foreachbatch-sink).
 
 ### Why we don't ship these as a template prompt
 

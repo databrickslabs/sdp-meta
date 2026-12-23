@@ -2727,8 +2727,7 @@ class OnboardDataflowspec:
             if sink_details.get("name", None):
                 sink["name"] = sink_details["name"].lower()
             if sink_details.get("format", None):
-                sink_format_options = ["delta", "kafka", "eventhub"]
-                if sink_details["format"].lower() not in sink_format_options:
+                if sink_details["format"].lower() not in DataflowSpecUtils.supported_sink_formats:
                     raise Exception(f"Sink format {sink_details['format']} not supported in SDP-META!")
                 sink["format"] = sink_details["format"].lower()
             if sink_details.get("options", None):
@@ -2742,6 +2741,10 @@ class OnboardDataflowspec:
                         logger.info("Validated delta sink options")
                     else:
                         raise Exception(f"Missing delta sink options: {delta_format_options}")
+            if sink.get("format") == DataflowSpecUtils.foreach_batch_sink_format:
+                DataflowSpecUtils.get_foreach_batch_handler_name(
+                    sink.get("name"), json.loads(sink.get("options", "{}"))
+                )
             sink["select_exp"] = sink_details.get("select_exp", None)
             sink["where_clause"] = sink_details.get("where_clause", None)
             sink_list.append(sink)

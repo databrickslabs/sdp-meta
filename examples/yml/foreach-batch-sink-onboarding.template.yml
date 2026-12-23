@@ -1,0 +1,20 @@
+- data_flow_id: '100'
+  data_flow_group: A1
+  source_system: MYSQL
+  source_format: cloudFiles
+  source_details:
+    source_path_it: '{uc_volume_path}/data/customers'
+  bronze_reader_options:
+    cloudFiles.format: json
+    cloudFiles.inferColumnTypes: 'true'
+  bronze_database_it: '{uc_catalog_name}.{bronze_schema}'
+  bronze_table: customers
+  bronze_sinks:
+  - name: customers_upsert
+    format: foreachBatch
+    options:
+      handler: upsert_customers
+    select_exp:
+    - id
+    - email
+    where_clause: id IS NOT NULL

@@ -126,6 +126,20 @@ for layer in ("bronze", "silver"):
             f"failed: {exc}. Failed!"
         )
 
+# Issue #256: the customers flow also writes to a foreachBatch sink, whose
+# handler appends the selected columns to a table outside the pipeline.
+if uc_enabled:
+    foreach_batch_table = f"{uc_catalog_name}.{sdp_meta_schema}.customers_foreach_batch"
+    log_list.append(f"Validating foreachBatch sink table {foreach_batch_table}.")
+    try:
+        foreach_batch_df = spark.table(foreach_batch_table)
+        assert foreach_batch_df.columns == ["id", "operation"], foreach_batch_df.columns
+        foreach_batch_rows = foreach_batch_df.count()
+        assert foreach_batch_rows > 0, "table is empty"
+        log_list.append(f"foreachBatch handler wrote {foreach_batch_rows} rows. Passed!")
+    except Exception as exc:
+        log_list.append(f"foreachBatch sink validation failed: {exc}. Failed!")
+
 # Exact optional-metadata scenario: flow 191 has DQE rules, but no
 # expect_or_quarantine block and no quarantine fields. Both layers must retain
 # the drop rules without synthesizing or requiring a quarantine target.

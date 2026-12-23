@@ -42,6 +42,17 @@
          "pipelines.reset.allowed": "false"
    },
    "bronze_quarantine_table_cluster_by":["id", "email"],
+   "bronze_sinks": [
+      {
+            "name": "customers_foreach_batch_sink",
+            "format": "foreachBatch",
+            "options": {
+               "handler": "append_customers"
+            },
+            "select_exp": ["id", "operation"],
+            "where_clause": "id IS NOT NULL"
+      }
+   ],
    "bronze_quarantine_table_cluster_by_auto": true,
    "bronze_cluster_by_auto": "true",
    "bronze_append_flows": [

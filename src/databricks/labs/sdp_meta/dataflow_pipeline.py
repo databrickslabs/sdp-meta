@@ -2,7 +2,7 @@
 import json
 import logging
 from functools import wraps
-from typing import Callable, Optional
+from typing import Callable, Dict, Optional
 import ast
 from pyspark import pipelines as dp
 from pyspark.sql import DataFrame
@@ -36,8 +36,10 @@ class DataflowPipeline:
 
     def __init__(self, spark, dataflow_spec, view_name, view_name_quarantine=None,
                  custom_transform_func: Optional[Callable] = None,
-                 next_snapshot_and_version: Optional[Callable] = None):
+                 next_snapshot_and_version: Optional[Callable] = None,
+                 foreach_batch_handlers: Optional[Dict[str, Callable]] = None):
         """Initialize Constructor."""
+        self.foreach_batch_handlers = foreach_batch_handlers
         logger.info(
             f"""dataflowSpec={dataflow_spec} ,
                 view_name={view_name},
@@ -416,8 +418,11 @@ class DataflowPipeline:
         if self.dataflowSpec.sinks:
             dlt_sinks = DataflowSpecUtils.get_sinks(self.dataflowSpec.sinks, self.spark)
             for dlt_sink in dlt_sinks:
+                sink_options = dict(writer_options)
+                if dlt_sink.format == DataflowSpecUtils.foreach_batch_sink_format:
+                    sink_options["foreach_batch_handlers"] = self.foreach_batch_handlers
                 DLTSinkWriter(
-                    self.spark, dlt_sink, source_view_name, **writer_options
+                    self.spark, dlt_sink, source_view_name, **sink_options
                 ).write_to_sink()
 
     def _validate_quality_preflight(self):
@@ -1225,40 +1230,48 @@ class DataflowPipeline:
                             bronze_custom_transform_func: Callable = None,
                             silver_custom_transform_func: Callable = None,
                             bronze_next_snapshot_and_version: Callable = None,
-                            silver_next_snapshot_and_version: Callable = None):
+                            silver_next_snapshot_and_version: Callable = None,
+                            bronze_foreach_batch_handlers: Dict[str, Callable] = None,
+                            silver_foreach_batch_handlers: Dict[str, Callable] = None):
         """Invoke dlt pipeline will launch dlt with given dataflowspec.
 
         Args:
             spark (_type_): _description_
             layer (_type_): _description_
+            bronze_foreach_batch_handlers: functions for bronze foreachBatch sinks,
+                keyed by the sink's options.handler. Each takes (batch_df, batch_id).
+            silver_foreach_batch_handlers: the same for silver foreachBatch sinks.
         """
 
         dataflowspec_list = None
         if "bronze" == layer.lower():
             dataflowspec_list = DataflowSpecUtils.get_bronze_dataflow_spec(spark)
             DataflowPipeline._launch_dlt_flow(
-                spark, "bronze", dataflowspec_list, bronze_custom_transform_func, bronze_next_snapshot_and_version
+                spark, "bronze", dataflowspec_list, bronze_custom_transform_func, bronze_next_snapshot_and_version,
+                bronze_foreach_batch_handlers
             )
         elif "silver" == layer.lower():
             dataflowspec_list = DataflowSpecUtils.get_silver_dataflow_spec(spark)
             DataflowPipeline._launch_dlt_flow(
-                spark, "silver", dataflowspec_list, silver_custom_transform_func, silver_next_snapshot_and_version
+                spark, "silver", dataflowspec_list, silver_custom_transform_func, silver_next_snapshot_and_version,
+                silver_foreach_batch_handlers
             )
         elif "bronze_silver" == layer.lower():
             bronze_dataflowspec_list = DataflowSpecUtils.get_bronze_dataflow_spec(spark)
             DataflowPipeline._launch_dlt_flow(
                 spark, "bronze", bronze_dataflowspec_list, bronze_custom_transform_func,
-                bronze_next_snapshot_and_version
+                bronze_next_snapshot_and_version, bronze_foreach_batch_handlers
             )
             silver_dataflowspec_list = DataflowSpecUtils.get_silver_dataflow_spec(spark)
             DataflowPipeline._launch_dlt_flow(
                 spark, "silver", silver_dataflowspec_list, silver_custom_transform_func,
-                silver_next_snapshot_and_version
+                silver_next_snapshot_and_version, silver_foreach_batch_handlers
             )
 
     @staticmethod
     def _launch_dlt_flow(
-        spark, layer, dataflowspec_list, custom_transform_func=None, next_snapshot_and_version: Callable = None
+        spark, layer, dataflowspec_list, custom_transform_func=None, next_snapshot_and_version: Callable = None,
+        foreach_batch_handlers: Dict[str, Callable] = None
     ):
         for dataflowSpec in dataflowspec_list:
             logger.info("Printing Dataflow Spec")
@@ -1300,7 +1313,8 @@ class DataflowPipeline:
                 target_view_name,
                 quarantine_input_view_name,
                 custom_transform_func,
-                next_snapshot_and_version
+                next_snapshot_and_version,
+                foreach_batch_handlers
             )
             dlt_data_flow.run_dlt()
 
