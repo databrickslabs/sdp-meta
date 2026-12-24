@@ -283,7 +283,8 @@ class DataflowSpecUtils:
 
     append_flow_mandatory_attributes = ["name", "source_format", "create_streaming_table", "source_details"]
     sink_mandatory_attributes = ["name", "format", "options"]
-    supported_sink_formats = ["delta", "kafka", "eventhub"]
+    foreach_batch_sink_format = "foreachbatch"
+    supported_sink_formats = ["delta", "kafka", "eventhub", foreach_batch_sink_format]
 
     append_flow_api_attributes_defaults = {
         "comment": None,
@@ -793,6 +794,24 @@ class DataflowSpecUtils:
                 "Secret management features (Kafka/EventHub with secrets) require Databricks runtime."
             )
 
+    @staticmethod
+    def get_foreach_batch_handler_name(sink_name, options) -> str:
+        """Return the handler name of a ForEachBatch sink, rejecting invalid options."""
+        options = options or {}
+        handler = options.get("handler")
+        if not isinstance(handler, str) or not handler.strip():
+            raise ValueError(
+                f"foreachBatch sink `{sink_name}` requires options.handler, the name of "
+                "a Python function passed to invoke_dlt_pipeline"
+            )
+        unsupported = sorted(set(options) - {"handler"})
+        if unsupported:
+            raise ValueError(
+                f"foreachBatch sink `{sink_name}` has unsupported options {unsupported}; "
+                "only `handler` is allowed. Configure the write in the handler function."
+            )
+        return handler
+
     def get_sinks(sinks, spark) -> list[DLTSink]:
         """Get sink metadata."""
         logger.info(sinks)
@@ -817,6 +836,8 @@ class DataflowSpecUtils:
                 raise Exception(f"Unsupported sink format: {format}")
             if 'options' in json_sink.keys():
                 json_sink['options'] = json.loads(json_sink['options'])
+            if format == DataflowSpecUtils.foreach_batch_sink_format:
+                DataflowSpecUtils.get_foreach_batch_handler_name(json_sink["name"], json_sink["options"])
             if format == "kafka" and 'options' in json_sink.keys():
                 kafka_options_json = json_sink['options']
                 dbutils = DataflowSpecUtils.get_db_utils(spark)

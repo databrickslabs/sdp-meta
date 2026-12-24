@@ -66,12 +66,14 @@ class AppendFlowWriter:
 class DLTSinkWriter:
     """DLT Sink Writer class."""
 
-    def __init__(self, spark, dlt_sink: DLTSink, source_view_name, *, drop_columns=()):
+    def __init__(self, spark, dlt_sink: DLTSink, source_view_name, *, drop_columns=(),
+                 foreach_batch_handlers=None):
         """Init."""
         self.spark = spark
         self.dlt_sink = dlt_sink
         self.source_view_name = source_view_name
         self.drop_columns = drop_columns
+        self.foreach_batch_handlers = foreach_batch_handlers or {}
 
     def read_input_view(self):
         """Write to Sink."""
@@ -84,13 +86,33 @@ class DLTSinkWriter:
             input_df = input_df.where(self.dlt_sink.where_clause)
         return input_df
 
+    def _get_foreach_batch_handler(self):
+        """Return the registered function for a ForEachBatch sink."""
+        handler_name = DataflowSpecUtils.get_foreach_batch_handler_name(
+            self.dlt_sink.name, self.dlt_sink.options
+        )
+        handler = self.foreach_batch_handlers.get(handler_name)
+        if not callable(handler):
+            raise ValueError(
+                f"foreachBatch sink `{self.dlt_sink.name}` needs a function for handler "
+                f"`{handler_name}`; registered handlers: {sorted(self.foreach_batch_handlers)}. "
+                "Pass it to invoke_dlt_pipeline with bronze_foreach_batch_handlers or "
+                "silver_foreach_batch_handlers."
+            )
+        return handler
+
     def write_to_sink(self):
         """Write to Sink."""
-        dp.create_sink(
-            name=self.dlt_sink.name,
-            format=self.dlt_sink.format,
-            options=self.dlt_sink.options
-        )
+        if self.dlt_sink.format == DataflowSpecUtils.foreach_batch_sink_format:
+            # Register the user's function itself: Spark serializes it.
+            handler = self._get_foreach_batch_handler()
+            dp.foreach_batch_sink(name=self.dlt_sink.name)(handler)
+        else:
+            dp.create_sink(
+                name=self.dlt_sink.name,
+                format=self.dlt_sink.format,
+                options=self.dlt_sink.options
+            )
         dp.append_flow(
             name=f"{self.dlt_sink.name}_flow",
             target=self.dlt_sink.name,

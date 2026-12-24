@@ -15,6 +15,7 @@ sidebar_position: 1
 | Full snapshot ingestion — replace-all semantics, not streaming | [Snapshot Ingestion](./snapshot) |
 | Fan-out: one bronze table as source for multiple silver tables | [Silver Fanout](./silver-fanout) |
 | Write pipeline output to an external Delta table or Kafka topic | [DLT Sink](./dlt-sink) |
+| Run your own Python function on every micro-batch | [ForEachBatch sink](./dlt-sink#foreachbatch-sink) |
 | Multiple source paths (e.g. US, EU, APAC) → single target table | [Multi-Source CDC](./multi-source-cdc) |
 | Filter rows at pipeline time by column value | [Row Filters](./row-filters) |
 | Build native SDP SQL business models over published Silver tables | [Native SQL Gold Layer](./gold) |

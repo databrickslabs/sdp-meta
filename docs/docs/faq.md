@@ -176,7 +176,7 @@ Yes. Set `"layer": "bronze_silver"` in the pipeline configuration. This chains b
 
 **Q: What is `create_sink` and what formats does it support?**
 
-`create_sink` writes pipeline output to an external destination alongside the managed Delta table. Supported sinks: external Delta table and Kafka. Configure in the onboarding file via `bronze_sinks` or `silver_sinks`.
+`create_sink` writes pipeline output to an external destination alongside the managed Delta table. Supported sinks: external Delta table, Kafka and Event Hubs. To run your own Python function on every micro-batch instead, use a [`foreachBatch` sink](./guides/dlt-sink#foreachbatch-sink). Configure in the onboarding file via `bronze_sinks` or `silver_sinks`.
 
 **Q: Does the silver layer now support quarantine tables?**
 

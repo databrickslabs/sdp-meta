@@ -47,6 +47,10 @@
 - Added `--quality-engine-dependency` to `onboard` and `deploy`, allowing DQX
   or another quality-engine package/wheel to be installed in remote
   onboarding and pipeline environments.
+- Added `foreachBatch` sinks for Bronze and Silver. The onboarding file names a
+  handler, and `invoke_dlt_pipeline` receives the matching Python function
+  through `bronze_foreach_batch_handlers` or `silver_foreach_batch_handlers`
+  ([#256](https://github.com/databrickslabs/sdp-meta/issues/256)).
 - Added managed selective quarantine full-refresh migrations with
   compare-and-swap completion fingerprints.
 - Added an optional native SDP SQL Gold layer to generated bundles, including

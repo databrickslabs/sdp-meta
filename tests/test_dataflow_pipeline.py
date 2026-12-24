@@ -1672,21 +1672,26 @@ class DataflowPipelineTests(SDPFrameworkTestCase):
         silver_custom_transform_func = MagicMock()
         bronze_next_snapshot_and_version = MagicMock()
         silver_next_snapshot_and_version = MagicMock()
+        bronze_foreach_batch_handlers = {"bronze": MagicMock()}
+        silver_foreach_batch_handlers = {"silver": MagicMock()}
 
         DataflowPipeline.invoke_dlt_pipeline(
             spark, "bronze_silver", bronze_custom_transform_func, silver_custom_transform_func,
-            bronze_next_snapshot_and_version, silver_next_snapshot_and_version
+            bronze_next_snapshot_and_version, silver_next_snapshot_and_version,
+            bronze_foreach_batch_handlers, silver_foreach_batch_handlers
         )
 
         mock_get_bronze_dataflow_spec.assert_called_once_with(spark)
         mock_get_silver_dataflow_spec.assert_called_once_with(spark)
         mock_launch_dlt_flow.assert_any_call(
             spark, "bronze", mock_get_bronze_dataflow_spec.return_value,
-            bronze_custom_transform_func, bronze_next_snapshot_and_version
+            bronze_custom_transform_func, bronze_next_snapshot_and_version,
+            bronze_foreach_batch_handlers
         )
         mock_launch_dlt_flow.assert_any_call(
             spark, "silver", mock_get_silver_dataflow_spec.return_value,
-            silver_custom_transform_func, silver_next_snapshot_and_version
+            silver_custom_transform_func, silver_next_snapshot_and_version,
+            silver_foreach_batch_handlers
         )
 
     @patch.object(dp, 'create_streaming_table', return_value={"called"})
